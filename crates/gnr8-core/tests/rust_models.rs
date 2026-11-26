@@ -925,6 +925,29 @@ fn emitted_models_compile_and_pass_rustfmt_and_clippy_in_both_layouts() {
 }
 
 #[test]
+fn a_split_tree_mounted_privately_builds_without_warnings_using_one_model() {
+    // The split layout's root re-exports every model, and a model's own file names another
+    // through that re-export. A crate that declares the tree with a private `mod` and uses one
+    // model leaves the re-export of every model no other model names unused: here, `Probe`.
+    let split = emit(
+        target("out").all_models().layout(SdkFileLayout::split()),
+        &supported(),
+    );
+    let root = consumer_crate("private", &split, "out/", Deps::SerdeAndJson);
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "#![deny(warnings)]\nmod models;\n\npub fn probe_size() -> usize {\n    \
+         std::mem::size_of::<models::Unrelated>()\n}\n",
+    )
+    .unwrap();
+    cargo(
+        &root,
+        "warns when mounted privately",
+        &["check", "--quiet", "--locked"],
+    );
+}
+
+#[test]
 fn the_emitters_own_code_passes_clippy_without_the_lints_the_module_allows() {
     // The module root allows the Clippy groups that judge what the API decides: names, prose and
     // shape. Nothing in this graph trips those, so with the attribute removed every default lint

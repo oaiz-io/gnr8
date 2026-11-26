@@ -1,6 +1,7 @@
 //! The errors an operation returns.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// An error preparing, sending, or reading the result of a call.
 #[derive(Debug)]
@@ -31,14 +32,16 @@ impl fmt::Display for Error {
     }
 }
 
+/// `Display` prints the inner error, so the chain goes on from the inner error's own source: a
+/// reporter that walks it prints each message once.
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Api(error) => Some(error),
-            Self::Transport(error) => Some(error),
-            Self::Decode(error) => Some(error),
-            Self::Encode(error) => Some(error),
-            Self::Auth(error) => Some(error),
+            Self::Api(error) => std::error::Error::source(error),
+            Self::Transport(error) => std::error::Error::source(error),
+            Self::Decode(error) => std::error::Error::source(error),
+            Self::Encode(error) => std::error::Error::source(error),
+            Self::Auth(error) => std::error::Error::source(error),
         }
     }
 }
@@ -129,16 +132,34 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
-/// The transport returned no response.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The transport returned no response, and the error that stopped it when the transport kept one.
+///
+/// It is not `PartialEq`: two causes of any error type have no equality to compare. Match on
+/// [`Error::Transport`], and read the cause through [`std::error::Error::source`].
+#[derive(Debug, Clone)]
 pub struct TransportError {
     message: String,
+    source: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>,
 }
 
 impl TransportError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
+            source: None,
+        }
+    }
+
+    /// A transport error caused by `source`, such as an `io::Error` or an HTTP client's error.
+    /// `message` says what failed; `source()` returns the cause, and `Display` prints `message`
+    /// alone.
+    pub fn with_source(
+        message: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            source: Some(Arc::new(source)),
         }
     }
 }
@@ -149,7 +170,13 @@ impl fmt::Display for TransportError {
     }
 }
 
-impl std::error::Error for TransportError {}
+impl std::error::Error for TransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
+    }
+}
 
 /// A request that could not be encoded.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1,5 +1,6 @@
 //! The client, the transport it sends through, and the wire encoding every operation shares.
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -361,8 +362,9 @@ enum Wire {
     Map(Vec<(String, String)>),
 }
 
-/// One operation call while its request is assembled.
-pub(super) struct Call {
+/// One operation call while its request is assembled, borrowing for `'a` what it sends without
+/// copying.
+pub(super) struct Call<'a> {
     method: &'static str,
     operation_id: &'static str,
     path_template: &'static str,
@@ -377,14 +379,15 @@ pub(super) struct Call {
     /// Headers a redirect to another origin drops.
     sensitive: Vec<String>,
     // [multipart]
-    parts: Option<Vec<(String, super::multipart::Part)>>,
+    parts: Option<Vec<(String, super::multipart::Part<'a>)>>,
     // [/multipart]
     // [auth]
     alternatives: Vec<Vec<AuthScheme>>,
     // [/auth]
+    borrows: PhantomData<&'a ()>,
 }
 
-impl Call {
+impl Call<'_> {
     pub(super) fn new(
         method: &'static str,
         operation_id: &'static str,
@@ -413,6 +416,7 @@ impl Call {
             // [auth]
             alternatives: Vec::new(),
             // [/auth]
+            borrows: PhantomData,
         }
     }
 
@@ -546,57 +550,6 @@ impl Call {
         Ok(())
     }
     // [/form]
-    // [multipart]
-
-    /// Send a multipart body made of the parts added after this.
-    pub(super) fn multipart(&mut self) {
-        self.parts = Some(Vec::new());
-    }
-
-    /// Add a text part for each value of the field `name`; an absent value adds none.
-    pub(super) fn part<T: serde::Serialize + ?Sized>(
-        &mut self,
-        name: &str,
-        value: &T,
-    ) -> Result<(), Error> {
-        let text = serde_json::to_string(value).map_err(encode_error)?;
-        let value: serde_json::Value = serde_json::from_str(&text).map_err(encode_error)?;
-        let values = match value {
-            serde_json::Value::Array(items) => items,
-            value => vec![value],
-        };
-        let parts = self.parts.get_or_insert_with(Vec::new);
-        for value in values.iter().filter(|value| !value.is_null()) {
-            let text = super::multipart::Part::Text(part_text(value));
-            parts.push((name.to_string(), text));
-        }
-        Ok(())
-    }
-
-    /// Add a file part for each file of the field `name`.
-    pub(super) fn file<F: super::multipart::Files + ?Sized>(
-        &mut self,
-        name: &str,
-        files: &F,
-    ) -> Result<(), Error> {
-        let parts = self.parts.get_or_insert_with(Vec::new);
-        for file in files.files() {
-            if file.filename.is_empty() {
-                return Err(Error::Encode(EncodeError::new(
-                    "multipart filename must not be empty",
-                )));
-            }
-            if file.filename.contains(['\r', '\n']) {
-                return Err(Error::Encode(EncodeError::new(
-                    "multipart filename must not contain newlines",
-                )));
-            }
-            let part = super::multipart::Part::File(file.clone());
-            parts.push((name.to_string(), part));
-        }
-        Ok(())
-    }
-    // [/multipart]
 
     /// Accept `status`, a declared redirect, as a success.
     pub(super) fn accepts(&mut self, status: u16) {
@@ -615,10 +568,16 @@ impl Call {
     }
     // [auth]
 
-    fn require(&mut self, alternative: usize, scheme: AuthScheme) {
+    /// Credential alternative `alternative` is one the operation accepts. An alternative left
+    /// without a credential sends the call anonymous.
+    pub(super) fn anonymous(&mut self, alternative: usize) {
         while self.alternatives.len() <= alternative {
             self.alternatives.push(Vec::new());
         }
+    }
+
+    fn require(&mut self, alternative: usize, scheme: AuthScheme) {
+        self.anonymous(alternative);
         self.alternatives[alternative].push(scheme);
     }
     // [/auth]
@@ -701,7 +660,17 @@ impl Call {
                 headers.push((name.clone(), value.clone()));
             }
         }
-        let request = Request {
+        // No HTTP stack sits under the client to refuse a line break that would end a header
+        // early and start another, so it refuses one here, before anything is sent.
+        if let Some((name, _)) = headers
+            .iter()
+            .find(|(name, value)| name.contains(['\r', '\n']) || value.contains(['\r', '\n']))
+        {
+            return Err(Error::Encode(EncodeError::new(format!(
+                "header {name:?} must not contain a line break"
+            ))));
+        }
+        let mut request = Request {
             method: self.method,
             url,
             headers,
@@ -726,13 +695,15 @@ impl Call {
                 metadata: options.metadata.clone(),
                 attempt,
             };
-            let mut attempt_request = request.clone();
+            // Hooks edit the request an attempt sends, so an attempt that may be followed by
+            // another keeps the unedited request for it.
+            let unedited = (attempt < max_retries).then(|| request.clone());
             for hook in &state.request_hooks {
-                hook(&context, &mut attempt_request);
+                hook(&context, &mut request);
             }
             let result = exchange(
                 state.transport.as_ref(),
-                attempt_request,
+                request,
                 options.follow_redirects,
                 &sensitive,
             );
@@ -750,11 +721,12 @@ impl Call {
                 }
                 Ok(_) => Duration::ZERO,
             };
-            if attempt < max_retries && !delay.is_zero() && !budget.is_zero() {
+            if let Some(unedited) = unedited.filter(|_| !delay.is_zero() && !budget.is_zero()) {
                 let wait = delay.min(budget);
                 budget -= wait;
                 std::thread::sleep(wait);
                 attempt += 1;
+                request = unedited;
                 continue;
             }
             let error = match result {
@@ -843,6 +815,59 @@ impl Call {
     }
     // [/auth]
 }
+// [multipart]
+
+impl<'a> Call<'a> {
+    /// Send a multipart body made of the parts added after this.
+    pub(super) fn multipart(&mut self) {
+        self.parts = Some(Vec::new());
+    }
+
+    /// Add a text part for each value of the field `name`; an absent value adds none.
+    pub(super) fn part<T: serde::Serialize + ?Sized>(
+        &mut self,
+        name: &str,
+        value: &T,
+    ) -> Result<(), Error> {
+        let text = serde_json::to_string(value).map_err(encode_error)?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(encode_error)?;
+        let values = match value {
+            serde_json::Value::Array(items) => items,
+            value => vec![value],
+        };
+        let parts = self.parts.get_or_insert_with(Vec::new);
+        for value in values.iter().filter(|value| !value.is_null()) {
+            let text = super::multipart::Part::Text(part_text(value));
+            parts.push((name.to_string(), text));
+        }
+        Ok(())
+    }
+
+    /// Add a file part for each file of the field `name`.
+    pub(super) fn file<F: super::multipart::Files + ?Sized>(
+        &mut self,
+        name: &str,
+        files: &'a F,
+    ) -> Result<(), Error> {
+        let parts = self.parts.get_or_insert_with(Vec::new);
+        for file in files.files() {
+            if file.filename.is_empty() {
+                return Err(Error::Encode(EncodeError::new(
+                    "multipart filename must not be empty",
+                )));
+            }
+            if file.filename.contains(['\r', '\n']) {
+                return Err(Error::Encode(EncodeError::new(
+                    "multipart filename must not contain newlines",
+                )));
+            }
+            let part = super::multipart::Part::File(file);
+            parts.push((name.to_string(), part));
+        }
+        Ok(())
+    }
+}
+// [/multipart]
 // [api_key]
 
 /// The key for API-key scheme `id` sent as `name`: its own key, else the default key.
@@ -974,42 +999,70 @@ fn exchange(
     Ok(response)
 }
 
-/// `location` resolved against the URL `base`.
+/// `location` resolved against the URL `base`, the way RFC 3986 resolves a reference.
+///
+/// A `location` that starts with a scheme is absolute and returned as it is. A `base` without a
+/// `scheme://` prefix, such as `localhost:8080/items` or a bare `/items` for a transport that
+/// ignores hosts, keeps everything before its path in place of the scheme and authority.
 fn resolve(base: &str, location: &str) -> String {
-    if location.contains("://") {
+    if scheme_end(location).is_some() {
         return location.to_string();
     }
-    let (scheme, rest) = base.split_once("://").unwrap_or(("", base));
+    let authority_start = scheme_end(base)
+        .filter(|end| base[end + 1..].starts_with("//"))
+        .map_or(0, |end| end + 3);
     if let Some(authority) = location.strip_prefix("//") {
-        return format!("{scheme}://{authority}");
+        return format!("{}{authority}", &base[..authority_start]);
     }
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let root = &base[..scheme.len() + 3 + authority_end];
+    let path_start = base[authority_start..]
+        .find(['/', '?', '#'])
+        .map_or(base.len(), |start| authority_start + start);
+    let (root, tail) = base.split_at(path_start);
+    let path = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
     if location.starts_with('/') {
         return format!("{root}{location}");
     }
-    let path = &rest[authority_end..];
-    let path = &path[..path.find(['?', '#']).unwrap_or(path.len())];
+    if location.starts_with('?') {
+        return format!("{root}{path}{location}");
+    }
+    if location.is_empty() || location.starts_with('#') {
+        let unfragmented = &tail[..tail.find('#').unwrap_or(tail.len())];
+        return format!("{root}{unfragmented}{location}");
+    }
     let directory = &path[..path.rfind('/').map_or(0, |slash| slash + 1)];
     let directory = if directory.is_empty() { "/" } else { directory };
     format!("{root}{directory}{location}")
 }
 
-/// The scheme, host and port of `url`, lowercased, with the scheme's default port filled in.
+/// The index of the `:` that ends the scheme `text` starts with, if it starts with one.
+fn scheme_end(text: &str) -> Option<usize> {
+    let end = text.find(':')?;
+    let scheme = &text.as_bytes()[..end];
+    let valid = scheme.first().is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
+    valid.then_some(end)
+}
+
+/// The scheme, authority and port of `url`, lowercased, with the scheme's default port filled in.
+///
+/// The authority here is everything up to the first `/`, compared whole and never split into
+/// user information and host. URL parsers disagree on where the host starts and ends once that
+/// text holds an `@`, a backslash, a `?` or a `#`, so the transport may read a host other than
+/// the one a split here would find. Two URLs that spell that text alike are one host to every
+/// parser.
 fn origin(url: &str) -> (String, String, String) {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     let scheme = scheme.to_ascii_lowercase();
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let port_start = match host_port.rfind(']') {
-        Some(end) => host_port[end..].find(':').map(|colon| end + colon),
-        None => host_port.rfind(':'),
+    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
+    let port_start = match authority.rfind(']') {
+        Some(end) => authority[end..].find(':').map(|colon| end + colon),
+        None => authority.rfind(':'),
     };
     let (host, port) = match port_start {
-        Some(colon) => (&host_port[..colon], host_port[colon + 1..].to_string()),
-        None => (host_port, String::new()),
+        Some(colon) => (&authority[..colon], authority[colon + 1..].to_string()),
+        None => (authority, String::new()),
     };
     let port = if port.is_empty() {
         if scheme == "https" { "443" } else { "80" }.to_string()

@@ -24,12 +24,11 @@ use std::fmt::Write as _;
 use gnr8::sdk::builtins::SdkPackageMetadata;
 
 use crate::graph::ApiGraph;
-use crate::rust_layout::rust_str;
+use crate::rust_layout::{rust_str, LINT_ALLOWS};
 use crate::rust_names::{escape_keyword, snake};
 use crate::sdk::bundle::{check_unique_file_names, SdkFile};
 use crate::sdk::emit_common::{
     file_stem, operation_file_name, operation_group_file_name, operation_group_name,
-    request_body_models_of, RequestBodyEncoding,
 };
 use crate::sdk::layout::{OperationFileSplit, SdkFileLayout};
 use crate::CoreError;
@@ -44,12 +43,6 @@ const ERRORS: &str = include_str!("runtime/errors.rs.txt");
 
 /// The multipart file type and body encoder, written when an operation sends multipart.
 const MULTIPART: &str = include_str!("runtime/multipart.rs.txt");
-
-/// The inner attribute the root carries: what `RustModels` allows, for the same reasons.
-const LINT_ALLOWS: &str =
-    "#![allow(\n    dead_code,\n    missing_docs,\n    unreachable_pub,\n    \
-                           clippy::style,\n    clippy::complexity,\n    clippy::pedantic,\n    \
-                           clippy::nursery\n)]\n";
 
 /// The items of `client.rs` the root re-exports, in the order `rustfmt` sorts them.
 const CLIENT_EXPORTS: [&str; 10] = [
@@ -101,18 +94,10 @@ pub(crate) fn generate_files(
     } else {
         layout.clone()
     };
-    let mut multipart = BTreeSet::new();
-    for op in &graph.operations {
-        for body in request_body_models_of(op, graph)? {
-            if body.encoding == RequestBodyEncoding::Multipart {
-                multipart.insert(body.schema_id);
-            }
-        }
-    }
-    let types = Types::new(graph);
+    let types = Types::new(graph)?;
     let operations = operations::render(graph, &types)?;
     let sdk = crate::rustmodels::SdkModels {
-        multipart: &multipart,
+        file_models: types.file_models(),
     };
     let models = crate::rustmodels::generate_sdk_files(graph, selected, &model_layout, &sdk)?;
     let (operations, mut files) = match (operations, models) {

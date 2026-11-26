@@ -1220,9 +1220,29 @@ const UNCOPIED_OUTPUT_DIRECTORIES: &[&str] = &[
 /// Copy a real output directory into the temp tree, skipping caches and anything that is not a
 /// plain file or directory.
 ///
+/// A crate root's `target` directory is Cargo's build output and is skipped too. Only there: deeper
+/// in, or in a tree with no `Cargo.toml`, `target` can be a source directory, such as an operation
+/// group or a package of that name.
+///
 /// Symlinks are skipped rather than followed: the temp tree must stay a self-contained copy, and a
 /// link out of the output directory would make it one that reaches back into the project.
 pub(crate) fn copy_output_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    let build_directory = source
+        .join("Cargo.toml")
+        .is_file()
+        .then_some(CARGO_BUILD_DIRECTORY);
+    copy_tree(source, destination, build_directory)
+}
+
+/// Cargo's build directory beside a crate's `Cargo.toml`.
+const CARGO_BUILD_DIRECTORY: &str = "target";
+
+/// [`copy_output_tree`] of `source`, also skipping its own directory named `build_directory`.
+fn copy_tree(
+    source: &Path,
+    destination: &Path,
+    build_directory: Option<&str>,
+) -> Result<(), String> {
     std::fs::create_dir_all(destination).map_err(|err| {
         format!(
             "failed to create readiness temp dir '{}': {err}",
@@ -1250,13 +1270,12 @@ pub(crate) fn copy_output_tree(source: &Path, destination: &Path) -> Result<(), 
             continue;
         }
         if file_type.is_dir() {
-            if name
-                .to_str()
-                .is_some_and(|name| UNCOPIED_OUTPUT_DIRECTORIES.contains(&name))
-            {
+            if name.to_str().is_some_and(|name| {
+                UNCOPIED_OUTPUT_DIRECTORIES.contains(&name) || build_directory == Some(name)
+            }) {
                 continue;
             }
-            copy_output_tree(&entry.path(), &destination.join(&name))?;
+            copy_tree(&entry.path(), &destination.join(&name), None)?;
         } else if file_type.is_file() {
             std::fs::copy(entry.path(), destination.join(&name))
                 .map_err(|err| format!("failed to copy '{}': {err}", entry.path().display()))?;
@@ -2091,11 +2110,11 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::{
-        diagnostic_counts, diagnostic_summary, link_typescript_node_modules, local_node_modules,
-        local_typescript_compiler, materialize_artifact_group, readiness_for_target,
-        reconcile_doctor_source_probe, text_output_excerpt, typescript_compiler,
-        unreached_model_notes, validate_typescript_package_entrypoints, MaterializedTarget,
-        TypeScriptCompiler,
+        copy_output_tree, diagnostic_counts, diagnostic_summary, link_typescript_node_modules,
+        local_node_modules, local_typescript_compiler, materialize_artifact_group,
+        readiness_for_target, reconcile_doctor_source_probe, text_output_excerpt,
+        typescript_compiler, unreached_model_notes, validate_typescript_package_entrypoints,
+        MaterializedTarget, TypeScriptCompiler,
     };
     use gnr8_engine::graph::{Diagnostic, DiagnosticCategory, SourceSpan};
     use gnr8_engine::sdk::{Artifact, ReadinessKind, ReadinessTarget};
@@ -2275,6 +2294,32 @@ mod tests {
 
         assert_eq!(readiness.status, "not_ready");
         assert!(readiness.reason.contains("did not emit its artifact"));
+    }
+
+    #[test]
+    fn a_crate_roots_build_directory_is_not_copied_but_a_source_directory_named_target_is() {
+        let root = temp_root("copy-target");
+        let source = root.join("source");
+        for file in [
+            "Cargo.toml",
+            "src/lib.rs",
+            "src/target/mod.rs",
+            "target/debug/build.bin",
+        ] {
+            let path = source.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, file).unwrap();
+        }
+        copy_output_tree(&source, &root.join("copy")).unwrap();
+        assert!(root.join("copy/src/lib.rs").is_file());
+        assert!(root.join("copy/src/target/mod.rs").is_file());
+        assert!(!root.join("copy/target").exists());
+
+        // Without a manifest, `target` at the root is a source directory like any other.
+        std::fs::remove_file(source.join("Cargo.toml")).unwrap();
+        copy_output_tree(&source, &root.join("package")).unwrap();
+        assert!(root.join("package/target/debug/build.bin").is_file());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

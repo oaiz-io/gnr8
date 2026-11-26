@@ -3875,12 +3875,9 @@ impl TargetExec for RustSdk {
         }
         let package = sdk_package(self.module_name())?;
         let projected = crate::graph::projection::for_generation(ir)?;
-        crate::sdk::emit_common::validate_sdk_base_path(&projected.base_path)?;
-        let selected = projected
-            .schemas
-            .iter()
-            .map(|schema| schema.id.as_str())
-            .collect();
+        let ir = &*projected;
+        crate::sdk::emit_common::validate_sdk_base_path(&ir.base_path)?;
+        let selected = ir.schemas.iter().map(|schema| schema.id.as_str()).collect();
         let manifest = if self.effective_package_metadata() {
             let name = crate::rustsdk::crate_name(&self.package_info().resolved_name(&package)?)?;
             Some(crate::rustsdk::Package {
@@ -3891,12 +3888,12 @@ impl TargetExec for RustSdk {
             None
         };
         let contract = if self.emits_contract_tests() {
-            Some(crate::verify::plan_contract_tests(&projected)?)
+            Some(crate::verify::plan_contract_tests(ir)?)
         } else {
             None
         };
         let mut files = crate::rustsdk::generate_files(
-            &projected,
+            ir,
             &selected,
             self.file_layout(),
             manifest.as_ref(),

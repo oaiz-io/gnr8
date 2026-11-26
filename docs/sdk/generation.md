@@ -47,6 +47,7 @@ derive the generated package name unless package metadata supplies a registry na
 | Go | Go 1.23, minimal client | compact | README + `reference.md` | `go.mod` + `PUBLISHING.md` | `contract_test.go` |
 | Python | Pydantic v2, minimal client | compact | README + `reference.md` | `pyproject.toml` + `PUBLISHING.md` | `contract_test.py` |
 | TypeScript | minimal fetch-based client | compact | README + `reference.md` | off by default | `contract.test.ts` |
+| Rust | `serde` models, blocking client over a caller-supplied `Transport` | compact | README + `reference.md` | `Cargo.toml` + `PUBLISHING.md` | `contract_test.rs` |
 
 Package metadata defaults to version `0.1.0`. `source_only()` disables generated docs and package
 metadata. `without_docs()` disables docs only; `package_metadata(bool)` controls metadata files.
@@ -484,6 +485,7 @@ Callers opt in per request with `WithFollowRedirects(true)` in Go,
 Python client enforces both policies even when an `OpenerDirector` is injected, and strips
 `Authorization`, `Cookie`, `Proxy-Authorization`, and configured header API-key credentials before a
 cross-origin redirect.
+
 
 ## Static companion files
 

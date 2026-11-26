@@ -10,31 +10,38 @@ use std::fmt::Write as _;
 
 use crate::graph::{ApiGraph, Operation, Param, Prim, Type};
 use crate::rust_layout::{
-    assignment, attribute, call, let_call, method_signature, pad, rust_str, signature, width,
-    RustType, INDENT,
+    assignment, attribute, call, constructor, let_call, method_signature, pad, rust_str, unique,
+    ConstructorField, RustType, INDENT, MAX_ARGUMENTS,
 };
 use crate::rust_names::{escape_keyword, field_idents, snake, type_ident};
+use crate::rustmodels;
 use crate::sdk::emit_common::{
-    binary_value_shape, check_path_parameters, join_path, operation_auth_alternatives,
+    check_path_parameters, join_path, multipart_file_models, operation_auth_alternatives,
     operation_prose, path_tokens, path_tokens_match, request_body_models_of, success_responses_of,
-    ApiKeyLocation, BinaryValueShape, HttpAuthScheme, OperationAuthScheme, RequestBodyEncoding,
+    ApiKeyLocation, FileModels, HttpAuthScheme, OperationAuthScheme, RequestBodyEncoding,
     SuccessResponses,
 };
 use crate::CoreError;
 
 use super::pagination::{self, Pagination};
 
-/// Method names the client defines itself, so no operation may take them.
-const CLIENT_METHODS: [&str; 3] = ["builder", "new", "with_options"];
+/// Method names the client has already, so no operation may take them: the ones it defines, and
+/// the ones deriving `Clone` gives it. An inherent method named like one of those would be the
+/// one `client.clone()` calls, in the pagination helpers and in a caller's code alike.
+const CLIENT_METHODS: [&str; 6] = [
+    "builder",
+    "clone",
+    "clone_from",
+    "new",
+    "to_owned",
+    "with_options",
+];
 
-/// The names an operation's own arguments take, so no path parameter may take them.
-const ARGUMENT_NAMES: [&str; 3] = ["body", "call", "params"];
-
-/// `rustfmt`'s default `struct_lit_width`: the widest struct literal body it keeps on one line.
-const STRUCT_LIT_WIDTH: usize = 18;
-
-/// Clippy's default `too-many-arguments-threshold`.
-const MAX_ARGUMENTS: usize = 7;
+/// The names a path parameter may not take: an operation's own arguments and locals (`body`,
+/// `call`, `params`), and the pages iterator's own fields (`client`, `done`), which sit beside the
+/// path arguments it stores. One list for every operation, so an argument keeps its name when
+/// its operation becomes paginated.
+const ARGUMENT_NAMES: [&str; 5] = ["body", "call", "client", "done", "params"];
 
 /// The runtime pieces the emitted operations reach, so the rest is not written.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +74,8 @@ pub(crate) struct Unit<'g> {
     pub(crate) methods: String,
     /// The public types `items` defines, re-exported from the root.
     pub(crate) exports: Vec<String>,
+    /// Whether `items` or `methods` name a model.
+    uses_models: bool,
 }
 
 /// Every operation, rendered, and the runtime pieces they reach.
@@ -92,23 +101,33 @@ pub(crate) fn module(doc: &str, units: &[&Unit<'_>]) -> String {
     }
     body.push_str("}\n");
     let mut text = format!("//! {doc}\n\nuse super::client::Call;\nuse super::errors::Error;\n");
-    if body.contains("models::") {
+    if units.iter().any(|unit| unit.uses_models) {
         text.push_str("use super::models;\n");
     }
     text.push_str(&body);
     text
 }
 
+/// The prefix the operations module names a model with, through its `models` import.
+const MODELS: &str = "models::";
+
 /// The Rust spelling of graph types inside the operations module.
 pub(crate) struct Types<'g> {
     /// Rust type name by schema id.
     idents: BTreeMap<&'g str, String>,
     bodies: BTreeMap<&'g str, &'g Type>,
+    /// The multipart request models with a file, which are sent as multipart and nothing else,
+    /// with the shape of each file field.
+    file_models: FileModels<'g>,
 }
 
 impl<'g> Types<'g> {
-    pub(crate) fn new(graph: &'g ApiGraph) -> Self {
-        Self {
+    /// # Errors
+    ///
+    /// Returns the shared SDK helpers' error for a graph they reject.
+    pub(crate) fn new(graph: &'g ApiGraph) -> Result<Self, CoreError> {
+        Ok(Self {
+            file_models: multipart_file_models(graph)?,
             idents: graph
                 .schemas
                 .iter()
@@ -121,51 +140,48 @@ impl<'g> Types<'g> {
                 .iter()
                 .map(|schema| (schema.id.as_str(), &schema.body))
                 .collect(),
+        })
+    }
+
+    /// The multipart request models with a file, with the shape of each file field.
+    pub(crate) const fn file_models(&self) -> &FileModels<'g> {
+        &self.file_models
+    }
+
+    /// The Rust name of the model `id`.
+    fn ident(&self, id: &str) -> Result<String, String> {
+        self.idents
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("a reference to `{id}`, which the target does not emit"))
+    }
+
+    /// The Rust name of the model `id` where an operation writes or reads it through Serde: a
+    /// JSON or form body, a reply, a parameter.
+    fn serde_ident(&self, id: &str) -> Result<String, String> {
+        if self.file_models.contains_key(id) {
+            return Err(rustmodels::file_model_reason(id));
         }
+        self.ident(id)
     }
 
     /// The model `id` as the operations module names it.
+    fn named(&self, id: &str) -> Result<RustType, String> {
+        Ok(RustType::leaf(format!("{}{}", MODELS, self.ident(id)?)))
+    }
+
+    /// The model `id` where an operation writes or reads it through Serde.
     pub(super) fn model(&self, id: &str) -> Result<RustType, String> {
-        self.idents
-            .get(id)
-            .map(|ident| RustType::leaf(format!("models::{ident}")))
-            .ok_or_else(|| format!("a reference to `{id}`, which the target does not emit"))
+        Ok(RustType::leaf(format!(
+            "{}{}",
+            MODELS,
+            self.serde_ident(id)?
+        )))
     }
 
     /// `ty` as an owned value, or why it has no faithful Rust type.
     pub(super) fn owned(&self, ty: &Type) -> Result<RustType, String> {
-        Ok(match ty {
-            Type::Primitive(prim) => RustType::leaf(primitive(prim)?),
-            Type::WellKnown(_) | Type::Enum(_) => RustType::leaf("String"),
-            Type::Array(items) => self.owned(items)?.inside("Vec"),
-            Type::Map { key, value } => {
-                if !matches!(**key, Type::Primitive(Prim::String)) {
-                    return Err(
-                        "a map whose keys are not strings: a JSON object key is a string"
-                            .to_string(),
-                    );
-                }
-                RustType::generic(
-                    "std::collections::BTreeMap",
-                    vec![RustType::leaf("String"), self.owned(value)?],
-                )
-            }
-            Type::Named(id) => self.model(id)?,
-            Type::Any {} => RustType::leaf("serde_json::Value"),
-            Type::Object(_) => {
-                return Err(
-                    "an inline object: declare it as a named type so it has a Rust name"
-                        .to_string(),
-                )
-            }
-            Type::Union(_) => {
-                return Err(
-                    "a union: the graph states no discriminator, so a decoder could not \
-                            tell its variants apart"
-                        .to_string(),
-                )
-            }
-        })
+        rustmodels::rust_type(ty, MODELS, &|id| self.serde_ident(id))
     }
 
     /// A path parameter's argument type, and whether the argument is already a reference.
@@ -180,7 +196,9 @@ impl<'g> Types<'g> {
                 Type::Primitive(Prim::String) | Type::WellKnown(_) | Type::Enum(_) => {
                     return Ok((RustType::leaf("&str"), true));
                 }
-                Type::Primitive(prim) => return Ok((RustType::leaf(primitive(prim)?), false)),
+                Type::Primitive(prim) => {
+                    return Ok((RustType::leaf(rustmodels::primitive(prim)?), false))
+                }
                 Type::Named(id) => {
                     let body = self.bodies.get(id.as_str()).ok_or_else(|| {
                         format!("a reference to `{id}`, which is not in the graph")
@@ -203,19 +221,6 @@ impl<'g> Types<'g> {
             }
         }
     }
-}
-
-/// The Rust type of a primitive, or why it has none.
-fn primitive(prim: &Prim) -> Result<&'static str, String> {
-    crate::rustmodels::rust_primitive(prim).ok_or_else(|| match prim {
-        Prim::Bytes => "a byte string: the graph does not state its JSON text encoding".to_string(),
-        Prim::Int { bits, signed } => format!(
-            "a {}{bits}-bit integer, which has no Rust integer type",
-            if *signed { "signed " } else { "unsigned " }
-        ),
-        Prim::Float { bits } => format!("a {bits}-bit float, which has no Rust float type"),
-        Prim::String | Prim::Bool => "an unsupported primitive".to_string(),
-    })
 }
 
 /// One parameter-struct field.
@@ -284,6 +289,23 @@ pub(super) enum Reply {
 }
 
 impl Plan<'_> {
+    /// Whether a type the operation's items or methods spell is a model: an argument, the body,
+    /// a parameter field, the reply or a page.
+    pub(super) fn uses_models(&self) -> bool {
+        let mut types: Vec<&RustType> = vec![&self.ret];
+        types.extend(self.path_args.iter().map(|(_, _, ty, _)| ty));
+        if let Some(body) = &self.body {
+            types.extend(body.choices.iter().map(|choice| &choice.owned));
+        }
+        if let Some((_, fields)) = &self.params {
+            types.extend(fields.iter().map(|field| &field.ty));
+        }
+        if let Some(pages) = &self.pagination {
+            types.extend(pages.types());
+        }
+        types.iter().any(|ty| ty.names_inside("models"))
+    }
+
     /// How the method reads its reply.
     pub(super) fn reply(&self) -> Reply {
         match self.reply {
@@ -398,6 +420,7 @@ pub(crate) fn render<'g>(
             items,
             methods,
             exports,
+            uses_models: plan.uses_models(),
         });
     }
     Ok(Ok(Operations {
@@ -409,14 +432,17 @@ pub(crate) fn render<'g>(
 
 /// `op` resolved alone, or `None` when the target refuses a position of it.
 ///
+/// This plans the call site of an operation whose SDK [`render`] accepted, with the same `types`.
+///
 /// # Errors
 ///
 /// Returns the shared SDK helpers' error for a graph they reject.
 pub(super) fn plan_one<'g>(
     graph: &'g ApiGraph,
+    types: &Types<'_>,
     op: &'g Operation,
 ) -> Result<Option<Plan<'g>>, CoreError> {
-    plan(graph, &Types::new(graph), op, &mut Vec::new())
+    plan(graph, types, op, &mut Vec::new())
 }
 
 /// Resolve `op`, recording every position the target refuses in `problems`.
@@ -448,7 +474,7 @@ fn plan<'g>(
         let Some(param) = path_params.iter().find(|p| &p.name == token) else {
             continue;
         };
-        let ident = unique(&escape_keyword(&snake(&param.name), "_"), &mut taken);
+        let ident = unique(&escape_keyword(&snake(&param.name), "_"), "_", &mut taken);
         match types.path_argument(&param.schema) {
             Ok((ty, borrowed)) => path_args.push((ident, *param, ty, borrowed)),
             Err(reason) => problems.push(format!(
@@ -516,7 +542,11 @@ fn plan_params<'g>(
         let mut fields = Vec::new();
         let mut field_names = BTreeSet::new();
         for param in request_params {
-            let ident = unique(&escape_keyword(&snake(&param.name), "_"), &mut field_names);
+            let ident = unique(
+                &escape_keyword(&snake(&param.name), "_"),
+                "_",
+                &mut field_names,
+            );
             match types.owned(&param.schema) {
                 Ok(ty) => {
                     let ty = if param.required {
@@ -550,7 +580,15 @@ fn plan_body(
     let mut choices = Vec::new();
     let mut variants = BTreeSet::new();
     for body in &bodies {
-        let model = match types.model(&body.schema_id) {
+        let model = match body.encoding {
+            RequestBodyEncoding::Json | RequestBodyEncoding::FormUrlEncoded => {
+                types.model(&body.schema_id)
+            }
+            RequestBodyEncoding::Multipart
+            | RequestBodyEncoding::Text
+            | RequestBodyEncoding::Binary => types.named(&body.schema_id),
+        };
+        let model = match model {
             Ok(model) => model,
             Err(reason) => {
                 problems.push(format!("operation `{}` request body: {reason}", op.id));
@@ -576,16 +614,18 @@ fn plan_body(
                     ));
                     continue;
                 };
+                let files = types.file_models.get(body.schema_id.as_str());
                 let mut parts = Vec::new();
                 for (field, ident) in fields.iter().zip(field_idents(fields)) {
-                    let file = binary_value_shape(&field.schema, graph)? != BinaryValueShape::Other;
+                    let file =
+                        files.is_some_and(|files| files.contains_key(field.json_name.as_str()));
                     parts.push((field.json_name.clone(), ident, file));
                 }
                 (BodyKind::Multipart(parts), model)
             }
         };
         let base = type_ident(&body.content_type).unwrap_or_else(|| "Body".to_string());
-        let variant = unique_camel(&base, &mut variants);
+        let variant = unique(&base, "", &mut variants);
         choices.push(BodyChoice {
             content_type: body.content_type.clone(),
             kind,
@@ -604,18 +644,6 @@ fn plan_body(
         required: first.required,
         enum_name,
     }))
-}
-
-/// `base`, or `base` numbered from 2 when `taken` holds it; the result joins `taken`.
-fn unique_camel(base: &str, taken: &mut BTreeSet<String>) -> String {
-    let mut name = base.to_string();
-    let mut n = 2;
-    while taken.contains(&name) {
-        name = format!("{base}{n}");
-        n += 1;
-    }
-    taken.insert(name.clone());
-    name
 }
 
 /// What `op` returns, the `Reply` method that reads it, and the statuses that carry it.
@@ -665,18 +693,6 @@ fn plan_reply(
         ret
     };
     (ret, reply, returns)
-}
-
-/// `base`, or `base` numbered from 2 when `taken` holds it; the result joins `taken`.
-fn unique(base: &str, taken: &mut BTreeSet<String>) -> String {
-    let mut name = base.to_string();
-    let mut n = 2;
-    while taken.contains(&name) {
-        name = format!("{base}_{n}");
-        n += 1;
-    }
-    taken.insert(name.clone());
-    name
 }
 
 /// Record every operation name and parameter type name that collides.
@@ -735,20 +751,12 @@ fn check_names(plans: &[Plan<'_>], types: &Types<'_>, problems: &mut Vec<String>
 
 /// The one error naming every refused position.
 pub(crate) fn refusal(problems: &[String]) -> CoreError {
-    let mut message = format!(
-        "RustSdk cannot represent {} graph position{} faithfully:",
-        problems.len(),
-        if problems.len() == 1 { "" } else { "s" }
-    );
-    for problem in problems {
-        message.push_str("\n  - ");
-        message.push_str(problem);
-    }
-    message.push_str(
-        "\nExclude the operation with .exclude(..), or see docs/sdk/rust-sdk.md for the shapes \
-         the target supports.",
-    );
-    CoreError::SdkGen { message }
+    rustmodels::refusal(
+        "RustSdk",
+        problems,
+        "Exclude the operation with .exclude(..), or see docs/sdk/rust-sdk.md for the shapes the \
+         target supports.",
+    )
 }
 
 /// Rustdoc lines for `text` at `indent`, through `cfg_attr(not(doctest))` so prose that looks
@@ -786,8 +794,6 @@ fn render_params(out: &mut String, plan: &Plan<'_>, name: &str, fields: &[ParamF
     }
     out.push_str("}\n\n");
 
-    let margin = pad(INDENT);
-    let _ = writeln!(out, "impl {name} {{");
     let doc = match (required.is_empty(), required.len() == fields.len()) {
         (true, _) => "/// The parameters with every one `None`, which sends none of them.\n",
         (false, true) => "/// The parameters, in name order.\n",
@@ -796,41 +802,15 @@ fn render_params(out: &mut String, plan: &Plan<'_>, name: &str, fields: &[ParamF
              /// Every other parameter starts as `None`, which leaves it out.\n"
         }
     };
-    for line in doc.lines() {
-        let _ = writeln!(out, "{margin}{line}");
-    }
-    let _ = writeln!(out, "{margin}#[must_use]");
-    if required.len() > MAX_ARGUMENTS {
-        let _ = writeln!(out, "{margin}#[allow(clippy::too_many_arguments)]");
-    }
-    let args: Vec<(&str, &RustType)> = required
+    let constructed: Vec<ConstructorField<'_>> = fields
         .iter()
-        .map(|field| (field.ident.as_str(), &field.ty))
-        .collect();
-    out.push_str(&signature(INDENT, "pub fn new", &args, " -> Self {"));
-    let values: Vec<String> = fields
-        .iter()
-        .map(|field| {
-            if field.param.required {
-                field.ident.clone()
-            } else {
-                format!("{}: None", field.ident)
-            }
+        .map(|field| ConstructorField {
+            ident: &field.ident,
+            ty: &field.ty,
+            required: field.param.required,
         })
         .collect();
-    let body = pad(2 * INDENT);
-    let joined = values.join(", ");
-    if width(&joined) <= STRUCT_LIT_WIDTH {
-        let _ = writeln!(out, "{body}Self {{ {joined} }}");
-    } else {
-        let _ = writeln!(out, "{body}Self {{");
-        for value in &values {
-            let _ = writeln!(out, "{}{value},", pad(3 * INDENT));
-        }
-        let _ = writeln!(out, "{body}}}");
-    }
-    let _ = writeln!(out, "{margin}}}");
-    out.push_str("}\n");
+    constructor(out, name, doc, &constructed);
 }
 
 fn render_method(out: &mut String, plan: &Plan<'_>, features: &mut Features) {
@@ -1020,10 +1000,20 @@ fn render_body_statements(out: &mut String, plan: &Plan<'_>, features: &mut Feat
     }
 }
 
-/// One statement per credential of each alternative the operation accepts.
+/// One statement per credential of each alternative the operation accepts, and one for the
+/// alternative that asks for none.
 fn render_auth(out: &mut String, plan: &Plan<'_>, features: &mut Features) {
     let indent = 2 * INDENT;
+    // With no credential in any alternative the operation is public, and the call states none.
+    if plan.auth.iter().all(Vec::is_empty) {
+        return;
+    }
     for (index, alternative) in plan.auth.iter().enumerate() {
+        if alternative.is_empty() {
+            // The alternative that asks for nothing: the runtime has to be told it exists, or a
+            // client with no credential would fail a call the operation accepts anonymous.
+            out.push_str(&call(indent, "call.anonymous", &[index.to_string()], ";"));
+        }
         for scheme in alternative {
             match scheme {
                 OperationAuthScheme::Http {

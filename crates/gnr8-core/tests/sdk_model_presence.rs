@@ -247,6 +247,15 @@ fn rust_models_take_options_from_the_direction_the_schema_is_reached_from() {
 }
 
 #[test]
+fn rust_sdk_docs_name_the_models_the_crate_defines() {
+    // `Shared` is projected into `SharedInput` and `SharedOutput`, so a sample that names
+    // `Shared` would not compile against the crate.
+    let out = rust_sdk(&graph());
+    assert!(out.contains("models::SharedInput::new("), "{out}");
+    assert!(!out.contains("models::Shared::"), "{out}");
+}
+
+#[test]
 fn typescript_interfaces_mark_optional_from_the_direction_the_schema_is_reached_from() {
     let out = gnr8_engine::tssdk::generate(&graph(), "presence", "/api")
         .expect("TypeScript SDK generation must succeed");

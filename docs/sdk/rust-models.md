@@ -236,6 +236,7 @@ allows, for the generated tree only, the lints whose answer the API decides rath
 | `dead_code` | a crate need not use every model it selects |
 | `missing_docs` | the graph has prose for some fields and not for others |
 | `unreachable_pub` | the crate chooses whether `models` is public |
+| `unused_imports` | a crate that declares `models` privately may use only some of the models the split layout's `mod.rs` re-exports |
 | `clippy::style`, `clippy::complexity` | they judge names, prose and shape: a field the API calls `foo`, members sharing a prefix, a deeply nested map |
 | `clippy::pedantic`, `clippy::nursery` | opt-in groups, for the same reason |
 

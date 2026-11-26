@@ -246,4 +246,7 @@ fn rust_models_lifecycle_over_the_fixture() {
     let root_module = std::fs::read_to_string(models.join("mod.rs")).unwrap();
     assert!(!root_module.contains("JobOutput"), "{root_module}");
     assert!(succeed(&root, &["check"]).contains("up to date"));
+
+    // A failed run leaves its copy behind to inspect; a passing one removes it.
+    let _ = std::fs::remove_dir_all(&root);
 }

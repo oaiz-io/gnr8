@@ -64,7 +64,8 @@ pub mod api;
 ```
 
 Generated code names its own items through `self::` and `super::` only, so the tree is the same
-wherever it is mounted.
+wherever it is mounted. A private `mod api;` builds without warnings too, however few of its items
+the crate uses.
 
 ## The transport
 
@@ -94,7 +95,7 @@ transport's defaults. A closure is a transport too:
 
 ```rust
 let client = Client::new("https://api.example.com", |request: &Request| {
-    my_http_client.send(request) // map to Response, or to TransportError::new(..)
+    my_http_client.send(request) // map to Response, or to TransportError::with_source(..)
 });
 ```
 
@@ -103,7 +104,8 @@ let client = Client::new("https://api.example.com", |request: &Request| {
 `fixtures/rust-sdk/consumer/src/unix.rs` is a complete, standard-library-only transport that sends
 each request as HTTP/1.0 over a Unix socket, to a relay that forwards it and adds the credential. It
 opens one connection per exchange, sends `Connection: close`, refuses a header with a line break,
-and reads the reply to the end of the stream up to a bound. Build the client with
+and reads the reply to the end of the stream up to a bound. A failed socket operation becomes a
+`TransportError` whose source is the `io::Error`. Build the client with
 `.transport_auth()` so it attaches no credential of its own:
 
 ```rust
@@ -116,7 +118,8 @@ let client = Client::builder("http://api.internal", UnixSocketTransport::new("/r
 
 Any blocking HTTP client works the same way: build its request from `Request`, send it without
 following redirects, and copy the status, headers and body into `Response`. Map a failure to send
-or receive into `TransportError::new(message)`.
+or receive into `TransportError::with_source(message, error)`, which keeps the client's error as
+the cause `source()` returns, or into `TransportError::new(message)` when there is none.
 
 ## Calls
 
@@ -136,12 +139,14 @@ let slow = client
 A method takes its path parameters in path order, then the body, then `&{Op}Params` when the
 operation has query, header or cookie parameters. A params struct is built with `new` over its
 required parameters; every other field starts as `None`, which sends nothing. A text path parameter
-is a `&str`; a number, boolean or named enum is taken by value.
+is a `&str`; a number, boolean or named enum is taken by value. A path parameter named `body`,
+`call`, `client`, `done` or `params` takes a numbered name (`client_2`): the generated code uses
+those names itself.
 
 | Body | Argument |
 |---|---|
 | JSON, form | `&models::Model` |
-| multipart | `&models::Model`; a file field is a `MultipartFile` (or `Vec<MultipartFile>`) |
+| multipart | `&models::Model`; a byte-string field is a file, a `MultipartFile` (or `Vec<MultipartFile>`) |
 | text | `&str` |
 | binary | `&[u8]` |
 | several media types | `&{Op}Body`, an enum with one variant per media type |
@@ -180,7 +185,9 @@ The client behaves as the Go, Python and TypeScript clients do.
 - **Credentials.** A credential setter exists for each scheme the graph declares:
   `bearer_token`, `basic_auth`, `api_key` (the key for every API-key scheme) and
   `api_key_for(scheme_or_name, key)`. A call that needs a credential the client was not given is
-  `Error::Auth`, before any request. `.transport_auth()` leaves authentication to the transport.
+  `Error::Auth`, before any request. An operation that also accepts anonymous calls is sent
+  without a credential when the client has none for it. `.transport_auth()` leaves authentication
+  to the transport.
 - **Retries.** `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE`, and operations marked idempotent, are
   retried on a transport error, a `5xx`, or a status the graph's runtime policy lists (`408` and
   `429` by default), honoring `Retry-After`, with doubling backoff from 100 ms. The waits of one
@@ -189,9 +196,26 @@ The client behaves as the Go, Python and TypeScript clients do.
   take `timeout × (max_retries + 1)` plus the waits.
 - **Redirects.** Never followed unless the call opts in with `follow_redirects(true)`. When it does,
   the client sends the next hop through the transport, and drops `Authorization`, `Cookie`,
-  `Proxy-Authorization` and header API keys on a hop to another origin.
-- **Hooks.** `on_request` may edit each attempt's `Request`; `on_response` sees each `Response`;
-  `on_error` sees the call's final error.
+  `Proxy-Authorization` and header API keys on a hop to another origin. A hop stays on the origin
+  only when its scheme, its port and everything else before the first `/` are spelled alike, so a
+  `Location` with user information, a backslash, a `?` or a `#` there is another origin. So is
+  an absolute `Location` without user information when the base URL has some.
+
+  A `Location` is resolved against the URL of the request that received it, as RFC 3986 resolves
+  a reference. One that starts with a scheme (`https:`, `mailto:`) is absolute and sent as it is;
+  `//host/path` keeps the scheme; `/path` keeps the scheme and authority; `?query` keeps the path
+  too; any other is relative to the path's last `/`. A base URL without `scheme://`, such as
+  `localhost:8080` or the empty base of a socket transport, keeps everything before its path in
+  place of a scheme and authority: `/moved` from `localhost:8080/items` is `localhost:8080/moved`,
+  and from `/items` is `/moved`. Dot segments are left for the transport to resolve.
+- **Hooks.** `on_request` may edit each attempt's `Request`; each attempt starts from the request
+  as the call built it, not from the previous attempt's edits. `on_response` sees each `Response`.
+  `on_error` sees the call's final error when that is a transport error or a rejected status. It
+  does not run for a reply that fails to decode, for an undeclared `2xx`, or for a call refused
+  before anything is sent (`Error::Auth`, `Error::Encode`).
+- **Headers.** A line break in a header the client assembles (a parameter, a default header, a
+  credential or an idempotency key) fails the call with `Error::Encode` before anything is sent,
+  since no HTTP stack under the client would refuse it.
 
 ## Errors
 
@@ -208,6 +232,11 @@ match client.get_book("missing") {
 
 `ApiError` carries the status, the headers and the raw body, with `message()`, `slug()`, `hints()`,
 `request_id()`, `json_body()` and `decode::<T>()` to read them. `Error` is `#[non_exhaustive]`.
+
+`Error` prints the error it wraps, and its `source()` is that error's own cause: for a
+`TransportError` built with `with_source`, the transport's `io::Error` or HTTP-client error. A
+reporter that walks the chain prints each message once. `TransportError` is `Clone` and keeps its
+cause when cloned; it is not `PartialEq`, since a cause of any error type has no equality.
 
 ## Graph shapes
 
@@ -227,11 +256,15 @@ These are refused, in one error that names every position:
 - an inline object: declare it as a named type so it has a Rust name;
 - a byte string inside JSON, directly or through an alias: the graph does not state its text
   encoding;
+- a multipart request model with a file that an operation also sends as JSON or a form, reads
+  from a reply or takes as a parameter, or that another model holds: a file is sent as multipart
+  and nothing else. A multipart request model with no file is a model like any other, and one
+  operation may send it as JSON, as a form and as multipart;
 - a map keyed by anything but a string, and a number of any other width;
 - an alias that refers to itself;
 - a Rust name that collides or is reserved (two operations with one method name, a parameter type
-  named like a model, an operation named `new`, `builder` or `with_options`): rename it with
-  `RenameOperation` or `RenameType`.
+  named like a model, an operation named `new`, `builder`, `with_options`, `clone`, `clone_from`
+  or `to_owned`): rename it with `RenameOperation` or `RenameType`.
 
 `.exclude(..)` removes an operation, and the models only it reaches, from this target alone. Python-
 and TypeScript-sourced services usually declare unions, so the target refuses them until those

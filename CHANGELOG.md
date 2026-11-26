@@ -36,9 +36,10 @@ must move the minor version.
 ### Added
 
 - `RustSdk` target: a blocking Rust client over a `Transport` the caller supplies, one method per
-  operation, the models, errors, `README.md`, `reference.md` and contract tests, at the breadth of
-  the Go, Python and TypeScript SDKs. The generated code depends on `serde` and `serde_json` alone:
-  no async runtime, no HTTP or TLS crate. It sends every parameter location and style, JSON, form,
+  operation, the models, errors, `README.md`, `reference.md` and contract tests. Unlike the Go,
+  Python and TypeScript SDKs it ships no HTTP client, refuses unions and byte strings inside JSON,
+  and has no generated CLI. The generated code depends on `serde` and `serde_json` alone: no async
+  runtime, no HTTP or TLS crate. It sends every parameter location and style, JSON, form,
   multipart, text and binary bodies (and an `{Op}Body` enum for several media types), reads JSON,
   text, binary and empty replies, and ports the other clients' credentials, transport-delegated
   auth, retries, timeouts, idempotency keys, hooks and opt-in redirects that drop credentials across
@@ -61,11 +62,26 @@ must move the minor version.
   collide; a rename is written only where Serde's own name for the field or variant is not the wire
   name, and a struct with camel-case wire names states `rename_all = "camelCase"` once. The source
   is laid out as `rustfmt` lays it out by default and passes `cargo clippy` with warnings denied,
-  so a consuming crate formats and lints it like its own code. An inline enum is a `String` with
-  its members in the field's docs. A union, a byte
-  string, an inline object, an integer or float of a width Rust lacks, a map keyed by
+  so a consuming crate formats and lints it like its own code. An inline enum is a `String`. A
+  union, a byte string, an inline object, an integer or float of a width Rust lacks, a map keyed by
   anything but a string, a self-referential alias, and a colliding or reserved Rust type name fail
   generation with one error naming every schema and field. See `docs/sdk/rust-models.md`.
+
+### Fixed
+
+- A `RustModels` or `RustSdk` tree declared with a private `mod` builds with warnings denied. Its
+  root re-exports every public type, and each one the crate did not use was an `unused import`
+  warning; the root's lint allowances now include `unused_imports`.
+- The `RustSdk` client refuses a line break in any header it assembles (a parameter, a default
+  header, a credential or an idempotency key) with `Error::Encode` before anything is sent. A
+  header value such as `"abc\r\nX-Injected: yes"` used to reach the transport unchanged, and a
+  transport that writes HTTP by hand would have sent it as two headers.
+- The `RustSdk` `TransportError` keeps its cause: `TransportError::with_source(message, error)` takes
+  a transport's `io::Error` or HTTP-client error and returns it from `source()`, as the Go and
+  Python clients hand back the underlying error. It stays `Clone` and is no longer `PartialEq` or
+  `Eq`.
+- The `RustSdk` `Error` no longer returns the error it prints from `source()`; it returns that
+  error's own cause, so a reporter that walks the chain prints each message once.
 
 ## 0.23.0 — 2026-11-12
 

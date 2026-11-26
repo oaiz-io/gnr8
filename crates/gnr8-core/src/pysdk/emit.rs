@@ -36,8 +36,8 @@ use crate::graph::{
 use crate::sdk::emit_common::PaginationNames;
 use crate::sdk::emit_common::{
     binary_value_shape, check_path_parameters, error_response_bodies_of, is_json_object_key,
-    join_path, operation_auth_alternatives, operation_prose, path_tokens, path_tokens_match,
-    quoted_string_literal, request_body_models_of, schema_is_multipart_request, split_words,
+    is_multipart_file_model, join_path, operation_auth_alternatives, operation_prose, path_tokens,
+    path_tokens_match, quoted_string_literal, request_body_models_of, split_words,
     success_responses_of, ApiKeyLocation, BinaryValueShape, HttpAuthScheme, OperationApiKeyScheme,
     OperationAuthScheme, RequestBodyEncoding, RequestBodyModel, SuccessResponses,
     UniqueSchemaNames,
@@ -640,24 +640,6 @@ fn py_model_field_type(
     }
 }
 
-fn is_multipart_file_schema(graph: &ApiGraph, schema_id: &str) -> Result<bool, CoreError> {
-    if !schema_is_multipart_request(graph, schema_id)? {
-        return Ok(false);
-    }
-    let Some(schema) = graph.schemas.iter().find(|schema| schema.id == schema_id) else {
-        return Ok(false);
-    };
-    let Type::Object(fields) = &schema.body else {
-        return Ok(false);
-    };
-    for field in fields {
-        if binary_value_shape(&field.schema, graph)? != BinaryValueShape::Other {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Map a neutral [`Prim`] to its Python type. Integer width is irrelevant in Python (`int` is
 /// arbitrary-precision) and a float is `float`; a byte string maps to `bytes`.
 fn py_primitive(prim: &Prim) -> &'static str {
@@ -701,7 +683,7 @@ pub(crate) fn emit_models_with_style(
         schema_refs.push((
             schema,
             directions_of(&directions, &schema.id),
-            is_multipart_file_schema(graph, &schema.id)?,
+            is_multipart_file_model(graph, &schema.id)?,
         ));
     }
     let imports = compute_model_imports(&schema_refs, false)?;
@@ -778,7 +760,7 @@ pub(crate) fn emit_model_schema(
         Type::Object(_) => model_dependencies(&schema.body, graph, &schema.name),
         _ => Vec::new(),
     };
-    let multipart_file_schema = is_multipart_file_schema(graph, &schema.id)?;
+    let multipart_file_schema = is_multipart_file_model(graph, &schema.id)?;
     let imports = compute_model_imports(
         &[(schema, directions, multipart_file_schema)],
         !deps.is_empty(),

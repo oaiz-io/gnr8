@@ -6,7 +6,7 @@ use crate::docs::model::{
     OperationDoc, PageRef, PaginationDoc, Prose, ReplyDoc, RequestBodyDoc, ResponsesDoc, SdkDoc,
     SdkSamples, Table,
 };
-use crate::docs::sample::{error_reply_doc, http_request, reply_doc, sdk_samples};
+use crate::docs::sample::{error_reply_doc, http_request, reply_doc, sdk_samples, CallRenderer};
 use crate::graph::{
     ApiGraph, MediaExample, Operation, OperationDocsPolicy, PaginationMode, PaginationTermination,
     Param,
@@ -42,11 +42,31 @@ const PARAMETER_COLUMNS: [&str; 7] = [
 
 const RESPONSE_COLUMNS: [&str; 5] = ["Status", "Body", "Media types", "Headers", "Description"];
 
-/// Everything one operation's page prints.
-pub(super) fn operation_doc(
+/// Every operation's page, in graph order. Each SDK's call-site renderer is built once, for all
+/// of them.
+pub(super) fn operation_docs(
     graph: &ApiGraph,
     nav: &Nav<'_>,
     sdks: &[(SiblingSdk<'_>, SdkDoc)],
+    published_diagnostics: &[&crate::graph::Diagnostic],
+) -> Result<Vec<OperationDoc>, CoreError> {
+    let renderers = sdks
+        .iter()
+        .map(|(sdk, _)| CallRenderer::new(graph, *sdk))
+        .collect::<Result<Vec<_>, CoreError>>()?;
+    graph
+        .operations
+        .iter()
+        .map(|op| operation_doc(graph, nav, sdks, &renderers, published_diagnostics, op))
+        .collect()
+}
+
+/// Everything one operation's page prints.
+fn operation_doc(
+    graph: &ApiGraph,
+    nav: &Nav<'_>,
+    sdks: &[(SiblingSdk<'_>, SdkDoc)],
+    renderers: &[CallRenderer<'_>],
     published_diagnostics: &[&crate::graph::Diagnostic],
     op: &Operation,
 ) -> Result<OperationDoc, CoreError> {
@@ -55,7 +75,7 @@ pub(super) fn operation_doc(
         .operation_docs
         .iter()
         .find(|policy| policy.operation_id == op.id);
-    let (example, shown) = example_doc(graph, op, sdks)?;
+    let (example, shown) = example_doc(graph, op, sdks, renderers)?;
     let cli = cli_docs(graph, op, sdks)?;
     let group = op.group.as_deref().and_then(|name| {
         nav.groups
@@ -110,10 +130,13 @@ struct ShownExamples {
 
 /// The sampled exchange and one call per sibling SDK, or the refusal that stands in for all of
 /// them, with the declared examples the exchange prints.
+///
+/// `renderers` holds each of `sdks`' call-site renderer, in the same order.
 fn example_doc(
     graph: &ApiGraph,
     op: &Operation,
     sdks: &[(SiblingSdk<'_>, SdkDoc)],
+    renderers: &[CallRenderer<'_>],
 ) -> Result<(ExampleDoc, ShownExamples), CoreError> {
     let sample = match sample_operation(op, graph)?.for_docs() {
         Sampled::Sample(sample) => sample,
@@ -142,10 +165,11 @@ fn example_doc(
     let error_reply = error_reply_doc(graph, op)?;
     let per_sdk = sdks
         .iter()
-        .map(|(sdk, doc)| match &doc.identity {
+        .zip(renderers)
+        .map(|((sdk, doc), renderer)| match &doc.identity {
             None => Ok(SdkSamples::NoIdentity),
             Some(identity) => sdk_samples(
-                graph,
+                renderer,
                 op,
                 &sample,
                 &reply,

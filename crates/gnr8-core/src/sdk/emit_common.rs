@@ -2916,6 +2916,73 @@ pub(crate) fn schema_is_multipart_request(
     Ok(false)
 }
 
+/// The file fields of the object schema `schema_id`, each with its shape: a field that is a byte
+/// string or an array of them. Empty when the schema is not an object or has none.
+pub(crate) fn file_fields<'g>(
+    graph: &'g ApiGraph,
+    schema_id: &str,
+) -> Result<BTreeMap<&'g str, BinaryValueShape>, CoreError> {
+    let mut files = BTreeMap::new();
+    let Some(Type::Object(fields)) = graph
+        .schemas
+        .iter()
+        .find(|schema| schema.id == schema_id)
+        .map(|schema| &schema.body)
+    else {
+        return Ok(files);
+    };
+    for field in fields {
+        let shape = binary_value_shape(&field.schema, graph)?;
+        if shape != BinaryValueShape::Other {
+            files.insert(field.json_name.as_str(), shape);
+        }
+    }
+    Ok(files)
+}
+
+/// Whether `schema_id` is a multipart request model with a file: one some operation sends as a
+/// multipart body, with at least one [`file_fields`] entry.
+pub(crate) fn is_multipart_file_model(
+    graph: &ApiGraph,
+    schema_id: &str,
+) -> Result<bool, CoreError> {
+    Ok(
+        schema_is_multipart_request(graph, schema_id)?
+            && !file_fields(graph, schema_id)?.is_empty(),
+    )
+}
+
+/// Each multipart request model with a file, by schema id, with its [`file_fields`].
+pub(crate) type FileModels<'g> = BTreeMap<&'g str, BTreeMap<&'g str, BinaryValueShape>>;
+
+/// Every multipart request model with a file: the one derivation of which fields are files, for
+/// a target that consults it from several places.
+pub(crate) fn multipart_file_models(graph: &ApiGraph) -> Result<FileModels<'_>, CoreError> {
+    let mut models = BTreeMap::new();
+    for op in &graph.operations {
+        for body in request_body_models_of(op, graph)? {
+            if body.encoding != RequestBodyEncoding::Multipart {
+                continue;
+            }
+            let Some(schema) = graph
+                .schemas
+                .iter()
+                .find(|schema| schema.id == body.schema_id)
+            else {
+                continue;
+            };
+            if models.contains_key(schema.id.as_str()) {
+                continue;
+            }
+            let files = file_fields(graph, &schema.id)?;
+            if !files.is_empty() {
+                models.insert(schema.id.as_str(), files);
+            }
+        }
+    }
+    Ok(models)
+}
+
 impl SuccessResponses {
     /// Whether at least one declared success has no body while another has a typed body.
     pub(crate) fn has_bodyless_alternative(&self) -> bool {

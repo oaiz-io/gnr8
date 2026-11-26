@@ -125,6 +125,33 @@ fn a_listing_sends_its_query_and_header_and_pages_through_the_cursor() {
 }
 
 #[test]
+fn an_unreachable_relay_is_a_transport_error_whose_chain_names_each_cause_once() {
+    let path = std::env::temp_dir().join(format!("notes-relay-absent-{}.sock", std::process::id()));
+    let client = Client::builder("http://notes.internal", UnixSocketTransport::new(path))
+        .transport_auth()
+        .max_retries(0)
+        .build();
+    let error = client.get_note("n1").unwrap_err();
+    assert!(matches!(error, Error::Transport(_)), "{error}");
+
+    // What a reporter prints: each error in the chain, outermost first.
+    let mut chain = Vec::new();
+    let mut next: Option<&(dyn std::error::Error + 'static)> = Some(&error);
+    while let Some(current) = next {
+        chain.push(current.to_string());
+        next = current.source();
+    }
+    let cause = std::error::Error::source(&error)
+        .and_then(|source| source.downcast_ref::<std::io::Error>())
+        .expect("the io::Error is the transport error's source");
+    assert_eq!(cause.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(
+        chain,
+        ["cannot reach the relay".to_string(), cause.to_string()]
+    );
+}
+
+#[test]
 fn a_create_sends_json_and_a_rejection_is_an_api_error() {
     let (path, relay) = relay(
         "create",

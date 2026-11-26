@@ -240,4 +240,7 @@ fn rust_sdk_lifecycle_over_the_fixture() {
         "consumer tests",
         &["test", "--locked", "--quiet"],
     );
+
+    // A failed run leaves its copy behind to inspect; a passing one removes it.
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -61,7 +61,7 @@ impl Iterator for ListNotesPages {
 /// The items of every page of `list_notes`, each page fetched when the iteration reaches it.
 pub struct ListNotesItems {
     pages: ListNotesPages,
-    items: std::vec::IntoIter<models::Note>,
+    items: ::std::vec::IntoIter<models::Note>,
 }
 
 impl Iterator for ListNotesItems {

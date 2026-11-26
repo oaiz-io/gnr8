@@ -67,6 +67,7 @@ paths:
       operationId: deleteItem
       parameters:
         - { name: itemId, in: path, required: true, schema: { type: string } }
+      security: [ { Bearer: [] }, {} ]
       responses:
         "204": { description: gone }
   /items/{itemId}/archive:
@@ -324,6 +325,19 @@ fn a_missing_credential_fails_before_any_request_unless_the_transport_authentica
 }
 
 #[test]
+fn an_operation_that_also_accepts_anonymous_calls_sends_a_credential_only_when_it_has_one() {
+    let (transport, seen) = recording(vec![reply(204, &[], b"")]);
+    let client = Client::new("https://shop.test", transport);
+    client.delete_item("x").unwrap();
+    assert_eq!(header(&seen.lock().unwrap()[0], "Authorization"), None);
+
+    let (transport, seen) = recording(vec![reply(204, &[], b"")]);
+    let client = Client::builder("https://shop.test", transport).bearer_token("t").build();
+    client.delete_item("x").unwrap();
+    assert_eq!(header(&seen.lock().unwrap()[0], "Authorization"), Some("Bearer t"));
+}
+
+#[test]
 fn text_binary_and_empty_replies_decode_by_kind() {
     let (transport, seen) = recording(vec![
         reply(200, &[], "nöte".as_bytes()),
@@ -374,6 +388,10 @@ fn retries_follow_the_policy_and_hooks_see_each_attempt() {
     assert_eq!(calls.len(), 3);
     assert_eq!(header(&calls[2], "X-Hook"), Some("test"));
     assert_eq!(header(&calls[2], "X-Default"), Some("d"));
+    // Each attempt starts from the request as the call built it, not from the last one's edits.
+    for call in calls.iter() {
+        assert_eq!(call.headers.iter().filter(|(name, _)| name == "X-Hook").count(), 1);
+    }
     assert_eq!(
         *events.lock().unwrap(),
         ["request getNote 0", "response 503", "request getNote 1", "response 429", "request getNote 2", "response 200"]
@@ -428,6 +446,80 @@ fn redirects_are_followed_only_on_request_and_drop_credentials_across_origins() 
     assert_eq!(calls[1].timeout, Some(Duration::from_secs(5)));
 }
 
+/// The second request of a call that follows one redirect to `location`.
+fn redirected(location: &str) -> Request {
+    let (transport, seen) = recording(vec![
+        reply(302, &[("Location", location)], b""),
+        reply(200, &[], ITEM),
+    ]);
+    let client = Client::builder("https://shop.test", transport)
+        .header("Authorization", "Bearer secret")
+        .build()
+        .with_options(RequestOptions::new().follow_redirects(true));
+    assert!(client.follow_link("x").unwrap().is_some());
+    let calls = seen.lock().unwrap();
+    calls[1].clone()
+}
+
+#[test]
+fn a_redirect_keeps_credentials_only_when_its_authority_is_spelled_like_the_origin() {
+    for location in ["/moved", "https://shop.test/moved", "HTTPS://SHOP.test:443/moved"] {
+        let next = redirected(location);
+        assert_eq!(header(&next, "Authorization"), Some("Bearer secret"), "{location}");
+    }
+    // URL parsers disagree on the host of each of these, so none of them is the origin.
+    for location in [
+        "https://evil.test\\@shop.test/steal",
+        "https://evil.test@shop.test/steal",
+        "https://shop.test@evil.test/steal",
+        "https://shop.test:443@evil.test/steal",
+        "https://shop.test\\@evil.test/steal",
+        "https://shop.test#@evil.test/steal",
+        "https://shop.test?@evil.test/steal",
+    ] {
+        let next = redirected(location);
+        assert_eq!(next.url, location);
+        assert_eq!(header(&next, "Authorization"), None, "{location}");
+    }
+}
+
+/// The URL of every request a call against `base` sends while it follows `locations` in turn.
+fn followed(base: &str, locations: &[&str]) -> Vec<String> {
+    let mut replies: Vec<Response> =
+        locations.iter().map(|location| reply(302, &[("Location", location)], b"")).collect();
+    replies.push(reply(200, &[], ITEM));
+    let (transport, seen) = recording(replies);
+    let client = Client::new(base, transport)
+        .with_options(RequestOptions::new().follow_redirects(true));
+    assert!(client.follow_link("x").unwrap().is_some());
+    let calls = seen.lock().unwrap();
+    calls.iter().map(|call| call.url.clone()).collect()
+}
+
+#[test]
+fn a_redirect_resolves_against_the_url_it_came_from() {
+    let cases: &[(&str, &[&str], &str)] = &[
+        ("https://shop.test", &["/login?next=https://shop.test/x"], "https://shop.test/login?next=https://shop.test/x"),
+        ("https://shop.test", &["?page=2"], "https://shop.test/api/links/x?page=2"),
+        ("https://shop.test", &["#top"], "https://shop.test/api/links/x#top"),
+        ("https://shop.test", &["y"], "https://shop.test/api/links/y"),
+        ("https://shop.test", &["//cdn.test/y"], "https://cdn.test/y"),
+        ("https://shop.test", &["/secure", "?page=2"], "https://shop.test/secure?page=2"),
+        ("https://shop.test", &["mailto:a@shop.test"], "mailto:a@shop.test"),
+        ("localhost:8080", &["/moved"], "localhost:8080/moved"),
+        ("localhost:8080", &["?page=2"], "localhost:8080/api/links/x?page=2"),
+        ("localhost:8080", &["//cdn.test/y"], "cdn.test/y"),
+        ("", &["/moved"], "/moved"),
+        ("", &["/", "moved"], "/moved"),
+        ("", &["/", "?page=2"], "/?page=2"),
+        ("", &["/", "//cdn.test/y"], "cdn.test/y"),
+    ];
+    for (base, locations, expected) in cases {
+        let urls = followed(base, locations);
+        assert_eq!(urls.last().map(String::as_str), Some(*expected), "{base} {locations:?}");
+    }
+}
+
 #[test]
 fn an_idempotent_operation_sends_its_key_and_may_retry() {
     let (transport, seen) = recording(vec![reply(503, &[], b""), reply(201, &[], ITEM)]);
@@ -440,6 +532,81 @@ fn an_idempotent_operation_sends_its_key_and_may_retry() {
     let calls = seen.lock().unwrap();
     assert_eq!(calls.len(), 2);
     assert_eq!(header(&calls[1], "Idempotency-Key"), Some("once"));
+}
+
+/// Every message of `error`'s chain, outermost first, as a reporter that walks it prints them.
+fn chain(error: &(dyn std::error::Error + 'static)) -> Vec<String> {
+    let mut messages = Vec::new();
+    let mut next = Some(error);
+    while let Some(current) = next {
+        messages.push(current.to_string());
+        next = current.source();
+    }
+    messages
+}
+
+#[test]
+fn a_transport_error_keeps_its_cause_and_a_chain_names_each_message_once() {
+    #[derive(Debug)]
+    struct Refused;
+    impl std::fmt::Display for Refused {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("connection refused")
+        }
+    }
+    impl std::error::Error for Refused {}
+
+    let transport = |_: &Request| Err::<Response, _>(TransportError::with_source("cannot connect", Refused));
+    let client = Client::builder("https://shop.test", transport).max_retries(0).build();
+    let error = client.get_note("i").unwrap_err();
+    assert_eq!(chain(&error), ["cannot connect", "connection refused"]);
+    let Error::Transport(transport) = &error else {
+        panic!("expected a transport error: {error}");
+    };
+    let copy = transport.clone();
+    let cause = std::error::Error::source(&copy).expect("a clone keeps the cause");
+    assert!(cause.downcast_ref::<Refused>().is_some());
+    assert!(std::error::Error::source(&TransportError::new("plain")).is_none());
+
+    let (transport, _) = recording(vec![reply(400, &[], br#"{"message":"bad name"}"#)]);
+    let client = Client::builder("https://shop.test", transport).api_key("k").build();
+    let error = client.create_item(&models::NewItem::new("x".into())).unwrap_err();
+    assert_eq!(chain(&error), ["the API answered with status 400: bad name"]);
+}
+
+#[test]
+fn a_line_break_in_any_header_fails_the_call_before_anything_is_sent() {
+    let refused = |error: Error, name: &str| {
+        assert!(matches!(error, Error::Encode(_)), "{error}");
+        assert!(error.to_string().contains(&format!("header {name:?} must not contain a line break")), "{error}");
+    };
+    let mut params = crate::sdk::ListItemsParams::new();
+    params.x_trace = Some("abc\r\nX-Injected: yes".into());
+    let (transport, seen) = recording(Vec::new());
+    let client = Client::builder("https://shop.test", transport).api_key("k").build();
+    refused(client.list_items(&params).unwrap_err(), "X-Trace");
+    assert!(seen.lock().unwrap().is_empty());
+
+    let (transport, seen) = recording(Vec::new());
+    let client = Client::builder("https://shop.test", transport)
+        .header("X-Default", "a\nb")
+        .api_key("k")
+        .build();
+    refused(client.list_items(&Default::default()).unwrap_err(), "X-Default");
+    assert!(seen.lock().unwrap().is_empty());
+
+    let (transport, seen) = recording(Vec::new());
+    let client = Client::builder("https://shop.test", transport).api_key("k\r").build();
+    refused(client.list_items(&Default::default()).unwrap_err(), "X-Api-Key");
+    assert!(seen.lock().unwrap().is_empty());
+
+    let (transport, seen) = recording(Vec::new());
+    let client = Client::builder("https://shop.test", transport)
+        .api_key("k")
+        .build()
+        .with_options(RequestOptions::new().idempotency_key("once\r\nX-Injected: yes"));
+    refused(client.create_item(&models::NewItem::new("x".into())).unwrap_err(), "Idempotency-Key");
+    assert!(seen.lock().unwrap().is_empty());
 }
 "##;
 
@@ -720,6 +887,34 @@ fn the_crate_form_has_a_manifest_and_the_module_form_has_none() {
 }
 
 #[test]
+fn a_tree_mounted_privately_builds_without_warnings_using_one_item() {
+    // The root re-exports the runtime's types and each operation's own. A crate that declares the
+    // tree with a private `mod` and uses one of them leaves every other re-export unused.
+    let files = generate(
+        "private-mount",
+        SHOP,
+        shop_transforms(),
+        RustSdk::new()
+            .module("shop")
+            .to("api")
+            .package_metadata(false)
+            .split_files(),
+    );
+    let root = consumer("private-mount", "2024", &files, "api/", None);
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "#![deny(warnings)]\nmod sdk;\n\npub fn error_size() -> usize {\n    \
+         std::mem::size_of::<sdk::Error>()\n}\n",
+    )
+    .unwrap();
+    cargo(
+        &root,
+        "warns when mounted privately",
+        &["check", "--quiet", "--locked"],
+    );
+}
+
+#[test]
 fn a_client_without_credentials_carries_no_credential_code() {
     let spec = r#"
 openapi: 3.1.0
@@ -873,6 +1068,7 @@ paths:
   /note:
     post:
       operationId: postNote
+      description: "A note is text, where `models::Item` is JSON."
       requestBody:
         required: false
         content: { text/plain: { schema: { $ref: "#/components/schemas/Text" } } }
@@ -894,6 +1090,24 @@ paths:
           text/plain: { schema: { $ref: "#/components/schemas/Text" } }
           multipart/form-data: { schema: { $ref: "#/components/schemas/Upload" } }
       responses: { "204": { description: ok } }
+  /signup:
+    post:
+      operationId: signUp
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/Signup" } }
+          multipart/form-data: { schema: { $ref: "#/components/schemas/Signup" } }
+      responses: { "204": { description: ok } }
+  /clients/{client}/jobs/{done}:
+    get:
+      operationId: listJobs
+      parameters:
+        - { name: client, in: path, required: true, schema: { type: string } }
+        - { name: done, in: path, required: true, schema: { type: boolean } }
+        - { name: cursor, in: query, schema: { type: string } }
+      responses:
+        "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/CursorPage" } } } }
   /cursor:
     get:
       operationId: listCursor
@@ -965,6 +1179,13 @@ fn media_transforms() -> Vec<TransformStage> {
     vec![
         ConfigurePagination::cursor(
             OperationSelector::OperationId("listCursor".into()),
+            "cursor",
+            "next",
+            "items",
+        )
+        .into(),
+        ConfigurePagination::cursor(
+            OperationSelector::OperationId("listJobs".into()),
             "cursor",
             "next",
             "items",
@@ -1098,6 +1319,38 @@ fn a_body_in_several_media_types_is_sent_in_the_one_chosen() {
     assert_eq!(calls[0].body, br#"{"name":"a"}"#);
     assert_eq!(calls[1].body, b"plain");
     assert!(content_type(&calls[2]).starts_with("multipart/form-data"));
+}
+
+#[test]
+fn a_model_without_a_file_is_sent_as_json_and_as_multipart() {
+    let replies = (0..2).map(|_| Response { status: 204, headers: Vec::new(), body: Vec::new() }).collect();
+    let (client, seen) = recording(replies);
+    let mut signup = models::Signup::new("Ada".into());
+    signup.age = Some(36);
+    client.sign_up(&crate::sdk::SignUpBody::ApplicationJson(signup.clone())).unwrap();
+    client.sign_up(&crate::sdk::SignUpBody::MultipartFormData(signup)).unwrap();
+    let calls = seen.lock().unwrap();
+    assert_eq!(calls[0].body, br#"{"age":36,"name":"Ada"}"#);
+    assert_eq!(
+        parts(&calls[1]),
+        vec![
+            ("Content-Disposition: form-data; name=\"age\"".to_string(), "36".to_string()),
+            ("Content-Disposition: form-data; name=\"name\"".to_string(), "Ada".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn path_parameters_named_like_the_pages_fields_are_stored_beside_them() {
+    let (client, seen) = recording(vec![
+        ok(br#"{"items":[{"id":"1"}],"next":"c2"}"#),
+        ok(br#"{"items":[{"id":"2"}]}"#),
+    ]);
+    let params = crate::sdk::ListJobsParams::new();
+    let ids: Vec<String> = client.iter_list_jobs("acme", true, &params).map(|item| item.unwrap().id).collect();
+    assert_eq!(ids, ["1", "2"]);
+    let urls: Vec<String> = seen.lock().unwrap().iter().map(|r| r.url.clone()).collect();
+    assert_eq!(urls, ["http://media.test/clients/acme/jobs/true", "http://media.test/clients/acme/jobs/true?cursor=c2"]);
 }
 
 #[test]
@@ -1245,6 +1498,19 @@ fn split_layouts_put_each_operation_or_group_in_its_own_module() {
             !paths.contains(&"sdk/src/operations.rs"),
             "{label}: {paths:?}"
         );
+        // An operation module imports the models exactly when its code names one; prose that
+        // mentions one does not count.
+        for (path, text) in &files {
+            if !text.contains("\nimpl super::Client {") {
+                continue;
+            }
+            let names = text.lines().any(|line| {
+                let line = line.trim_start();
+                !line.starts_with("//") && !line.starts_with("#[") && line.contains("models::")
+            });
+            let imports = text.lines().any(|line| line == "use super::models;");
+            assert_eq!(imports, names, "{label}: {path}\n{text}");
+        }
         let root = consumer(
             &format!("split-{label}"),
             "2024",
@@ -1382,9 +1648,31 @@ paths:
     get:
       operationId: withOptions
       responses: { "204": { description: ok } }
+  /c:
+    post:
+      operationId: clone
+      responses: { "204": { description: ok } }
+    put:
+      operationId: toOwned
+      responses: { "204": { description: ok } }
+  /d:
+    post:
+      operationId: sendUpload
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/Upload" } }
+          multipart/form-data: { schema: { $ref: "#/components/schemas/Upload" } }
+      responses:
+        "200": { description: ok, content: { application/json: { schema: { $ref: "#/components/schemas/Upload" } } } }
 components:
   schemas:
     Blob: { type: string, format: binary }
+    Upload:
+      type: object
+      required: [file]
+      properties:
+        file: { type: string, format: binary }
     Holder:
       type: object
       properties:
@@ -1392,6 +1680,7 @@ components:
         inline: { type: object, properties: { x: { type: string } } }
         raw: { type: string, format: byte }
         aliased: { $ref: "#/components/schemas/Blob" }
+        upload: { $ref: "#/components/schemas/Upload" }
 "##;
     let dir = temp_dir("refused-input");
     std::fs::write(dir.join("openapi.yaml"), spec).unwrap();
@@ -1404,6 +1693,14 @@ components:
     let error = error.to_string();
     for expected in [
         "operation `withOptions`: its Rust name `with_options` is a method the client defines",
+        "operation `clone`: its Rust name `clone` is a method the client defines",
+        "operation `toOwned`: its Rust name `to_owned` is a method the client defines",
+        "operation `sendUpload` request body: a reference to `Upload`, a multipart request model \
+         with a file, which is sent as multipart and nothing else",
+        "operation `sendUpload` response: a reference to `Upload`, a multipart request model \
+         with a file, which is sent as multipart and nothing else",
+        "field `upload`: a reference to `Upload`, a multipart request model with a file, which \
+         is sent as multipart and nothing else",
         "operation `postA` query parameter `filter`: an inline object",
         "field `either`: a union",
         "field `inline`: an inline object",

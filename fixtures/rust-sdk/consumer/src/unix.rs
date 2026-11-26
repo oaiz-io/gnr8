@@ -25,8 +25,12 @@ impl UnixSocketTransport {
     }
 }
 
-fn failure(error: impl std::fmt::Display) -> TransportError {
-    TransportError::new(error.to_string())
+/// A transport error that says what failed, with the error that caused it as its source.
+fn failure<E>(what: &'static str) -> impl FnOnce(E) -> TransportError
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    move |error| TransportError::with_source(what, error)
 }
 
 impl Transport for UnixSocketTransport {
@@ -45,18 +49,27 @@ impl Transport for UnixSocketTransport {
         }
         head.push_str("\r\n");
 
-        let mut stream = UnixStream::connect(&self.path).map_err(failure)?;
-        stream.set_read_timeout(request.timeout).map_err(failure)?;
-        stream.set_write_timeout(request.timeout).map_err(failure)?;
-        stream.write_all(head.as_bytes()).map_err(failure)?;
-        stream.write_all(&request.body).map_err(failure)?;
-        stream.flush().map_err(failure)?;
+        let mut stream =
+            UnixStream::connect(&self.path).map_err(failure("cannot reach the relay"))?;
+        stream
+            .set_read_timeout(request.timeout)
+            .map_err(failure("cannot set the read timeout"))?;
+        stream
+            .set_write_timeout(request.timeout)
+            .map_err(failure("cannot set the write timeout"))?;
+        stream
+            .write_all(head.as_bytes())
+            .map_err(failure("cannot send the request"))?;
+        stream
+            .write_all(&request.body)
+            .map_err(failure("cannot send the request"))?;
+        stream.flush().map_err(failure("cannot send the request"))?;
 
         let mut raw = Vec::new();
         stream
             .take(MAX_REPLY_BYTES + 1)
             .read_to_end(&mut raw)
-            .map_err(failure)?;
+            .map_err(failure("cannot read the reply"))?;
         if raw.len() as u64 > MAX_REPLY_BYTES {
             return Err(TransportError::new("the reply is larger than the bound"));
         }
@@ -78,7 +91,7 @@ fn parse_reply(raw: &[u8]) -> Result<Response, TransportError> {
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
         .ok_or_else(|| TransportError::new("the reply has no header end"))?;
-    let head = std::str::from_utf8(&raw[..end]).map_err(failure)?;
+    let head = std::str::from_utf8(&raw[..end]).map_err(failure("the reply head is not UTF-8"))?;
     let mut lines = head.split("\r\n");
     let status = lines
         .next()

@@ -42,13 +42,13 @@ impl<F: Files> Files for Option<F> {
     }
 }
 
-/// One part of a multipart body.
-pub(super) enum Part {
+/// One part of a multipart body, a file borrowed from the caller's model.
+pub(super) enum Part<'a> {
     Text(String),
-    File(MultipartFile),
+    File(&'a MultipartFile),
 }
 
-impl Part {
+impl Part<'_> {
     fn content(&self) -> &[u8] {
         match self {
             Self::Text(text) => text.as_bytes(),
@@ -58,7 +58,7 @@ impl Part {
 }
 
 /// The media type and bytes of a `multipart/form-data` body holding `parts`, in order.
-pub(super) fn encode(parts: &[(String, Part)]) -> (String, Vec<u8>) {
+pub(super) fn encode(parts: &[(String, Part<'_>)]) -> (String, Vec<u8>) {
     let boundary = boundary(parts);
     let mut out = Vec::new();
     for (name, part) in parts {
@@ -81,7 +81,7 @@ pub(super) fn encode(parts: &[(String, Part)]) -> (String, Vec<u8>) {
 }
 
 /// A boundary that occurs in no part, drawn from the standard library's per-process entropy.
-fn boundary(parts: &[(String, Part)]) -> String {
+fn boundary(parts: &[(String, Part<'_>)]) -> String {
     let state = std::collections::hash_map::RandomState::new();
     let mut attempt = 0_u64;
     loop {

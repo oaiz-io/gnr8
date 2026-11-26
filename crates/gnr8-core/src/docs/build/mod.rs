@@ -81,11 +81,7 @@ impl DocsModel {
             })
             .collect::<Result<Vec<_>, CoreError>>()?;
         let published_diagnostics: Vec<_> = operation::published_diagnostics(graph).collect();
-        let operations = graph
-            .operations
-            .iter()
-            .map(|op| operation::operation_doc(graph, &nav, &sdks, &published_diagnostics, op))
-            .collect::<Result<Vec<_>, CoreError>>()?;
+        let operations = operation::operation_docs(graph, &nav, &sdks, &published_diagnostics)?;
         if operations.len() != graph.operations.len()
             || nav.operation_count() != graph.operations.len()
         {

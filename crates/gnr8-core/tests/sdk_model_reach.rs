@@ -687,11 +687,12 @@ fn build(sdk: Sdk, files: &[(String, String)], models: &[&str]) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// `cargo check` the emitted crate, offline, with a function naming every model in `models`.
+/// `cargo check` the emitted crate with a function naming every model in `models`.
 ///
-/// The lockfile is the `rust-models` consumer fixture's, which pins `serde` and `serde_json`. The
-/// crate takes a name of its own, because crates under one name share a build record in the
-/// target directory every Rust check here shares.
+/// The lockfile is the `rust-models` consumer fixture's, which pins `serde` and `serde_json`, so
+/// the check is `--locked` and not `--offline`: no other build on the machine is sure to have
+/// fetched those versions. The crate takes a name of its own, because crates under one name share
+/// a build record in the target directory every Rust check here shares.
 fn build_rust(files: &[(String, String)], models: &[&str], dir: &Path) {
     const PACKAGE: &str = "name = \"jobs-consumer\"\n";
     let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -721,7 +722,7 @@ fn build_rust(files: &[(String, String)], models: &[&str], dir: &Path) {
     let target = target.to_string_lossy().into_owned();
     if run(
         env!("CARGO"),
-        &["check", "--quiet", "--offline", "--locked"],
+        &["check", "--quiet", "--locked"],
         dir,
         &[("CARGO_TARGET_DIR", target.as_str())],
     )

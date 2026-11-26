@@ -38,12 +38,13 @@ use std::fmt::Write as _;
 use crate::graph::direction::{directions_of, schema_directions, SchemaDirections};
 use crate::graph::{ApiGraph, Field, Prim, Schema, Type};
 use crate::rust_layout::{
-    assignment, attribute, pad, rust_str, signature, width, RustType, INDENT, MAX_WIDTH,
+    assignment, attribute, constructor, pad, rust_str, width, ConstructorField, RustType, INDENT,
+    LINT_ALLOWS, MAX_WIDTH,
 };
 use crate::rust_names::{escape_keyword, field_idents, type_ident, variant_idents};
 use crate::sdk::bundle::{check_unique_file_names, SdkFile};
 use crate::sdk::emit_common::{
-    binary_value_shape, file_stem, is_json_object_key, model_file_name, BinaryValueShape,
+    file_stem, is_json_object_key, model_file_name, BinaryValueShape, FileModels,
 };
 use crate::sdk::layout::SdkFileLayout;
 use crate::CoreError;
@@ -56,23 +57,6 @@ const TARGET: &str = "RustModels";
 
 /// Type names the generated code itself spells unqualified, so a model may not take them.
 const RESERVED_TYPE_NAMES: [&str; 5] = ["Box", "Option", "Self", "String", "Vec"];
-
-/// The inner attribute every generated module tree carries. It allows only what the API, not the
-/// emitter, decides: whether a model is used (`dead_code`), whether the graph has prose for a field
-/// (`missing_docs`), how the consuming crate declares the module (`unreachable_pub`), and the
-/// Clippy groups that judge names, prose and shape (a field called `foo`, an enum whose members
-/// share a prefix, a deeply nested map). Clippy's `correctness`, `suspicious` and `perf` groups
-/// stay on, and the emitter's own code is held to all of default Clippy by `tests/rust_models.rs`.
-const LINT_ALLOWS: &str =
-    "#![allow(\n    dead_code,\n    missing_docs,\n    unreachable_pub,\n    \
-                           clippy::style,\n    clippy::complexity,\n    clippy::pedantic,\n    \
-                           clippy::nursery\n)]\n";
-
-/// `rustfmt`'s default `struct_lit_width`: the widest struct literal body it keeps on one line.
-const STRUCT_LIT_WIDTH: usize = 18;
-
-/// Clippy's default `too-many-arguments-threshold`: the most arguments a function takes unremarked.
-const MAX_ARGUMENTS: usize = 7;
 
 /// The derives on a generated struct. `Default` joins them, after `Clone`, when no field is
 /// required.
@@ -162,14 +146,20 @@ pub(crate) fn generate_files(
     selected: &BTreeSet<&str>,
     layout: &SdkFileLayout,
 ) -> Result<Vec<SdkFile>, CoreError> {
-    let plan = Plan::new(graph, selected, layout, None)?.map_err(|p| unrepresentable(&p))?;
+    let plan = Plan::new(graph, selected, layout, None)?.map_err(|problems| {
+        refusal(
+            TARGET,
+            &problems,
+            "See docs/sdk/rust-models.md for the shapes the target supports.",
+        )
+    })?;
     let files = plan.render()?;
     check_unique_file_names(&files, TARGET)?;
     Ok(files)
 }
 
 /// One argument of a model's constructor.
-pub(crate) struct ConstructorField<'g> {
+pub(crate) struct ConstructorArgument<'g> {
     pub(crate) json_name: &'g str,
     pub(crate) schema: &'g Type,
     /// The field may be `null`, so the argument is an `Option`.
@@ -178,56 +168,78 @@ pub(crate) struct ConstructorField<'g> {
     pub(crate) boxed: bool,
 }
 
-/// The arguments the constructor of the object model `schema_id` takes, in order: its required
-/// fields, as the generated `new` declares them. `None` when the schema is not an object.
-pub(crate) fn constructor_fields<'g>(
-    graph: &'g ApiGraph,
-    schema_id: &str,
-) -> Option<Vec<ConstructorField<'g>>> {
-    let schema = graph.schemas.iter().find(|schema| schema.id == schema_id)?;
-    let Type::Object(fields) = &schema.body else {
-        return None;
-    };
-    let all: Vec<&Schema> = graph.schemas.iter().collect();
-    let by_value = by_value_reach(&all);
-    let directions = schema_directions(graph);
-    let directions = directions_of(&directions, schema_id);
-    Some(
-        fields
-            .iter()
-            .filter_map(|field| {
-                let presence = Presence::of(directions, field);
-                presence.is_required().then(|| ConstructorField {
-                    json_name: field.json_name.as_str(),
-                    schema: &field.schema,
-                    nullable: presence == Presence::RequiredNullable,
-                    boxed: matches!(&field.schema, Type::Named(id) if id == schema_id
-                        || by_value.get(id.as_str()).is_some_and(|reached| reached.contains(schema_id))),
+/// What the constructors of a graph's models take, from facts about the whole graph derived once.
+pub(crate) struct Constructors<'g> {
+    schemas: BTreeMap<&'g str, &'g Schema>,
+    by_value: BTreeMap<&'g str, BTreeSet<&'g str>>,
+    directions: BTreeMap<&'g str, SchemaDirections>,
+}
+
+impl<'g> Constructors<'g> {
+    pub(crate) fn new(graph: &'g ApiGraph) -> Self {
+        let all: Vec<&Schema> = graph.schemas.iter().collect();
+        Self {
+            schemas: graph
+                .schemas
+                .iter()
+                .map(|schema| (schema.id.as_str(), schema))
+                .collect(),
+            by_value: by_value_reach(&all),
+            directions: schema_directions(graph),
+        }
+    }
+
+    /// The schema `id`.
+    pub(crate) fn schema(&self, id: &str) -> Option<&'g Schema> {
+        self.schemas.get(id).copied()
+    }
+
+    /// The arguments the constructor of the object model `schema_id` takes, in order: its
+    /// required fields, as the generated `new` declares them. `None` when the schema is not an
+    /// object.
+    pub(crate) fn fields(&self, schema_id: &str) -> Option<Vec<ConstructorArgument<'g>>> {
+        let Type::Object(fields) = &self.schema(schema_id)?.body else {
+            return None;
+        };
+        let directions = directions_of(&self.directions, schema_id);
+        Some(
+            fields
+                .iter()
+                .filter_map(|field| {
+                    let presence = Presence::of(directions, field);
+                    presence.is_required().then(|| ConstructorArgument {
+                        json_name: field.json_name.as_str(),
+                        schema: &field.schema,
+                        nullable: presence == Presence::RequiredNullable,
+                        boxed: matches!(&field.schema, Type::Named(id) if id == schema_id
+                            || self.by_value.get(id.as_str()).is_some_and(|reached| reached.contains(schema_id))),
+                    })
                 })
-            })
-            .collect(),
-    )
+                .collect(),
+        )
+    }
 }
 
 /// Where the Rust SDK sends each byte string, which decides how its models carry them.
 pub(crate) struct SdkModels<'a> {
-    /// The schemas sent as multipart request bodies: a byte-string field of one is a file.
-    pub(crate) multipart: &'a BTreeSet<String>,
+    /// The multipart request models with a byte-string field, which is a file, with the shape of
+    /// each file field. A multipart request model without one is a model like any other.
+    pub(crate) file_models: &'a FileModels<'a>,
 }
 
 /// [`generate_files`] for the models of a Rust SDK: a named byte-string alias is a `Vec<u8>`, a
-/// file field of a multipart request model is a `MultipartFile`, and that model is a plain struct
-/// the SDK encodes field by field. Every other rule is the same.
+/// file field of a multipart request model is a `MultipartFile`, and a model with one is a plain
+/// struct the SDK encodes field by field. Every other rule is the same.
 ///
 /// # Errors
 ///
 /// `Ok(Err(problems))` names every position the models cannot represent faithfully, for the SDK
 /// to report together with its own; [`CoreError`] is any other failure.
-pub(crate) fn generate_sdk_files(
-    graph: &ApiGraph,
+pub(crate) fn generate_sdk_files<'g>(
+    graph: &'g ApiGraph,
     selected: &BTreeSet<&str>,
     layout: &SdkFileLayout,
-    sdk: &SdkModels<'_>,
+    sdk: &SdkModels<'g>,
 ) -> Result<Result<Vec<SdkFile>, Vec<String>>, CoreError> {
     let plan = match Plan::new(graph, selected, layout, Some(sdk))? {
         Ok(plan) => plan,
@@ -256,8 +268,8 @@ struct Plan<'g> {
     /// The schemas each schema holds by value, transitively.
     by_value: BTreeMap<&'g str, BTreeSet<&'g str>>,
     split: bool,
-    /// The multipart request models of an SDK, with the file shape of each byte-string field.
-    multipart: BTreeMap<&'g str, BTreeMap<&'g str, BinaryValueShape>>,
+    /// The file models of an SDK, with the file shape of each byte-string field.
+    file_models: FileModels<'g>,
 }
 
 impl<'g> Plan<'g> {
@@ -265,7 +277,7 @@ impl<'g> Plan<'g> {
         graph: &'g ApiGraph,
         selected: &BTreeSet<&str>,
         layout: &SdkFileLayout,
-        sdk: Option<&SdkModels<'_>>,
+        sdk: Option<&SdkModels<'g>>,
     ) -> Result<Result<Self, Vec<String>>, CoreError> {
         let bodies: BTreeMap<&str, &Type> = graph
             .schemas
@@ -308,7 +320,7 @@ impl<'g> Plan<'g> {
             idents.insert(schema.id.as_str(), ident);
         }
 
-        let multipart = check_schemas(graph, &schemas, &bodies, selected, sdk, &mut problems)?;
+        let file_models = check_schemas(&schemas, &bodies, selected, sdk, &mut problems);
         check_alias_cycles(&schemas, &mut problems);
 
         let split = layout.is_split();
@@ -360,7 +372,7 @@ impl<'g> Plan<'g> {
             directions: schema_directions(graph),
             by_value,
             split,
-            multipart,
+            file_models,
         }))
     }
 
@@ -436,7 +448,7 @@ impl<'g> Plan<'g> {
         match &schema.body {
             Type::Object(fields) => {
                 let plans = self.plan_fields(schema, fields)?;
-                let serde = !self.multipart.contains_key(schema.id.as_str());
+                let serde = !self.file_models.contains_key(schema.id.as_str());
                 self.render_struct(&mut out, &model.ident, &plans, serde, helpers);
             }
             Type::Enum(members) => {
@@ -463,8 +475,14 @@ impl<'g> Plan<'g> {
             | Type::Map { .. }
             | Type::Named(_)
             | Type::Any {}) => {
+                // Only an SDK's byte-string alias passes validation: a raw body or response.
+                let ty = if matches!(body, Type::Primitive(Prim::Bytes)) {
+                    RustType::leaf("u8").inside("Vec")
+                } else {
+                    self.rust_type(body)?
+                };
                 let lhs = format!("pub type {} =", model.ident);
-                out.push_str(&assignment(0, &lhs, &self.rust_type(body)?, ';'));
+                out.push_str(&assignment(0, &lhs, &ty, ';'));
             }
             Type::Union(_) => {
                 return Err(internal(&schema.id, "a union body passed validation"));
@@ -480,7 +498,7 @@ impl<'g> Plan<'g> {
         fields: &'f [Field],
     ) -> Result<Vec<FieldPlan<'f>>, CoreError> {
         let directions = directions_of(&self.directions, &schema.id);
-        let files = self.multipart.get(schema.id.as_str());
+        let files = self.file_models.get(schema.id.as_str());
         let mut plans = Vec::with_capacity(fields.len());
         for (field, ident) in fields.iter().zip(field_idents(fields)) {
             let presence = Presence::of(directions, field);
@@ -521,7 +539,7 @@ impl<'g> Plan<'g> {
         let defaulted = !plans.iter().any(|plan| plan.presence.is_required());
         let mut derives = STRUCT_DERIVES.to_vec();
         if !serde {
-            // A multipart request model: the SDK writes it part by part, never through Serde.
+            // A file model: the SDK writes it part by part, never through Serde.
             derives.retain(|name| !name.starts_with("::serde"));
         }
         if defaulted {
@@ -602,31 +620,14 @@ impl<'g> Plan<'g> {
 
     /// The Rust spelling of a validated type.
     fn rust_type(&self, ty: &Type) -> Result<RustType, CoreError> {
-        Ok(match ty {
-            // Only an SDK's byte-string alias passes validation: a raw body or response.
-            Type::Primitive(Prim::Bytes) => RustType::leaf("u8").inside("Vec"),
-            Type::Primitive(prim) => RustType::leaf(
-                rust_primitive(prim)
-                    .ok_or_else(|| internal("", "an unsupported primitive passed validation"))?,
-            ),
-            Type::WellKnown(_) | Type::Enum(_) => RustType::leaf("String"),
-            Type::Array(items) => self.rust_type(items)?.inside("Vec"),
-            Type::Map { value, .. } => RustType::generic(
-                "::std::collections::BTreeMap",
-                vec![RustType::leaf("String"), self.rust_type(value)?],
-            ),
-            Type::Named(id) => {
-                let ident = self
-                    .idents
-                    .get(id.as_str())
-                    .ok_or_else(|| internal(id, "a reference outside the selection"))?;
-                RustType::leaf(format!("{}{ident}", self.root()))
-            }
-            Type::Any {} => RustType::leaf("::serde_json::Value"),
-            Type::Object(_) | Type::Union(_) => {
-                return Err(internal("", "an inline shape passed validation"));
-            }
-        })
+        let model = |id: &str| {
+            self.idents
+                .get(id)
+                .cloned()
+                .ok_or_else(|| format!("a reference to `{id}` outside the selection"))
+        };
+        rust_type(ty, self.root(), &model)
+            .map_err(|reason| internal("", &format!("validation let through {reason}")))
     }
 }
 
@@ -678,66 +679,32 @@ fn serde_name(ident: &str, camel_case: bool) -> String {
     })
 }
 
-/// The struct's `new`: one argument per required field, in field order, and `None` for every other
-/// field. A field added later as optional therefore leaves every caller of `new` compiling, where a
-/// struct literal would have to name it.
+/// The struct's `new` over the fields `plans`.
 fn render_constructor(out: &mut String, ident: &str, plans: &[FieldPlan<'_>]) {
-    let required: Vec<&FieldPlan<'_>> = plans
+    let required = plans
         .iter()
         .filter(|plan| plan.presence.is_required())
-        .collect();
-    let margin = pad(INDENT);
-    let _ = writeln!(out, "impl {ident} {{");
-    let doc = match (required.is_empty(), required.len() == plans.len()) {
-        (true, true) => "/// Build the model.\n".to_string(),
+        .count();
+    let doc = match (required == 0, required == plans.len()) {
+        (true, true) => "/// Build the model.\n",
         (true, false) => {
-            "/// Build the model with every field `None`, which leaves every key out.\n".to_string()
+            "/// Build the model with every field `None`, which leaves every key out.\n"
         }
-        (false, true) => "/// Build the model from its fields, in field order.\n".to_string(),
-        (false, false) => "/// Build the model from its required fields, in field order.\n///\n\
-                           /// Every other field starts as `None`, which leaves its key out.\n"
-            .to_string(),
+        (false, true) => "/// Build the model from its fields, in field order.\n",
+        (false, false) => {
+            "/// Build the model from its required fields, in field order.\n///\n\
+             /// Every other field starts as `None`, which leaves its key out.\n"
+        }
     };
-    for line in doc.lines() {
-        let _ = writeln!(out, "{margin}{line}");
-    }
-    let _ = writeln!(out, "{margin}#[must_use]");
-    if required.len() > MAX_ARGUMENTS {
-        // The API decides how many fields are required, and each one is an argument.
-        let _ = writeln!(out, "{margin}#[allow(clippy::too_many_arguments)]");
-    }
-
-    let args: Vec<(&str, &RustType)> = required
+    let fields: Vec<ConstructorField<'_>> = plans
         .iter()
-        .map(|plan| (plan.ident.as_str(), &plan.ty))
-        .collect();
-    out.push_str(&signature(INDENT, "pub fn new", &args, " -> Self {"));
-
-    let values: Vec<String> = plans
-        .iter()
-        .map(|plan| {
-            if plan.presence.is_required() {
-                plan.ident.clone()
-            } else {
-                format!("{}: None", plan.ident)
-            }
+        .map(|plan| ConstructorField {
+            ident: &plan.ident,
+            ty: &plan.ty,
+            required: plan.presence.is_required(),
         })
         .collect();
-    let body = pad(2 * INDENT);
-    let joined = values.join(", ");
-    if values.is_empty() {
-        let _ = writeln!(out, "{body}Self {{}}");
-    } else if width(&joined) <= STRUCT_LIT_WIDTH {
-        let _ = writeln!(out, "{body}Self {{ {joined} }}");
-    } else {
-        let _ = writeln!(out, "{body}Self {{");
-        for value in &values {
-            let _ = writeln!(out, "{}{value},", pad(3 * INDENT));
-        }
-        let _ = writeln!(out, "{body}}}");
-    }
-    let _ = writeln!(out, "{margin}}}");
-    out.push_str("}\n");
+    constructor(out, ident, doc, &fields);
 }
 
 /// The schemas each schema holds by value, transitively. A `Vec` or a map holds its elements behind
@@ -869,61 +836,53 @@ fn check_schema(
     }
 }
 
-/// Check every schema for the target `sdk` says, returning the file shapes of the SDK's
-/// multipart request models.
+/// Check every schema for the target `sdk` says, returning the file shapes of the SDK's file
+/// models.
 fn check_schemas<'g>(
-    graph: &ApiGraph,
     schemas: &[&'g Schema],
     bodies: &BTreeMap<&str, &Type>,
     selected: &BTreeSet<&str>,
-    sdk: Option<&SdkModels<'_>>,
+    sdk: Option<&SdkModels<'g>>,
     problems: &mut Vec<String>,
-) -> Result<BTreeMap<&'g str, BTreeMap<&'g str, BinaryValueShape>>, CoreError> {
-    let mut multipart = BTreeMap::new();
+) -> FileModels<'g> {
+    let mut file_models = BTreeMap::new();
     for schema in schemas {
         match sdk {
             None => check_schema(schema, bodies, selected, problems),
             Some(sdk) => {
-                let files = check_sdk_schema(graph, schema, bodies, selected, sdk, problems)?;
-                if sdk.multipart.contains(&schema.id) {
-                    multipart.insert(schema.id.as_str(), files);
+                check_sdk_schema(schema, bodies, selected, sdk, problems);
+                if let Some(files) = sdk.file_models.get(schema.id.as_str()) {
+                    file_models.insert(schema.id.as_str(), files.clone());
                 }
             }
         }
     }
-    Ok(multipart)
+    file_models
 }
 
-/// [`check_schema`] for an SDK's models, returning the file shape of each byte-string field of
-/// a multipart request model.
+/// [`check_schema`] for an SDK's models.
 ///
-/// A schema that is itself a byte string is an alias the SDK sends raw. A file field of a
-/// multipart request model is a file. Every other position is JSON, where a byte string has no
-/// stated text encoding whether it is spelled directly or through an alias, and where a multipart
-/// request model, which has no JSON form, cannot appear.
-fn check_sdk_schema<'g>(
-    graph: &ApiGraph,
-    schema: &'g Schema,
+/// A schema that is itself a byte string is an alias the SDK sends raw. A byte-string field of a
+/// file model is a file. Every other position is JSON, where a byte string has no stated text
+/// encoding whether it is spelled directly or through an alias, and where a file model, which is
+/// sent as multipart and nothing else, cannot appear.
+fn check_sdk_schema(
+    schema: &Schema,
     bodies: &BTreeMap<&str, &Type>,
     selected: &BTreeSet<&str>,
     sdk: &SdkModels<'_>,
     problems: &mut Vec<String>,
-) -> Result<BTreeMap<&'g str, BinaryValueShape>, CoreError> {
-    let mut files = BTreeMap::new();
+) {
     let json = |ty: &Type| -> Option<String> {
         unsupported(ty, bodies, selected).or_else(|| json_reason(ty, bodies, sdk))
     };
     match &schema.body {
         Type::Primitive(Prim::Bytes) | Type::Enum(_) => {}
         Type::Object(fields) => {
-            let multipart = sdk.multipart.contains(&schema.id);
+            let files = sdk.file_models.get(schema.id.as_str());
             for field in fields {
-                if multipart {
-                    let shape = binary_value_shape(&field.schema, graph)?;
-                    if shape != BinaryValueShape::Other {
-                        files.insert(field.json_name.as_str(), shape);
-                        continue;
-                    }
+                if files.is_some_and(|files| files.contains_key(field.json_name.as_str())) {
+                    continue;
                 }
                 if let Some(reason) = json(&field.schema) {
                     problems.push(format!(
@@ -940,19 +899,16 @@ fn check_sdk_schema<'g>(
             }
         }
     }
-    Ok(files)
 }
 
 /// Why `ty`, in a JSON position of an SDK model, names something with no JSON form: a byte
-/// string through an alias, or a multipart request model.
+/// string through an alias, or a file model.
 fn json_reason(ty: &Type, bodies: &BTreeMap<&str, &Type>, sdk: &SdkModels<'_>) -> Option<String> {
     let mut named = Vec::new();
     named_refs(ty, &mut named);
     for id in named {
-        if sdk.multipart.contains(id) {
-            return Some(format!(
-                "a reference to `{id}`, a multipart request model, which has no JSON form"
-            ));
+        if sdk.file_models.contains_key(id) {
+            return Some(file_model_reason(id));
         }
         let mut seen = BTreeSet::new();
         let mut current = id;
@@ -972,62 +928,83 @@ fn json_reason(ty: &Type, bodies: &BTreeMap<&str, &Type>, sdk: &SdkModels<'_>) -
     None
 }
 
+/// Why the file model `id` cannot sit where Serde writes or reads a value.
+pub(crate) fn file_model_reason(id: &str) -> String {
+    format!(
+        "a reference to `{id}`, a multipart request model with a file, which is sent as multipart \
+         and nothing else"
+    )
+}
+
 fn union_reason() -> &'static str {
     "a union: the graph states no discriminator, so a decoder could not tell its variants apart"
 }
 
-/// Why the target cannot represent `ty` faithfully, or `None` when it can.
+/// Why the models cannot represent `ty` faithfully, or `None` when they can.
 fn unsupported(
     ty: &Type,
     bodies: &BTreeMap<&str, &Type>,
     selected: &BTreeSet<&str>,
 ) -> Option<String> {
-    match ty {
-        Type::Primitive(prim) => match rust_primitive(prim) {
-            Some(_) => None,
-            None => Some(match prim {
-                Prim::Bytes => {
-                    "a byte string: the graph does not state its JSON text encoding".to_string()
-                }
-                Prim::Int { bits, signed } => format!(
-                    "a {}{bits}-bit integer, which has no Rust integer type",
-                    if *signed { "signed " } else { "unsigned " }
-                ),
-                Prim::Float { bits } => {
-                    format!("a {bits}-bit float, which has no Rust float type")
-                }
-                Prim::String | Prim::Bool => "an unsupported primitive".to_string(),
-            }),
-        },
-        Type::WellKnown(_) | Type::Any {} | Type::Enum(_) => None,
-        Type::Array(items) => unsupported(items, bodies, selected)
-            .map(|reason| format!("an array whose items are {reason}")),
+    // Only the reason is read here; a selected schema's own name is checked on its own.
+    let model = |id: &str| {
+        if !bodies.contains_key(id) {
+            Err(format!("a reference to `{id}`, which is not in the graph"))
+        } else if !selected.contains(id) {
+            Err(format!(
+                "a reference to `{id}`, which the target does not emit"
+            ))
+        } else {
+            Ok(String::new())
+        }
+    };
+    rust_type(ty, "", &model).err()
+}
+
+/// The Rust spelling of `ty` in a module that names a model as `model_prefix` followed by its
+/// Rust name (empty beside the models, `super::` in a split model's own file, `models::` in an
+/// operations module), or why the target cannot represent it faithfully. `model` is the Rust name
+/// of the model `id`, or why the module cannot name it.
+///
+/// A path into another crate starts with `::`, because a split model's module may take a crate's
+/// name.
+///
+/// A byte string is refused at every position: the one place it has a Rust type, a raw body, is
+/// typed by the SDK where it sends one.
+pub(crate) fn rust_type(
+    ty: &Type,
+    model_prefix: &str,
+    model: &dyn Fn(&str) -> Result<String, String>,
+) -> Result<RustType, String> {
+    Ok(match ty {
+        Type::Primitive(prim) => RustType::leaf(primitive(prim)?),
+        Type::WellKnown(_) | Type::Enum(_) => RustType::leaf("String"),
+        Type::Array(items) => rust_type(items, model_prefix, model)
+            .map_err(|reason| format!("an array whose items are {reason}"))?
+            .inside("Vec"),
         Type::Map { key, value } => {
             if !is_json_object_key(key) {
-                return Some(format!(
+                return Err(format!(
                     "a map keyed by {}: a JSON object key is a string",
                     describe(key)
                 ));
             }
-            unsupported(value, bodies, selected)
-                .map(|reason| format!("a map whose values are {reason}"))
+            let value = rust_type(value, model_prefix, model)
+                .map_err(|reason| format!("a map whose values are {reason}"))?;
+            RustType::generic(
+                "::std::collections::BTreeMap",
+                vec![RustType::leaf("String"), value],
+            )
         }
-        Type::Named(id) => {
-            if !bodies.contains_key(id.as_str()) {
-                Some(format!("a reference to `{id}`, which is not in the graph"))
-            } else if !selected.contains(id.as_str()) {
-                Some(format!(
-                    "a reference to `{id}`, which the target does not emit"
-                ))
-            } else {
-                None
-            }
-        }
+        Type::Named(id) => RustType::leaf(format!("{model_prefix}{}", model(id)?)),
+        Type::Any {} => RustType::leaf("::serde_json::Value"),
         Type::Object(_) => {
-            Some("an inline object: declare it as a named type so it has a Rust name".to_string())
+            return Err(
+                "an inline object: declare it as a named type so it has a Rust name".to_string(),
+            )
         }
-        Type::Union(_) => Some(union_reason().to_string()),
-    }
+        Type::Union(_) => return Err(union_reason().to_string()),
+    })
 }
 
 /// A graph type in words, for an error message.
@@ -1052,9 +1029,9 @@ fn describe(ty: &Type) -> String {
     }
 }
 
-/// The Rust type of a primitive, or `None` for one with no faithful Rust spelling.
-pub(crate) const fn rust_primitive(prim: &Prim) -> Option<&'static str> {
-    Some(match prim {
+/// The Rust type of a primitive, or why it has none.
+pub(crate) fn primitive(prim: &Prim) -> Result<&'static str, String> {
+    Ok(match prim {
         Prim::String => "String",
         Prim::Bool => "bool",
         Prim::Int {
@@ -1091,14 +1068,28 @@ pub(crate) const fn rust_primitive(prim: &Prim) -> Option<&'static str> {
         } => "u64",
         Prim::Float { bits: 32 } => "f32",
         Prim::Float { bits: 64 } => "f64",
-        Prim::Int { .. } | Prim::Float { .. } | Prim::Bytes => return None,
+        Prim::Bytes => {
+            return Err(
+                "a byte string: the graph does not state its JSON text encoding".to_string(),
+            )
+        }
+        Prim::Int { bits, signed } => {
+            return Err(format!(
+                "a {}{bits}-bit integer, which has no Rust integer type",
+                if *signed { "signed " } else { "unsigned " }
+            ))
+        }
+        Prim::Float { bits } => {
+            return Err(format!("a {bits}-bit float, which has no Rust float type"))
+        }
     })
 }
 
-/// The single error for every unrepresentable position, so one run names them all.
-fn unrepresentable(problems: &[String]) -> CoreError {
+/// The single error naming every position `target` cannot represent faithfully, so one run names
+/// them all, closed by the line `remedy`.
+pub(crate) fn refusal(target: &str, problems: &[String], remedy: &str) -> CoreError {
     let mut message = format!(
-        "{TARGET} cannot represent {} graph position{} faithfully:",
+        "{target} cannot represent {} graph position{} faithfully:",
         problems.len(),
         if problems.len() == 1 { "" } else { "s" }
     );
@@ -1106,7 +1097,8 @@ fn unrepresentable(problems: &[String]) -> CoreError {
         message.push_str("\n  - ");
         message.push_str(problem);
     }
-    message.push_str("\nSee docs/sdk/rust-models.md for the shapes the target supports.");
+    message.push('\n');
+    message.push_str(remedy);
     CoreError::SdkGen { message }
 }
 

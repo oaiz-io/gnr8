@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 
 use crate::graph::{ApiGraph, Operation, PaginationMode, PaginationTermination, Prim, Type};
 use crate::rust_layout::{
-    assignment, block_header, let_call, method_signature, pad, RustType, INDENT,
+    assignment, block_header, let_call, method_signature, pad, RustType, INDENT, MAX_ARGUMENTS,
 };
 use crate::rust_names::{escape_keyword, field_idents, snake, type_ident};
 use crate::CoreError;
@@ -38,6 +38,13 @@ pub(super) struct Pagination {
     items_field: String,
     mode: Mode,
     stops_when_empty: bool,
+}
+
+impl Pagination {
+    /// The page and item types the helpers spell.
+    pub(super) fn types(&self) -> [&RustType; 2] {
+        [&self.page, &self.item]
+    }
 }
 
 fn policy_error(op: &Operation, what: &str) -> CoreError {
@@ -377,7 +384,7 @@ fn render_items(items: &mut String, plan: &Plan<'_>, pages: &Pagination) {
     );
     items.push_str(&block_header(&format!("pub struct {}", pages.items_type)));
     let _ = writeln!(items, "{margin}pages: {},", pages.pages_type);
-    let into_iter = RustType::generic("std::vec::IntoIter", vec![pages.item.clone()]);
+    let into_iter = RustType::generic("::std::vec::IntoIter", vec![pages.item.clone()]);
     items.push_str(&assignment(INDENT, "items:", &into_iter, ','));
     items.push_str("}\n\n");
     items.push_str(&block_header(&format!(
@@ -435,7 +442,7 @@ fn render_methods(
         "\n{margin}/// Every page of `{}`, each fetched when the iteration reaches it.",
         plan.method
     );
-    if refs.len() + 1 > 7 {
+    if refs.len() + 1 > MAX_ARGUMENTS {
         let _ = writeln!(methods, "{margin}#[allow(clippy::too_many_arguments)]");
     }
     methods.push_str(&method_signature(
@@ -481,7 +488,7 @@ fn render_methods(
          reaches it.",
         plan.method
     );
-    if refs.len() + 1 > 7 {
+    if refs.len() + 1 > MAX_ARGUMENTS {
         let _ = writeln!(methods, "{margin}#[allow(clippy::too_many_arguments)]");
     }
     methods.push_str(&method_signature(

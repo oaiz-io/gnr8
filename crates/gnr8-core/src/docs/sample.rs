@@ -14,6 +14,7 @@ use crate::sdk::builtins::SiblingSdk;
 use crate::sdk::emit_common::{
     error_response_bodies_of, media_family, CallInputs, CallSite, MediaFamily, Qualify,
 };
+use crate::sdk::model_style::PyModelStyle;
 use crate::tssdk::ERROR_TYPE as TS_ERROR_TYPE;
 use crate::verify::{
     absolute_path, percent_encode, request_header_values, request_query_values,
@@ -341,6 +342,59 @@ pub(crate) fn terminating_reply(
     })
 }
 
+/// One sibling SDK's call-site renderer over one graph, built once for every operation a docs
+/// model samples, so what a language's renderer derives from the whole graph is derived once.
+pub(crate) enum CallRenderer<'g> {
+    Go(&'g ApiGraph),
+    Python(&'g ApiGraph, PyModelStyle),
+    TypeScript(&'g ApiGraph),
+    Rust(crate::rustsdk::callsite::CallSites<'g>),
+}
+
+impl<'g> CallRenderer<'g> {
+    /// The renderer of `sdk`'s calls over `graph`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the shared SDK helpers' error for a graph they reject.
+    pub(crate) fn new(graph: &'g ApiGraph, sdk: SiblingSdk<'_>) -> Result<Self, CoreError> {
+        Ok(match sdk {
+            SiblingSdk::Go(_) => Self::Go(graph),
+            SiblingSdk::Python(t) => Self::Python(graph, t.model_style),
+            SiblingSdk::TypeScript(_) => Self::TypeScript(graph),
+            SiblingSdk::Rust(_) => Self::Rust(crate::rustsdk::callsite::CallSites::new(graph)?),
+        })
+    }
+
+    /// The graph the renderer renders calls over.
+    const fn graph(&self) -> &'g ApiGraph {
+        match self {
+            Self::Go(graph) | Self::Python(graph, _) | Self::TypeScript(graph) => graph,
+            Self::Rust(sites) => sites.graph(),
+        }
+    }
+
+    /// The language's call site of `op` with `inputs`, through its own call-site renderer — the
+    /// one the contract tests use.
+    fn render_call(
+        &self,
+        op: &Operation,
+        inputs: &CallInputs<'_>,
+        qualify: &Qualify<'_>,
+    ) -> Result<CallSite, CoreError> {
+        match self {
+            Self::Go(graph) => crate::gosdk::callsite::render_call(graph, op, inputs, qualify),
+            Self::Python(graph, model_style) => {
+                crate::pysdk::callsite::render_call(graph, op, inputs, qualify, *model_style)
+            }
+            Self::TypeScript(graph) => {
+                crate::tssdk::callsite::render_call(graph, op, inputs, qualify)
+            }
+            Self::Rust(sites) => sites.render_call(op, inputs, qualify),
+        }
+    }
+}
+
 /// One SDK's call site for one sample, the request it sends, and the client a rung-3 harness
 /// builds in its place.
 struct Rendered<'a> {
@@ -352,10 +406,9 @@ struct Rendered<'a> {
 }
 
 impl<'a> Rendered<'a> {
-    /// Render the call of `op` with the sampled inputs, through the language's own call-site
-    /// renderer — the one the contract tests use.
+    /// Render the call of `op` with the sampled inputs, through `renderer`.
     fn render(
-        graph: &ApiGraph,
+        renderer: &CallRenderer<'_>,
         op: &Operation,
         sample: &OperationSample,
         sdk: SiblingSdk<'a>,
@@ -366,11 +419,10 @@ impl<'a> Rendered<'a> {
             body: sample.bodies.first(),
             auth: &sample.auth,
         };
-        let qualify = Qualify::Consumer { identity };
+        let site = renderer.render_call(op, &inputs, &Qualify::Consumer { identity })?;
         let base_url = json_string(CONTRACT_TEST_BASE_URL);
-        let (site, client) = match sdk {
+        let client = match sdk {
             SiblingSdk::Go(_) => {
-                let site = crate::gosdk::callsite::render_call(graph, op, &inputs, &qualify)?;
                 let qualifier = format!("{}.", identity.qualifier);
                 let options = crate::gosdk::callsite::credential_options(
                     &sample.auth,
@@ -378,47 +430,34 @@ impl<'a> Rendered<'a> {
                     false,
                     ", ",
                 );
-                let client = format!(
+                format!(
                     "client := {qualifier}NewClient({base_url}, {qualifier}WithHTTPClient(&http.Client{{Transport: transport}}){options})"
-                );
-                (site, client)
+                )
             }
-            SiblingSdk::Python(t) => {
-                let site = crate::pysdk::callsite::render_call(
-                    graph,
-                    op,
-                    &inputs,
-                    &qualify,
-                    t.model_style,
-                )?;
+            SiblingSdk::Python(_) => {
                 let credentials = crate::pysdk::callsite::client_credentials(&sample.auth, false);
-                let client = format!(
+                format!(
                     "client = _DocsClient({base_url}, opener=urllib.request.build_opener(wire){credentials})"
-                );
-                (site, client)
+                )
             }
             SiblingSdk::TypeScript(_) => {
-                let site = crate::tssdk::callsite::render_call(graph, op, &inputs, &qualify)?;
                 let credentials = crate::tssdk::callsite::client_credentials(&sample.auth, false);
-                let client = format!(
+                format!(
                     "const client = new Client({{ baseUrl: {base_url}, fetch: fetchStub{credentials} }});"
-                );
-                (site, client)
+                )
             }
             SiblingSdk::Rust(_) => {
-                let site = crate::rustsdk::callsite::render_call(graph, op, &inputs, &qualify)?;
                 let credentials = crate::rustsdk::callsite::client_credentials(&sample.auth, false);
-                let client = format!(
+                format!(
                     "let client = Client::builder({base_url}, recorder.clone()){credentials}.build();"
-                );
-                (site, client)
+                )
             }
         };
         Ok(Self {
             sdk,
             identity,
             call_site: site,
-            request: http_request(graph, op, sample),
+            request: http_request(renderer.graph(), op, sample),
             client,
         })
     }
@@ -505,7 +544,7 @@ impl<'a> Rendered<'a> {
 ///
 /// Returns the call-site renderer's error when a sampled value has no literal in the language.
 pub(crate) fn sdk_samples(
-    graph: &ApiGraph,
+    renderer: &CallRenderer<'_>,
     op: &Operation,
     sample: &OperationSample,
     reply: &ReplyDoc,
@@ -513,7 +552,8 @@ pub(crate) fn sdk_samples(
     sdk: SiblingSdk<'_>,
     identity: &ConsumerIdentity,
 ) -> Result<SdkSamples, CoreError> {
-    let site = Rendered::render(graph, op, sample, sdk, identity)?;
+    let graph = renderer.graph();
+    let site = Rendered::render(renderer, op, sample, sdk, identity)?;
     let call = call_sample(&site, canned_reply(reply))?;
     let typed_error = match error_reply {
         Some(ErrorReplyDoc::Printed { model, reply }) => {
@@ -524,7 +564,7 @@ pub(crate) fn sdk_samples(
     let (from, iterates_from_first_page) = iteration_inputs(graph, op, sample);
     let iterate = match terminating_reply(graph, op, reply) {
         Some(terminating) => {
-            let site = Rendered::render(graph, op, &from, sdk, identity)?;
+            let site = Rendered::render(renderer, op, &from, sdk, identity)?;
             iterate_sample(graph, op, &site, terminating)?
         }
         None => None,

@@ -6,6 +6,25 @@ pub(crate) const MAX_WIDTH: usize = 100;
 const ATTR_ARGS_WIDTH: usize = 70;
 pub(crate) const INDENT: usize = 4;
 
+/// The inner attribute every generated module tree carries. It allows only what the API, not the
+/// emitter, decides: whether a model is used (`dead_code`), whether the graph has prose for a field
+/// (`missing_docs`), how the consuming crate declares the module (`unreachable_pub`, and
+/// `unused_imports` for the root's re-exports when it mounts the tree privately), and the
+/// Clippy groups that judge names, prose and shape (a field called `foo`, an enum whose members
+/// share a prefix, a deeply nested map). Clippy's `correctness`, `suspicious` and `perf` groups
+/// stay on. The emitters' own code is held to all of default Clippy by `tests/rust_models.rs` and
+/// `tests/rustsdk_compile.rs`.
+pub(crate) const LINT_ALLOWS: &str =
+    "#![allow(\n    dead_code,\n    missing_docs,\n    unreachable_pub,\n    unused_imports,\n    \
+                           clippy::style,\n    clippy::complexity,\n    clippy::pedantic,\n    \
+                           clippy::nursery\n)]\n";
+
+/// `rustfmt`'s default `struct_lit_width`: the widest struct literal body it keeps on one line.
+const STRUCT_LIT_WIDTH: usize = 18;
+
+/// Clippy's default `too-many-arguments-threshold`: the most arguments a function takes unremarked.
+pub(crate) const MAX_ARGUMENTS: usize = 7;
+
 /// A Rust type as a head and its generic arguments, so a line `rustfmt` would not leave whole is
 /// broken where `rustfmt` breaks it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +51,14 @@ impl RustType {
     /// `head<self>`.
     pub(crate) fn inside(self, head: &str) -> Self {
         Self::generic(head, vec![self])
+    }
+
+    /// Whether the type or any of its generic arguments is a path inside the module `module`.
+    pub(crate) fn names_inside(&self, module: &str) -> bool {
+        self.head
+            .strip_prefix(module)
+            .is_some_and(|rest| rest.starts_with("::"))
+            || self.args.iter().any(|arg| arg.names_inside(module))
     }
 
     /// The type on one line.
@@ -130,6 +157,84 @@ pub(crate) fn attribute<S: AsRef<str>>(indent: &str, name: &str, args: &[S]) -> 
     }
     let _ = writeln!(out, "{indent})]");
     out
+}
+
+/// One field a struct's constructor sets: from an argument when `required`, and otherwise `None`.
+pub(crate) struct ConstructorField<'a> {
+    pub(crate) ident: &'a str,
+    pub(crate) ty: &'a RustType,
+    pub(crate) required: bool,
+}
+
+/// The `impl` block of the struct `ident` with its `new`, documented by the `///` lines `doc`: one
+/// argument per required field, in field order, and `None` for every other field. A field added
+/// later as optional therefore leaves every caller of `new` compiling, where a struct literal
+/// would have to name it.
+pub(crate) fn constructor(
+    out: &mut String,
+    ident: &str,
+    doc: &str,
+    fields: &[ConstructorField<'_>],
+) {
+    let margin = pad(INDENT);
+    let _ = writeln!(out, "impl {ident} {{");
+    for line in doc.lines() {
+        let _ = writeln!(out, "{margin}{line}");
+    }
+    let _ = writeln!(out, "{margin}#[must_use]");
+    let args: Vec<(&str, &RustType)> = fields
+        .iter()
+        .filter(|field| field.required)
+        .map(|field| (field.ident, field.ty))
+        .collect();
+    if args.len() > MAX_ARGUMENTS {
+        // The API decides how many fields are required, and each one is an argument.
+        let _ = writeln!(out, "{margin}#[allow(clippy::too_many_arguments)]");
+    }
+    out.push_str(&signature(INDENT, "pub fn new", &args, " -> Self {"));
+
+    let values: Vec<String> = fields
+        .iter()
+        .map(|field| {
+            if field.required {
+                field.ident.to_string()
+            } else {
+                format!("{}: None", field.ident)
+            }
+        })
+        .collect();
+    let body = pad(2 * INDENT);
+    let joined = values.join(", ");
+    if values.is_empty() {
+        let _ = writeln!(out, "{body}Self {{}}");
+    } else if width(&joined) <= STRUCT_LIT_WIDTH {
+        let _ = writeln!(out, "{body}Self {{ {joined} }}");
+    } else {
+        let _ = writeln!(out, "{body}Self {{");
+        for value in &values {
+            let _ = writeln!(out, "{}{value},", pad(3 * INDENT));
+        }
+        let _ = writeln!(out, "{body}}}");
+    }
+    let _ = writeln!(out, "{margin}}}");
+    out.push_str("}\n");
+}
+
+/// `base`, or `base` numbered from 2 after `separator` when `taken` holds it; the result joins
+/// `taken`.
+pub(crate) fn unique(
+    base: &str,
+    separator: &str,
+    taken: &mut std::collections::BTreeSet<String>,
+) -> String {
+    let mut name = base.to_string();
+    let mut n = 2;
+    while taken.contains(&name) {
+        name = format!("{base}{separator}{n}");
+        n += 1;
+    }
+    taken.insert(name.clone());
+    name
 }
 
 /// Render a function signature with named arguments in the default Rust layout.

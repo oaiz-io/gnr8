@@ -621,7 +621,10 @@ fn rust_keeps_language_native_identifiers_and_one_params_struct() {
     }
 }
 
-/// The Rust SDK compiles offline with a driver that writes each call shape a caller writes.
+/// The Rust SDK compiles with a driver that writes each call shape a caller writes.
+///
+/// The check is `--locked` and not `--offline`: the lockfile pins `serde` and `serde_json` at
+/// versions of the fixture's own, which no other build on the machine is sure to have fetched.
 #[test]
 fn generated_rust_compiles_with_a_driver() {
     const PACKAGE: &str = "name = \"jobs-consumer\"\n";
@@ -673,7 +676,7 @@ fn drive(client: &Client) -> Result<(), Error> {
     std::fs::write(root.join("src/lib.rs"), lib).expect("write lib.rs");
     run_checked({
         let mut cmd = Command::new(env!("CARGO"));
-        cmd.args(["check", "--quiet", "--offline", "--locked"])
+        cmd.args(["check", "--quiet", "--locked"])
             .current_dir(&root)
             .env(
                 "CARGO_TARGET_DIR",
