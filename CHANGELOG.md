@@ -38,18 +38,20 @@ must move the minor version.
 - `RustSdk` target: a blocking Rust client over a `Transport` the caller supplies, one method per
   operation, the models, errors, `README.md`, `reference.md` and contract tests. Unlike the Go,
   Python and TypeScript SDKs it ships no HTTP client, refuses unions and byte strings inside JSON,
-  and has no generated CLI. The generated code depends on `serde` and `serde_json` alone: no async
-  runtime, no HTTP or TLS crate. It sends every parameter location and style, JSON, form,
-  multipart, text and binary bodies (and an `{Op}Body` enum for several media types), reads JSON,
-  text, binary and empty replies, and ports the other clients' credentials, transport-delegated
-  auth, retries, timeouts, idempotency keys, hooks and opt-in redirects that drop credentials across
-  origins. Paginated operations gain page and item iterators. The output is a crate with
-  `Cargo.toml` (default) or a module tree a hand-written crate declares (`.package_metadata(false)`),
-  laid out exactly as `rustfmt` writes it and Clippy-clean. Unions, inline objects and a byte string
-  inside JSON are refused in one error naming every position. `gnr8 verify` runs its contract tests
-  and docs samples with `cargo test` in a crate it synthesizes, `gnr8 doctor` runs `cargo check`,
-  `StaticDocs` prints Rust samples beside a `RustSdk` sibling, and `gnr8 init --sdk rust` scaffolds
-  one. See [Rust SDK](docs/sdk/rust-sdk.md).
+  has no generated CLI, and never follows a redirect (there is no opt-in yet). The generated code
+  depends on `serde` and `serde_json` alone: no async runtime, no HTTP or TLS crate. It sends
+  every parameter location and style, JSON, form, multipart, text and binary bodies (and an
+  `{Op}Body` enum for several media types), reads JSON, text, binary and empty replies, and ports
+  the other clients' credentials, transport-delegated auth, retries, timeouts, idempotency keys
+  and hooks. A redirect is returned to the caller: a declared `3xx` is a success, any other is
+  `Error::Api` carrying the `Location`. Paginated operations gain page and item iterators. The
+  output is a crate with `Cargo.toml` (default) or a module tree a hand-written crate declares
+  (`.package_metadata(false)`), laid out exactly as `rustfmt` writes it and Clippy-clean. Unions,
+  inline objects and a byte string inside JSON are refused in one error naming every position.
+  `gnr8 verify` runs its contract tests and docs samples with `cargo test` in a crate it
+  synthesizes, `gnr8 doctor` runs `cargo check`, `StaticDocs` prints Rust samples beside a
+  `RustSdk` sibling, and `gnr8 init --sdk rust` scaffolds one. See [Rust
+  SDK](docs/sdk/rust-sdk.md).
 - `RustModels` target: Rust types with Serde serialization for the schemas its `.model_root(...)`s
   reach, or every schema with `.all_models()`, written as one module tree whose root is `mod.rs`
   (compact, or one file per model with `.split_files()` / a split `SdkFileLayout`). Field presence

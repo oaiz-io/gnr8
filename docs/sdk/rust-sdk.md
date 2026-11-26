@@ -90,8 +90,8 @@ pub struct Response {
 ```
 
 A transport sends one exchange and returns the response whatever its status. It never follows a
-redirect and never retries: the client does both, so its policy cannot be bypassed by a
-transport's defaults. A closure is a transport too:
+redirect and never retries: the client retries, and returns a redirect to the caller, so its policy
+cannot be bypassed by a transport's defaults. A closure is a transport too:
 
 ```rust
 let client = Client::new("https://api.example.com", |request: &Request| {
@@ -163,7 +163,7 @@ A success that has a body beside one that has none returns `Option<…>`. A stat
 not declare as a success is `Error::Api`.
 
 `client.with_options(..)` returns a cheap clone that applies `RequestOptions` to every call made
-through it: a timeout, a retry count, an idempotency key, opting into redirects, and hook metadata.
+through it: a timeout, a retry count, an idempotency key, and hook metadata.
 
 ### Pagination
 
@@ -194,20 +194,10 @@ The client behaves as the Go, Python and TypeScript clients do.
   call never total more than 60 s.
 - **Timeouts.** The timeout bounds each attempt; the transport enforces it. With retries a call can
   take `timeout × (max_retries + 1)` plus the waits.
-- **Redirects.** Never followed unless the call opts in with `follow_redirects(true)`. When it does,
-  the client sends the next hop through the transport, and drops `Authorization`, `Cookie`,
-  `Proxy-Authorization` and header API keys on a hop to another origin. A hop stays on the origin
-  only when its scheme, its port and everything else before the first `/` are spelled alike, so a
-  `Location` with user information, a backslash, a `?` or a `#` there is another origin. So is
-  an absolute `Location` without user information when the base URL has some.
-
-  A `Location` is resolved against the URL of the request that received it, as RFC 3986 resolves
-  a reference. One that starts with a scheme (`https:`, `mailto:`) is absolute and sent as it is;
-  `//host/path` keeps the scheme; `/path` keeps the scheme and authority; `?query` keeps the path
-  too; any other is relative to the path's last `/`. A base URL without `scheme://`, such as
-  `localhost:8080` or the empty base of a socket transport, keeps everything before its path in
-  place of a scheme and authority: `/moved` from `localhost:8080/items` is `localhost:8080/moved`,
-  and from `/items` is `/moved`. Dot segments are left for the transport to resolve.
+- **Redirects.** Never followed; there is no opt-in yet. Each attempt is one exchange with the
+  transport. A `3xx` the operation declares is a success, and the method returns as for any other
+  success without a body; any other `3xx` is `Error::Api`, whose headers carry the `Location`.
+  `on_response` sees the redirect either way.
 - **Hooks.** `on_request` may edit each attempt's `Request`; each attempt starts from the request
   as the call built it, not from the previous attempt's edits. `on_response` sees each `Response`.
   `on_error` sees the call's final error when that is a transport error or a rejected status. It
@@ -289,6 +279,7 @@ tests are a `#[cfg(test)]` module of the tree, so your own `cargo test` runs the
 ## Limits
 
 - The client is blocking; there is no async variant.
+- Redirects are never followed; there is no opt-in yet.
 - No transport ships with the SDK.
 - Unions, inline objects and a byte string inside JSON are refused.
 - An inline enum is a `String`, so an unknown value is never rejected; a named enum rejects one.

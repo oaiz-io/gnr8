@@ -16,14 +16,12 @@ const BASE_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// The most time spent waiting between the attempts of one call, `Retry-After` included.
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 
-/// The most redirects one attempt follows.
-const MAX_REDIRECTS: usize = 10;
-
 /// Statuses retried besides every `5xx`.
 const RETRY_STATUSES: &[u16] = &[408, 429];
 
-/// One HTTP exchange. A transport never follows a redirect and never retries: the client does
-/// both, so its policy cannot be bypassed by a transport's defaults.
+/// One HTTP exchange. A transport never follows a redirect and never retries: the client
+/// retries, and returns a redirect to the caller, so its policy cannot be bypassed by a
+/// transport's defaults.
 pub trait Transport: Send + Sync {
     /// Send `request` and return the response, whatever its status.
     ///
@@ -97,7 +95,6 @@ pub struct RequestOptions {
     pub max_retries: Option<usize>,
     /// Sent by operations the API marks idempotent.
     pub idempotency_key: Option<String>,
-    pub follow_redirects: bool,
     /// Passed to every hook.
     pub metadata: Vec<(String, String)>,
 }
@@ -123,12 +120,6 @@ impl RequestOptions {
     #[must_use]
     pub fn idempotency_key(mut self, key: impl Into<String>) -> Self {
         self.idempotency_key = Some(key.into());
-        self
-    }
-
-    #[must_use]
-    pub fn follow_redirects(mut self, follow: bool) -> Self {
-        self.follow_redirects = follow;
         self
     }
 
@@ -376,8 +367,6 @@ pub(super) struct Call<'a> {
     accepts: Vec<u16>,
     returns: Vec<u16>,
     idempotency_header: Option<&'static str>,
-    /// Headers a redirect to another origin drops.
-    sensitive: Vec<String>,
     // [multipart]
     parts: Option<Vec<(String, super::multipart::Part<'a>)>>,
     // [/multipart]
@@ -405,11 +394,6 @@ impl Call<'_> {
             accepts: Vec::new(),
             returns: Vec::new(),
             idempotency_header: None,
-            sensitive: vec![
-                "Authorization".to_string(),
-                "Cookie".to_string(),
-                "Proxy-Authorization".to_string(),
-            ],
             // [multipart]
             parts: None,
             // [/multipart]
@@ -619,7 +603,7 @@ impl Call<'_> {
     }
     // [/api_key]
 
-    /// Send the call through `client`: credentials, retries, redirects and hooks included.
+    /// Send the call through `client`: credentials, retries and hooks included.
     pub(super) fn send(mut self, client: &Client) -> Result<Reply, Error> {
         let state = &client.state;
         let options = &client.options;
@@ -628,7 +612,6 @@ impl Call<'_> {
             self.authenticate(state)?;
         }
         // [/auth]
-        let sensitive = std::mem::take(&mut self.sensitive);
         let mut query = std::mem::take(&mut self.query);
         query.sort_by(|left, right| left.0.cmp(&right.0));
         let mut url = format!("{}{}", state.base_url.trim_end_matches('/'), self.path);
@@ -701,12 +684,7 @@ impl Call<'_> {
             for hook in &state.request_hooks {
                 hook(&context, &mut request);
             }
-            let result = exchange(
-                state.transport.as_ref(),
-                request,
-                options.follow_redirects,
-                &sensitive,
-            );
+            let result = state.transport.send(&request);
             if let Ok(response) = &result {
                 for hook in &state.response_hooks {
                     hook(&context, response);
@@ -801,7 +779,6 @@ impl Call<'_> {
                 AuthScheme::Header { id, name } => {
                     if let Some(key) = api_key(state, id, name) {
                         self.headers.push((name.to_string(), key.to_string()));
-                        self.sensitive.push(name.to_string());
                     }
                 }
                 AuthScheme::Query { id, name } => {
@@ -960,116 +937,6 @@ fn decode_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, Error> 
 
 fn decode_text(body: Vec<u8>) -> Result<String, Error> {
     String::from_utf8(body).map_err(|error| Error::Decode(DecodeError::new(error.to_string())))
-}
-
-/// Send `request`, and when `follow` is set follow its redirects through the same transport. A
-/// hop to another origin drops every header in `sensitive`.
-fn exchange(
-    transport: &dyn Transport,
-    mut request: Request,
-    follow: bool,
-    sensitive: &[String],
-) -> Result<Response, TransportError> {
-    let mut response = transport.send(&request)?;
-    for _ in 0..MAX_REDIRECTS {
-        if !follow || !matches!(response.status, 301 | 302 | 303 | 307 | 308) {
-            break;
-        }
-        let Some(location) = response.header("Location") else {
-            break;
-        };
-        let next = resolve(&request.url, location);
-        if origin(&next) != origin(&request.url) {
-            request.headers.retain(|(name, _)| {
-                !sensitive
-                    .iter()
-                    .any(|secret| secret.eq_ignore_ascii_case(name))
-            });
-        }
-        if matches!(response.status, 301..=303) && !matches!(request.method, "GET" | "HEAD") {
-            request.method = "GET";
-            request.body.clear();
-            request
-                .headers
-                .retain(|(name, _)| !name.eq_ignore_ascii_case("Content-Type"));
-        }
-        request.url = next;
-        response = transport.send(&request)?;
-    }
-    Ok(response)
-}
-
-/// `location` resolved against the URL `base`, the way RFC 3986 resolves a reference.
-///
-/// A `location` that starts with a scheme is absolute and returned as it is. A `base` without a
-/// `scheme://` prefix, such as `localhost:8080/items` or a bare `/items` for a transport that
-/// ignores hosts, keeps everything before its path in place of the scheme and authority.
-fn resolve(base: &str, location: &str) -> String {
-    if scheme_end(location).is_some() {
-        return location.to_string();
-    }
-    let authority_start = scheme_end(base)
-        .filter(|end| base[end + 1..].starts_with("//"))
-        .map_or(0, |end| end + 3);
-    if let Some(authority) = location.strip_prefix("//") {
-        return format!("{}{authority}", &base[..authority_start]);
-    }
-    let path_start = base[authority_start..]
-        .find(['/', '?', '#'])
-        .map_or(base.len(), |start| authority_start + start);
-    let (root, tail) = base.split_at(path_start);
-    let path = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
-    if location.starts_with('/') {
-        return format!("{root}{location}");
-    }
-    if location.starts_with('?') {
-        return format!("{root}{path}{location}");
-    }
-    if location.is_empty() || location.starts_with('#') {
-        let unfragmented = &tail[..tail.find('#').unwrap_or(tail.len())];
-        return format!("{root}{unfragmented}{location}");
-    }
-    let directory = &path[..path.rfind('/').map_or(0, |slash| slash + 1)];
-    let directory = if directory.is_empty() { "/" } else { directory };
-    format!("{root}{directory}{location}")
-}
-
-/// The index of the `:` that ends the scheme `text` starts with, if it starts with one.
-fn scheme_end(text: &str) -> Option<usize> {
-    let end = text.find(':')?;
-    let scheme = &text.as_bytes()[..end];
-    let valid = scheme.first().is_some_and(u8::is_ascii_alphabetic)
-        && scheme
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'));
-    valid.then_some(end)
-}
-
-/// The scheme, authority and port of `url`, lowercased, with the scheme's default port filled in.
-///
-/// The authority here is everything up to the first `/`, compared whole and never split into
-/// user information and host. URL parsers disagree on where the host starts and ends once that
-/// text holds an `@`, a backslash, a `?` or a `#`, so the transport may read a host other than
-/// the one a split here would find. Two URLs that spell that text alike are one host to every
-/// parser.
-fn origin(url: &str) -> (String, String, String) {
-    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
-    let scheme = scheme.to_ascii_lowercase();
-    let authority = &rest[..rest.find('/').unwrap_or(rest.len())];
-    let port_start = match authority.rfind(']') {
-        Some(end) => authority[end..].find(':').map(|colon| end + colon),
-        None => authority.rfind(':'),
-    };
-    let (host, port) = match port_start {
-        Some(colon) => (&authority[..colon], authority[colon + 1..].to_string()),
-        None => (authority, String::new()),
-    };
-    let port = if port.is_empty() {
-        if scheme == "https" { "443" } else { "80" }.to_string()
-    } else {
-        port
-    };
-    (scheme, host.to_ascii_lowercase(), port)
 }
 
 fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {

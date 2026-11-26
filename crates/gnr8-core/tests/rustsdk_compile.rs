@@ -423,101 +423,21 @@ fn a_transport_error_is_retried_then_returned() {
 }
 
 #[test]
-fn redirects_are_followed_only_on_request_and_drop_credentials_across_origins() {
-    let (transport, seen) = recording(vec![reply(302, &[("Location", "/moved")], b"")]);
-    let client = Client::new("https://shop.test", transport);
-    assert_eq!(client.follow_link("x").unwrap(), None);
-    assert_eq!(seen.lock().unwrap().len(), 1);
-
-    let (transport, seen) = recording(vec![
-        reply(302, &[("Location", "https://cdn.test/item")], b""),
-        reply(200, &[], ITEM),
-    ]);
+fn a_redirect_is_returned_to_the_caller_after_one_request() {
+    let (transport, seen) = recording(vec![reply(302, &[("Location", "https://cdn.test/item")], b"")]);
+    let locations = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&locations);
     let client = Client::builder("https://shop.test", transport)
         .header("Authorization", "Bearer secret")
-        .build()
-        .with_options(RequestOptions::new().follow_redirects(true).timeout(Duration::from_secs(5)));
-    assert!(client.follow_link("x y").unwrap().is_some());
+        .on_response(move |_, response| {
+            observed.lock().unwrap().push(response.header("Location").map(str::to_string));
+        })
+        .build();
+    assert_eq!(client.follow_link("x y").unwrap(), None);
     let calls = seen.lock().unwrap();
+    assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].url, "https://shop.test/api/links/x%20y");
-    assert_eq!(header(&calls[0], "Authorization"), Some("Bearer secret"));
-    assert_eq!(calls[1].url, "https://cdn.test/item");
-    assert_eq!(header(&calls[1], "Authorization"), None);
-    assert_eq!(calls[1].timeout, Some(Duration::from_secs(5)));
-}
-
-/// The second request of a call that follows one redirect to `location`.
-fn redirected(location: &str) -> Request {
-    let (transport, seen) = recording(vec![
-        reply(302, &[("Location", location)], b""),
-        reply(200, &[], ITEM),
-    ]);
-    let client = Client::builder("https://shop.test", transport)
-        .header("Authorization", "Bearer secret")
-        .build()
-        .with_options(RequestOptions::new().follow_redirects(true));
-    assert!(client.follow_link("x").unwrap().is_some());
-    let calls = seen.lock().unwrap();
-    calls[1].clone()
-}
-
-#[test]
-fn a_redirect_keeps_credentials_only_when_its_authority_is_spelled_like_the_origin() {
-    for location in ["/moved", "https://shop.test/moved", "HTTPS://SHOP.test:443/moved"] {
-        let next = redirected(location);
-        assert_eq!(header(&next, "Authorization"), Some("Bearer secret"), "{location}");
-    }
-    // URL parsers disagree on the host of each of these, so none of them is the origin.
-    for location in [
-        "https://evil.test\\@shop.test/steal",
-        "https://evil.test@shop.test/steal",
-        "https://shop.test@evil.test/steal",
-        "https://shop.test:443@evil.test/steal",
-        "https://shop.test\\@evil.test/steal",
-        "https://shop.test#@evil.test/steal",
-        "https://shop.test?@evil.test/steal",
-    ] {
-        let next = redirected(location);
-        assert_eq!(next.url, location);
-        assert_eq!(header(&next, "Authorization"), None, "{location}");
-    }
-}
-
-/// The URL of every request a call against `base` sends while it follows `locations` in turn.
-fn followed(base: &str, locations: &[&str]) -> Vec<String> {
-    let mut replies: Vec<Response> =
-        locations.iter().map(|location| reply(302, &[("Location", location)], b"")).collect();
-    replies.push(reply(200, &[], ITEM));
-    let (transport, seen) = recording(replies);
-    let client = Client::new(base, transport)
-        .with_options(RequestOptions::new().follow_redirects(true));
-    assert!(client.follow_link("x").unwrap().is_some());
-    let calls = seen.lock().unwrap();
-    calls.iter().map(|call| call.url.clone()).collect()
-}
-
-#[test]
-fn a_redirect_resolves_against_the_url_it_came_from() {
-    let cases: &[(&str, &[&str], &str)] = &[
-        ("https://shop.test", &["/login?next=https://shop.test/x"], "https://shop.test/login?next=https://shop.test/x"),
-        ("https://shop.test", &["?page=2"], "https://shop.test/api/links/x?page=2"),
-        ("https://shop.test", &["#top"], "https://shop.test/api/links/x#top"),
-        ("https://shop.test", &["y"], "https://shop.test/api/links/y"),
-        ("https://shop.test", &["//cdn.test/y"], "https://cdn.test/y"),
-        ("https://shop.test", &["/secure", "?page=2"], "https://shop.test/secure?page=2"),
-        ("https://shop.test", &["mailto:a@shop.test"], "mailto:a@shop.test"),
-        ("localhost:8080", &["/moved"], "localhost:8080/moved"),
-        ("localhost:8080", &["?page=2"], "localhost:8080/api/links/x?page=2"),
-        ("localhost:8080", &["//cdn.test/y"], "cdn.test/y"),
-        ("", &["/moved"], "/moved"),
-        ("", &["/", "moved"], "/moved"),
-        ("", &["/", "?page=2"], "/?page=2"),
-        ("", &["/", "//cdn.test/y"], "cdn.test/y"),
-    ];
-    for (base, locations, expected) in cases {
-        let urls = followed(base, locations);
-        assert_eq!(urls.last().map(String::as_str), Some(*expected), "{base} {locations:?}");
-    }
+    assert_eq!(*locations.lock().unwrap(), [Some("https://cdn.test/item".to_string())]);
 }
 
 #[test]

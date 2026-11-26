@@ -486,6 +486,10 @@ Python client enforces both policies even when an `OpenerDirector` is injected, 
 `Authorization`, `Cookie`, `Proxy-Authorization`, and configured header API-key credentials before a
 cross-origin redirect.
 
+The Rust client never follows a redirect; there is no opt-in yet. Its transport sends one exchange
+and must not follow one either, so the redirect reaches the caller: as a success when the operation
+declares the status, as `Error::Api` with the `Location` header otherwise, and to response hooks
+both ways.
 
 ## Static companion files
 
