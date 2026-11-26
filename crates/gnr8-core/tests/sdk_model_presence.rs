@@ -200,11 +200,20 @@ fn go_models_omitempty_follows_the_direction_the_schema_is_reached_from() {
 
 /// Every file the Rust SDK target writes for `graph`, every model included, concatenated.
 fn rust_sdk(graph: &ApiGraph) -> String {
-    use gnr8_engine::sdk::builtins::{generate_target, PlanTargets};
     use gnr8_engine::sdk::prelude::*;
+
+    rust_sdk_with(
+        graph,
+        RustSdk::new().module("presence").to("sdk").all_models(),
+    )
+}
+
+/// Every file `target` writes for `graph`, concatenated.
+fn rust_sdk_with(graph: &ApiGraph, target: gnr8_engine::sdk::prelude::RustSdk) -> String {
+    use gnr8_engine::sdk::builtins::{generate_target, PlanTargets};
     use gnr8_engine::sdk::{Artifacts, BuiltinTarget, Cx};
 
-    let spec = BuiltinTarget::RustSdk(RustSdk::new().module("presence").to("sdk").all_models());
+    let spec = BuiltinTarget::RustSdk(target);
     let targets = [(0, &spec)];
     let mut out = Artifacts::new();
     generate_target(
@@ -244,6 +253,53 @@ fn rust_models_take_options_from_the_direction_the_schema_is_reached_from() {
             assert_declares(&lines, &format!("pub {field}: {ty},"), model);
         }
     }
+}
+
+/// The Rust SDK that emits `echoShared` alone and keeps `Payload` as a model root. Only the
+/// excluded `createItem` reads `Payload`, from its response, so no emitted operation reaches it.
+fn payload_rooted_beside_an_excluded_reader(graph: &ApiGraph) -> Vec<String> {
+    use gnr8_engine::sdk::prelude::*;
+
+    let target = RustSdk::new()
+        .module("presence")
+        .to("sdk")
+        .exclude(OperationSelector::operation("createItem"))
+        .without_registered_schema_roots()
+        .model_root("dto.Payload");
+    let out = rust_sdk_with(graph, target);
+    declaration_lines(&out, "pub struct Payload {")
+}
+
+#[test]
+fn a_rust_sdk_model_root_no_emitted_operation_reaches_reads_requests_unless_registered() {
+    use gnr8_engine::graph::{SchemaUse, SchemaUseRoot};
+
+    let declares = |lines: &[String], table: [(&str, bool); 8]| {
+        for (field, omittable) in table {
+            let ty = match (omittable, is_nullable(field)) {
+                (false, false) => "String",
+                (true, true) => "Option<Option<String>>",
+                _ => "Option<String>",
+            };
+            assert_declares(lines, &format!("pub {field}: {ty},"), "Payload");
+        }
+    };
+
+    // The view the target reads holds no operation that reaches `Payload`, so it is read as a
+    // request, although the full graph only ever sends it in a response.
+    declares(&payload_rooted_beside_an_excluded_reader(&graph()), INPUT);
+
+    // Registered as an output, as `ApiOverrides::register_output_schema` registers it, it takes
+    // the response answer.
+    let mut registered = graph();
+    registered.schema_uses.push(SchemaUseRoot {
+        schema_id: "dto.Payload".to_string(),
+        use_: SchemaUse::Output,
+    });
+    declares(
+        &payload_rooted_beside_an_excluded_reader(&registered),
+        OUTPUT,
+    );
 }
 
 #[test]

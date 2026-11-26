@@ -133,6 +133,16 @@ same walk that answers the OpenAPI
 | responses only | the source's serializer may leave the key out |
 | both | the exact answer for each generated input/output model; gnr8 splits the model when they differ |
 | registered non-HTTP use | the corresponding input/output answer |
+| nothing the target emits | the request answer |
+
+An SDK target reads these directions from the operations it emits, after its `.exclude(...)`
+selectors, and from the registered schemas. So a `.model_root(...)` schema that no emitted
+operation reaches takes the request answer, even when an excluded operation answers with it,
+unless it is registered with `register_input_schema` or `register_output_schema`.
+`.without_registered_schema_roots()` does not undo that: it stops the registration making the
+schema a root, and the registration still names the side that reads it. Register a payload your
+code decodes, such as an event your service writes to a queue, with `register_output_schema`, so
+a key the serializer may omit is optional in the model.
 
 A validation rule says what your server rejects an inbound payload for lacking, so a model reads it
 exactly where the model is inbound and only inbound. In Go that matters most: an omission option

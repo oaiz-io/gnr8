@@ -27,7 +27,7 @@ library has no HTTP client and every real one is a third-party choice that is yo
 | `module(name)` | Required. The crate's name comes from it, by the derivation every SDK target shares (`acme-books` → `acmebooks`); `package(SdkPackageMetadata::new().name("acme-books"))` sets it exactly. |
 | `to(dir)` | Required. The output directory. |
 | `exclude(selector)` | Leave the operations `selector` matches out of this target, with every model only they reach. |
-| `model_root(schema)` / `all_models()` / `without_registered_schema_roots()` | Which models are emitted beyond those the operations reach; as for the other SDKs. |
+| `model_root(schema)` / `all_models()` / `without_registered_schema_roots()` | Which models are emitted beyond those the operations reach; as for the other SDKs. A root no emitted operation reaches reads the request rules for field presence unless it is registered; see [below](#field-presence-of-a-model-root). |
 | `layout(..)` / `split_files()` | One file for all operations and one for all models (default), or one file per operation and per model. |
 | `docs(..)` / `without_docs()` | The `README.md` and `reference.md`. On by default. |
 | `package_metadata(bool)` / `package(SdkPackageMetadata)` | Whether the tree is a crate or a module tree; below. |
@@ -227,6 +227,33 @@ match client.get_book("missing") {
 `TransportError` built with `with_source`, the transport's `io::Error` or HTTP-client error. A
 reporter that walks the chain prints each message once. `TransportError` is `Clone` and keeps its
 cause when cloned; it is not `PartialEq`, since a cause of any error type has no equality.
+
+### Field presence of a model root
+
+Whether a model's field is an `Option` follows the direction its schema is reached from, read from
+the operations this target emits (see
+[field presence](generation.md#field-presence-in-generated-models)). A model root that none of
+those operations reaches, because no operation reaches it or because the ones that do are
+excluded, has no direction to read, and takes the request answer: a field is required exactly
+where the service would reject a payload for lacking it. A payload your code decodes needs the
+response answer instead, which leaves out what the service's serializer may omit. Register the
+schema with `ApiOverrides::register_output_schema` (the service writes it) or
+`register_input_schema` (the service reads it) to choose:
+
+```rust
+.transform(ApiOverrides::new().register_output_schema("internal/events.Event"))
+.target(
+    RustSdk::new()
+        .module("acme-jobs")
+        .to("generated/rust")
+        .without_registered_schema_roots()
+        .model_root("internal/events.Event"),
+)
+```
+
+`.without_registered_schema_roots()` stops a registered schema becoming a root; it does not change
+the direction the registration states, so a schema both registered and named by `.model_root`
+reads the registered side.
 
 ## Graph shapes
 

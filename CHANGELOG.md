@@ -44,13 +44,15 @@ must move the minor version.
   `{Op}Body` enum for several media types), reads JSON, text, binary and empty replies, and ports
   the other clients' credentials, transport-delegated auth, retries, timeouts, idempotency keys
   and hooks. A redirect is returned to the caller: a declared `3xx` is a success, any other is
-  `Error::Api` carrying the `Location`. Paginated operations gain page and item iterators. The
-  output is a crate with `Cargo.toml` (default) or a module tree a hand-written crate declares
-  (`.package_metadata(false)`), laid out exactly as `rustfmt` writes it and Clippy-clean. Unions,
-  inline objects and a byte string inside JSON are refused in one error naming every position.
-  `gnr8 verify` runs its contract tests and docs samples with `cargo test` in a crate it
-  synthesizes, `gnr8 doctor` runs `cargo check`, `StaticDocs` prints Rust samples beside a
-  `RustSdk` sibling, and `gnr8 init --sdk rust` scaffolds one. See [Rust
+  `Error::Api` carrying the `Location`. A model root no emitted operation reaches reads the
+  request rules for field presence unless it is registered with `register_input_schema` or
+  `register_output_schema`, as in the other SDKs. Paginated operations gain page and item
+  iterators. The output is a crate with `Cargo.toml` (default) or a module tree a hand-written
+  crate declares (`.package_metadata(false)`), laid out exactly as `rustfmt` writes it and
+  Clippy-clean. Unions, inline objects and a byte string inside JSON are refused in one error
+  naming every position. `gnr8 verify` runs its contract tests and docs samples with `cargo test`
+  in a crate it synthesizes, `gnr8 doctor` runs `cargo check`, `StaticDocs` prints Rust samples
+  beside a `RustSdk` sibling, and `gnr8 init --sdk rust` scaffolds one. See [Rust
   SDK](docs/sdk/rust-sdk.md).
 - `RustModels` target: Rust types with Serde serialization for the schemas its `.model_root(...)`s
   reach, or every schema with `.all_models()`, written as one module tree whose root is `mod.rs`
