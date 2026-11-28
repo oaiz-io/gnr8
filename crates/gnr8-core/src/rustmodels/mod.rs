@@ -1134,24 +1134,27 @@ fn field_idents(fields: &[Field]) -> Vec<String> {
 }
 
 /// One Rust variant name per enum member, numbered on a collision like [`field_idents`].
+///
+/// A keyword is escaped before the names are made unique, because its escaped spelling is an
+/// ordinary name another member may already spell: `Self` becomes `SelfValue`, so a member
+/// `SelfValue` beside it takes `SelfValue2`. A variant is upper camel case, so the only keyword
+/// it can spell is `Self`, which is never a raw identifier.
 fn variant_idents(members: &[String]) -> Vec<String> {
     let bases: Vec<String> = members
         .iter()
         .map(|member| {
             let camel = upper_camel(member);
-            if camel.is_empty() {
+            let base = if camel.is_empty() {
                 "Value".to_string()
             } else if camel.starts_with(|c: char| c.is_ascii_digit()) {
                 format!("Value{camel}")
             } else {
                 camel
-            }
+            };
+            escape_keyword(&base, "Value")
         })
         .collect();
     disambiguate(&bases, |base, n| format!("{base}{n}"))
-        .into_iter()
-        .map(|name| escape_keyword(&name, "Value"))
-        .collect()
 }
 
 /// `bases`, with every repeat of an earlier name numbered from 2 until it is unique.
@@ -1334,6 +1337,18 @@ mod tests {
                 "Value1st",
                 "Done"
             ]
+        );
+    }
+
+    #[test]
+    fn an_escaped_keyword_is_made_unique_with_the_other_variants() {
+        let members: Vec<String> = ["Self", "SelfValue", "self"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            variant_idents(&members),
+            ["SelfValue", "SelfValue2", "SelfValue3"]
         );
     }
 

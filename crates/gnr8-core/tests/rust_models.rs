@@ -884,6 +884,33 @@ fn a_split_tree_mounted_privately_builds_without_warnings_using_one_model() {
 }
 
 #[test]
+fn an_escaped_keyword_variant_never_collides_with_a_member_of_its_spelling() {
+    // `Self` cannot name a variant, so it is spelled `SelfValue`: the name another member already
+    // has. Each must still get its own variant and keep its own wire value.
+    let graph = graph(vec![schema(
+        "jobs.Choice",
+        "Choice",
+        Type::Enum(vec!["Self".to_string(), "SelfValue".to_string()]),
+    )]);
+    let files = emit(target("out").model_root("Choice"), &graph);
+    let root = consumer_crate("keyword-variant", &files, "out/", Deps::SerdeAndJson);
+    std::fs::write(
+        root.join("src/lib.rs"),
+        "#![deny(warnings)]\npub mod models;\n\n#[test]\nfn both_members_round_trip() {\n    \
+         for (wire, value) in [\n        (\"\\\"Self\\\"\", models::Choice::SelfValue),\n        \
+         (\"\\\"SelfValue\\\"\", models::Choice::SelfValue2),\n    ] {\n        \
+         assert_eq!(serde_json::from_str::<models::Choice>(wire).unwrap(), value);\n        \
+         assert_eq!(serde_json::to_string(&value).unwrap(), wire);\n    }\n}\n",
+    )
+    .unwrap();
+    cargo(
+        &root,
+        "does not keep both members apart",
+        &["test", "--quiet", "--locked"],
+    );
+}
+
+#[test]
 fn the_emitters_own_code_passes_clippy_without_the_lints_the_module_allows() {
     // The module root allows the Clippy groups that judge what the API decides: names, prose and
     // shape. Nothing in this graph trips those, so with the attribute removed every default lint
