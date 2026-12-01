@@ -9,6 +9,8 @@ must move the minor version.
 
 ## Unreleased
 
+## 0.24.0 — 2026-12-01
+
 ### Breaking
 
 - **Go extraction keeps a `map[K]any` field a map.** A struct field typed `map[string]any` (or any
