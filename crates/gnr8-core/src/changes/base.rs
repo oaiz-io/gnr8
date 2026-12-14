@@ -28,8 +28,8 @@ pub struct BaseGraph {
 
 /// Load the projected graph committed at `reference`.
 ///
-/// This function never checks out the revision and never runs its pipeline. The committed artifact
-/// is the sole historical source, which keeps base materialization deterministic and single-path.
+/// Loads only the committed artifact. This never checks out the revision or runs its pipeline.
+/// Project comparisons can then bind historical diagnostics with [`BaseGraph::into_comparison`].
 ///
 /// # Errors
 ///
@@ -74,6 +74,123 @@ fn load_base_graph_with(
     })
 }
 
+/// A package can shadow predeclared names in a different file. Read the
+/// ordinary Go files in the relevant directories at the resolved commit.
+/// Use object ids from the tree so paths never enter the batch protocol.
+pub(super) fn committed_go_sources(
+    root: &Path,
+    commit: &str,
+    files: &std::collections::BTreeSet<&str>,
+) -> Option<std::collections::BTreeMap<String, String>> {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+
+    if files.is_empty() || !is_commit_id(commit) {
+        return None;
+    }
+    let dirs: std::collections::BTreeSet<_> =
+        files.iter().filter_map(|f| Path::new(f).parent()).collect();
+    let tree = run_git(
+        root,
+        OsStr::new("git"),
+        ["ls-tree", "-rz", commit, "--", "."],
+    )
+    .ok()?;
+    if !tree.status.success() {
+        return None;
+    }
+    let entries = std::str::from_utf8(&tree.stdout)
+        .ok()?
+        .split_terminator('\0');
+    let mut child = Command::new("git")
+        .current_dir(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let result = (|| {
+        let mut requests = child.stdin.take()?;
+        let mut replies = BufReader::new(child.stdout.take()?);
+        let mut sources = std::collections::BTreeMap::new();
+        for entry in entries {
+            let (info, path) = entry.split_once('\t')?;
+            let file = Path::new(path);
+            if file.extension() != Some(OsStr::new("go"))
+                || path.ends_with("_test.go")
+                || !dirs.contains(file.parent()?)
+            {
+                continue;
+            }
+            let (mode, id) = info.split_once(" blob ")?;
+            if !matches!(mode, "100644" | "100755") {
+                return None;
+            }
+            writeln!(requests, "{id}").ok()?;
+            let mut header = String::new();
+            replies.read_line(&mut header).ok()?;
+            let (_, size) = header.trim_end().split_once(" blob ")?;
+            let size = size.parse::<u64>().ok()?;
+            let mut bytes = Vec::new();
+            let read = replies.by_ref().take(size).read_to_end(&mut bytes).ok()?;
+            let mut separator = [0];
+            replies.read_exact(&mut separator).ok()?;
+            if read as u64 != size || separator[0] != b'\n' {
+                return None;
+            }
+            sources.insert(path.to_owned(), String::from_utf8(bytes).ok()?);
+        }
+        Some(sources)
+    })();
+    child.wait().ok()?.success().then_some(result)?
+}
+
+/// Graph v3 spans both Go extractors. The worker handshake requires an exact
+/// SDK/host match, so the resolved SDK identifies which versions erased maps.
+/// A transform can leave a map diagnostic on an explicit Any in 0.24 or
+/// later. Never infer the writer from that diagnostic or the live worker.
+pub(super) fn has_collapsed_go_maps(root: &Path, commit: &str) -> bool {
+    if !is_commit_id(commit) {
+        return false;
+    }
+    let lock = format!("{commit}:./.gnr8/Cargo.lock");
+    run_git(root, OsStr::new("git"), ["cat-file", "blob", &lock])
+        .is_ok_and(|o| o.status.success() && sdk_erased_go_maps(&o.stdout))
+}
+
+fn sdk_erased_go_maps(bytes: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Lock {
+        version: u32,
+        package: Vec<Package>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Package {
+        name: String,
+        version: String,
+        source: Option<String>,
+    }
+
+    let Some(lock) = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| toml::from_str::<Lock>(s).ok())
+    else {
+        return false;
+    };
+    let mut sdk = lock.package.iter().filter(|p| p.name == "gnr8");
+    let Some(package) = sdk.next() else {
+        return false;
+    };
+    matches!(lock.version, 3 | 4)
+        && sdk.next().is_none()
+        && package.source.as_deref()
+            == Some("registry+https://github.com/rust-lang/crates.io-index")
+        && matches!(
+            package.version.as_str(),
+            "0.20.0" | "0.21.0" | "0.22.0" | "0.23.0"
+        )
+}
+
 fn git_repository_prefix(project_root: &Path, git: &OsStr) -> Result<String, CoreError> {
     if !project_root.is_dir() {
         return Err(CoreError::NotGitCheckout {
@@ -110,16 +227,17 @@ fn resolve_commit(project_root: &Path, reference: &str, git: &OsStr) -> Result<S
         ],
     )?;
     let commit = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success()
-        || !(40..=64).contains(&commit.len())
-        || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
+    if !output.status.success() || !is_commit_id(&commit) {
         return Err(CoreError::BaseRefUnresolvable {
             reference: reference.to_string(),
             detail: git_detail(&output),
         });
     }
     Ok(commit)
+}
+
+fn is_commit_id(commit: &str) -> bool {
+    (40..=64).contains(&commit.len()) && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn parse_base_artifact(
@@ -249,6 +367,30 @@ mod tests {
     use crate::CoreError;
 
     const FIXTURE_ARTIFACT_PATH: &str = "examples/bookstore/generated/gnr8.graph.json";
+
+    #[test]
+    fn only_a_single_known_registry_sdk_identifies_the_old_extractor() {
+        use super::sdk_erased_go_maps;
+        let package = r#"[[package]]
+name = "gnr8"
+version = "0.23.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+"#;
+        let lock = format!("version = 4\n{package}");
+        assert!(sdk_erased_go_maps(lock.as_bytes()));
+        for invalid in [
+            String::new(),
+            "version = 4\n[[package".into(),
+            format!("{lock}{package}"),
+            lock.replace("0.23.0", "0.23.0-dev"),
+            lock.replace("0.23.0", "0.24.0"),
+            lock.replace("registry+", "git+"),
+            lock.replace("source =", "other ="),
+            lock.replace("gnr8", "other"),
+        ] {
+            assert!(!sdk_erased_go_maps(invalid.as_bytes()), "{invalid}");
+        }
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

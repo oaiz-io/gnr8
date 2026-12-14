@@ -12,6 +12,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"runtime"
@@ -27,6 +28,20 @@ import (
 )
 
 func main() {
+	// Bind archived map diagnostics without loading or running an old module.
+	if len(os.Args) == 3 && os.Args[1] == "--map-fields" {
+		var sources map[string]string
+		if err := json.NewDecoder(os.Stdin).Decode(&sources); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(types.MapFields(os.Args[2], sources)); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>]")
 		os.Exit(1)

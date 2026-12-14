@@ -258,6 +258,25 @@ Runs the current project pipeline without writing, then compares its projected g
 revision has no graph artifact, run `gnr8 generate` on that revision and commit the artifact before
 using it as a base.
 
+The Go extractor in 0.20 through 0.23 recorded maps of interface values as `Any`. Starting
+in 0.24 it preserves the map. Both representations use graph schema 3. To distinguish an
+upgrade from a deliberate type override, `changes` checks for a single published SDK from
+those earlier releases in the base revision's `.gnr8/Cargo.lock`. The worker and CLI require
+matching versions.
+
+When both graphs identify the same `schema.free_form_map` diagnostic, `changes` checks its
+wire name against the committed Go declaration. The current Go helper parses the source
+text without loading the old package or executing its code. Only a verified string-keyed
+map with arbitrary values and matching array layers is restored for comparison. Requiredness,
+nullability and constraints are compared as usual. Narrowing `any` or `json.RawMessage` to
+a map remains breaking.
+
+This check applies to a single Go input inside the project. It follows one embedded
+declaration within the module, including a type from another package. Missing evidence,
+ambiguous declarations, unresolved aliases and deeper embeddings keep the ordinary type
+finding. Graph-only comparisons have no committed sources and use the same strict
+structural rules.
+
 Findings are classified as `BREAKING`, `ADDITIVE`, or `DOC-ONLY`. A breaking finding exits `1` only
 when it is in the checked scope. `--exempt-tag` removes operations carrying an exact,
 case-sensitive matching standard OpenAPI tag from that scope; it is repeatable, and untagged

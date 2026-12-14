@@ -9,6 +9,13 @@ must move the minor version.
 
 ## Unreleased
 
+### Fixed
+
+- `gnr8 changes` no longer flags an unchanged Go `map[string]any` field solely because
+  0.24 began preserving its map shape. This requires a known older SDK in the committed
+  worker lockfile and an unambiguous match between the archived Go declaration and the
+  graph diagnostics. Narrowing arbitrary JSON to a map still reports a breaking change.
+
 ## 0.24.0 — 2026-12-03
 
 ### Breaking

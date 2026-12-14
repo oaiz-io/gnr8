@@ -68,8 +68,8 @@ fn run() -> Result<()> {
     }
 }
 
-/// Run the current pipeline without writing, then compare its canonical projected graph with the
-/// sole historical source: the base revision's committed graph artifact.
+/// Run the current pipeline without writing, then compare its projected graph
+/// with the comparison view of the committed base artifact.
 fn run_changes(
     base_reference: &str,
     exempt_tags: &[String],
@@ -94,6 +94,7 @@ fn run_changes(
     output.verbose("changes: running current pipeline");
     let run = gnr8_engine::worker::run_pipeline(&root, policy, cache_store().as_ref())?;
     let exempt_tags: std::collections::BTreeSet<String> = exempt_tags.iter().cloned().collect();
+    let base = base.into_comparison(&root, &run.plan, &run.outcome.graph);
     let report = gnr8_engine::changes::diff_base_graph(
         &base,
         &run.outcome.graph,

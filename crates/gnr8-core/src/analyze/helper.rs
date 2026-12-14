@@ -157,6 +157,48 @@ pub(crate) fn goextract_identity(target_dir: &str) -> Result<ExtractorIdentity, 
     })
 }
 
+/// The payload binding of a literal string-keyed map in an archived Go declaration.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MapField {
+    pub file: String,
+    pub owner: String,
+    pub field: String,
+    pub wire: Option<String>,
+    pub depth: usize,
+}
+
+pub(crate) type MapFields = std::collections::BTreeMap<String, Vec<MapField>>;
+
+/// Ask the current helper to check source text only. Never invoke Go inside a
+/// historical checkout. An unavailable binding cannot justify changing a type.
+pub(crate) fn map_fields(
+    target: &std::path::Path,
+    module: &str,
+    sources: &std::collections::BTreeMap<String, String>,
+) -> Option<std::collections::BTreeMap<String, MapFields>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let identity = goextract_identity(target.to_str()?).ok()?;
+    let mut child = Command::new(identity.binary)
+        .arg("--map-fields")
+        .arg(module)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let written = {
+        let mut writer = std::io::BufWriter::new(child.stdin.take()?);
+        serde_json::to_writer(&mut writer, sources).is_ok() && writer.flush().is_ok()
+    };
+    let output = child.wait_with_output().ok()?;
+    if !written || !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
+}
+
 /// Run the `goextract` helper against `target_dir` and return the parsed facts.
 ///
 /// # Errors

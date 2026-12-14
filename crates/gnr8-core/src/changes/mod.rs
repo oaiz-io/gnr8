@@ -2,6 +2,7 @@
 
 mod base;
 mod diff;
+mod go_maps;
 
 pub use base::{load_base_graph, BaseGraph};
 pub use diff::{
