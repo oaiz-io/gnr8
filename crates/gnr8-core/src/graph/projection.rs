@@ -23,14 +23,6 @@ const OUTPUT_ID_SUFFIX: &str = "::output";
 const INPUT_NAME_SUFFIX: &str = "Input";
 const OUTPUT_NAME_SUFFIX: &str = "Output";
 
-/// The source id shared by the two halves of a projected schema.
-pub(crate) fn unsplit_id(id: &str) -> &str {
-    [INPUT_ID_SUFFIX, OUTPUT_ID_SUFFIX]
-        .iter()
-        .find_map(|suffix| id.strip_suffix(suffix))
-        .unwrap_or(id)
-}
-
 /// The generation-ready graph, taking `graph` itself when the projection changes nothing.
 ///
 /// [`for_generation`] answers with a borrow when no schema needs splitting, which is the common

@@ -68,7 +68,7 @@ jobs:
             needs_go: "true"
             needs_python: "true"
             needs_node: "true"
-            test_args: "--lib --test cli_body_help --test cli_emit --test contract_tests --test docs_emit --test gin_contract_regression --test gosdk_split_wire_helpers --test lifecycle --test open_object --test pysdk_compile --test sdk_call_shape --test sdk_lint --test sdk_model_presence --test sdk_model_reach --test sdk_pipeline --test sdk_surface_flexibility_e2e --test snapshot_diagnostics --test snapshot_docs --test snapshot_fastapi_graph --test snapshot_fastapi_openapi --test snapshot_flask_graph --test snapshot_flask_openapi --test snapshot_graph --test snapshot_nestjs_graph --test snapshot_nestjs_openapi --test snapshot_openapi --test snapshot_sdk --test target_exclusion --test tssdk_compile --test tssdk_request_wire"
+            test_args: "--lib --example review_go_maps --test cli_body_help --test cli_emit --test contract_tests --test docs_emit --test gin_contract_regression --test gosdk_split_wire_helpers --test lifecycle --test open_object --test pysdk_compile --test sdk_call_shape --test sdk_lint --test sdk_model_presence --test sdk_model_reach --test sdk_pipeline --test sdk_surface_flexibility_e2e --test snapshot_diagnostics --test snapshot_docs --test snapshot_fastapi_graph --test snapshot_fastapi_openapi --test snapshot_flask_graph --test snapshot_flask_openapi --test snapshot_graph --test snapshot_nestjs_graph --test snapshot_nestjs_openapi --test snapshot_openapi --test snapshot_sdk --test target_exclusion --test tssdk_compile --test tssdk_request_wire"
             doctests: "true"
           - package: gnr8-engine
             name: gnr8-engine compile checks

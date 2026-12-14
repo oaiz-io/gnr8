@@ -7,13 +7,14 @@
 //! Security schemes stay declared: a declaration exposes no operation.
 
 use super::direction::{schema_consumers, schemas_reached_from};
-use super::projection::unsplit_id;
 use super::{ApiGraph, EffectiveOperationTags};
 use crate::sdk::builtins::{operation_selector_matches, OperationSelector};
 use crate::CoreError;
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
+/// The id suffixes the generation projection gives the two halves of a schema it splits.
+const SPLIT_ID_SUFFIXES: [&str; 2] = ["::input", "::output"];
 /// The name suffixes the generation projection gives the two halves of a schema it splits.
 const SPLIT_NAME_SUFFIXES: [&str; 2] = ["Input", "Output"];
 
@@ -248,6 +249,14 @@ fn model_root<'a>(
             ),
         }),
     }
+}
+
+/// `id` without the suffix the generation projection gives a split schema.
+fn unsplit_id(id: &str) -> &str {
+    SPLIT_ID_SUFFIXES
+        .iter()
+        .find_map(|suffix| id.strip_suffix(suffix))
+        .unwrap_or(id)
 }
 
 /// `name` without the suffix the generation projection gives a split schema.
