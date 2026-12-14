@@ -12,10 +12,6 @@ description = "gnr8 host engine: source extraction, OpenAPI lowering, SDK emissi
 [lints]
 workspace = true
 
-[[example]]
-name = "review_go_maps"
-test = true
-
 [dependencies]
 # The thin published SDK: the API graph, the stage traits, the built-in declarations, and the
 # host<->worker protocol. The engine EXECUTES what the SDK declares.

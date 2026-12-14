@@ -204,6 +204,11 @@ Two schemas whose Rust type names collide, and a schema whose Rust name would be
 | named alias of any of the above | `pub type` |
 | a reference that would make a struct contain itself | `Box<T>` |
 
+Go extraction records a `map[string]any` field as a free-form value, so the Rust field uses
+`serde_json::Value` and accepts arrays and scalars as well as objects. If your application
+requires an object, check `Value::is_object` when reading the field. A typed Go map such as
+`map[string]string` generates `BTreeMap<String, String>`.
+
 A struct derives `Debug, Clone, PartialEq, Serialize, Deserialize`, and `Default` when none of its
 fields is required; an enum also derives `Copy, Eq, Hash, PartialOrd, Ord`, so it can key a
 `BTreeMap`. A field's description from the graph becomes its rustdoc, through

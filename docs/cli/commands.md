@@ -393,50 +393,6 @@ security.scheme.removed
 The committed base must be reachable in the local Git checkout. In CI, configure checkout with full
 history (`fetch-depth: 0`) before invoking this command.
 
-### Reviewing Go maps when upgrading to 0.24
-
-Before 0.24, the Go extractor recorded `map[string]any` and arbitrary JSON as the same
-`Any` type. Both writers used graph schema 3. A saved map diagnostic identifies a Go
-declaration, but a transform can publish a different field under the same wire name.
-Two Go inputs can also share a module name and relative file paths. For these reasons
-`changes` continues to report an `Any` to map transition as breaking.
-
-For a one-time upgrade, you can prepare a separate Git reference for comparison. Start
-from the exact revision your gate uses. For each affected field, check the **old** Go
-input, key and value types, payload tag and transforms. Include a field only if you can
-verify that the published field already held a string-keyed map of arbitrary values.
-Leave uncertain fields, including promoted fields without a direct declaration, for
-ordinary review. Never derive approvals from the proposed API or its change report.
-
-The [review_go_maps example](../../crates/gnr8-core/examples/review_go_maps.rs) runs
-from a gnr8 source checkout. It reads only the original graph and writes a candidate
-to standard output. Pass one triple per reviewed field, using its exact projected
-schema ID, wire name and Go field name. Use an empty wire name and the type's Go name
-for a named map. Pointers and array layers need no special arguments.
-
-```bash
-# From the project root, with GNR8_SRC pointing to a gnr8 source checkout.
-base=$(git rev-parse origin/main)
-review=$(mktemp -d)
-git show "$base:generated/gnr8.graph.json" > "$review/old.json"
-cargo run --locked --quiet --manifest-path "$GNR8_SRC/Cargo.toml" \
-  -p gnr8-engine --example review_go_maps -- \
-  'dto.Book::input' labels Labels < "$review/old.json" > "$review/candidate.json"
-diff -u "$review/old.json" "$review/candidate.json"
-```
-
-The example requires a unique historical map diagnostic for the field on its declaring
-schema. **You must verify the binding and key type.** The artifact cannot prove them.
-Review the complete diff. Only confirmed `Any` leaves should become string-keyed maps.
-All other API facts, including constraints and nullability, must remain unchanged.
-
-Commit just the candidate as `generated/gnr8.graph.json` on a separate review branch
-based on `$base`. After independent review, pin that commit's full SHA as the
-`--base` for the upgrade. Keep the existing gate selectors. Use a separate review
-for each distinct original revision. Never build this reference in the gate or take
-it from the branch under test. Once the normal base contains the upgraded graph,
-resume comparing against that base. No historical pipeline needs to run.
-
 ## `inspect`
 
 ```bash
