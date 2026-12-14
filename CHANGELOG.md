@@ -9,6 +9,21 @@ must move the minor version.
 
 ## Unreleased
 
+## 0.25.0 — 2026-12-14
+
+### Breaking
+
+- **Go extraction again records `map[K]any` fields as `Any`.** This restores the graph emitted
+  through 0.23 for maps whose values are Go interfaces. The `schema.free_form_map` diagnostic
+  remains. Comparing against a 0.24 graph can report `type.changed` for these fields. The graph
+  can no longer distinguish a change between such a field and a plain Go `any`.
+- **Rust models generated from these fields use `serde_json::Value`.** Code that constructed a
+  `BTreeMap<String, serde_json::Value>` for a `map[string]any` field now supplies a JSON value.
+  Decoding accepts scalars and arrays too. Consumers that require an object must validate it.
+  Typed maps such as `map[string]string` still generate `BTreeMap`.
+
+The OpenAPI target continues to emit `additionalProperties: true` for maps of free-form values.
+
 ## 0.24.0 — 2026-12-03
 
 ### Breaking

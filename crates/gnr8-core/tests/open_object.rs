@@ -1,10 +1,8 @@
 //! A map of free-form values and a free-form value are two graph facts, and every target keeps
 //! them apart where its language can.
 //!
-//! A Go `map[string]any` is written by `encoding/json` as a JSON object (or `null`), never as a
-//! scalar or an array; a Go `any` or `json.RawMessage` holds any JSON value at all. The graph
-//! states the first as `Map { key: string, value: Any }` and the second as `Any`. Each target here
-//! renders both from one graph, and the test pins what each one publishes for the map.
+//! An imported open object gives the graph a `Map { key: string, value: Any }`. A bare `Any`
+//! can also hold a scalar or an array. Test both directly, independently of source extraction.
 
 // Tests legitimately use unwrap/expect/panic (rust-best-practices skill ch.4).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -112,6 +110,15 @@ fn openapi_publishes_the_map_as_an_open_object() {
 
 #[test]
 fn the_sdks_render_the_map_as_a_string_keyed_map() {
+    let rust = emit(&BuiltinTarget::RustModels(
+        RustModels::new().to("rust").all_models(),
+    ));
+    assert!(
+        rust.contains("pub properties: ::std::collections::BTreeMap<String, ::serde_json::Value>"),
+        "{rust}"
+    );
+    assert!(rust.contains("pub cell: ::serde_json::Value"), "{rust}");
+
     let go = emit(&BuiltinTarget::GoSdk(
         GoSdk::new()
             .module("example.com/jobs/sdk")
