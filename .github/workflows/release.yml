@@ -78,15 +78,15 @@ jobs:
       - name: Refresh Cargo.lock
         run: cargo check --workspace
 
-      - name: Refresh committed example lockfiles
+      - name: Refresh committed generator lockfiles
         env:
           NEW_VERSION: ${{ steps.bump.outputs.version }}
         run: |
           set -euo pipefail
-          find examples -path '*/.gnr8/Cargo.toml' -print0 |
-            while IFS= read -r -d '' manifest; do
+          git ls-files -z '*/.gnr8/Cargo.lock' |
+            while IFS= read -r -d '' lock; do
               cargo update \
-                --manifest-path "$manifest" \
+                --manifest-path "${lock%/*}/Cargo.toml" \
                 -p gnr8 \
                 --precise "$NEW_VERSION"
             done
@@ -98,7 +98,7 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml Cargo.lock 'examples/*/.gnr8/Cargo.lock'
+          git add Cargo.toml Cargo.lock '*/.gnr8/Cargo.lock'
           if git diff --staged --quiet; then
             echo "::error::No version changes to commit."
             exit 1

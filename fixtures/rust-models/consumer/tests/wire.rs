@@ -300,16 +300,28 @@ fn enum_members_use_their_exact_wire_values() {
         (JobStatus::Queued, "queued"),
     ];
     for (member, wire) in cases {
-        assert_eq!(serde_json::to_value(member).expect("encodes"), json!(wire));
+        assert_eq!(serde_json::to_value(&member).expect("encodes"), json!(wire));
         let decoded: JobStatus = serde_json::from_value(json!(wire)).expect("decodes");
         assert_eq!(decoded, member);
     }
-    // A closed enum: a spelling the graph does not list is refused, not coerced.
-    for unknown in ["In-Progress", "DONE", ""] {
-        assert!(
-            serde_json::from_value::<JobStatus>(json!(unknown)).is_err(),
-            "{unknown}"
-        );
+}
+
+#[test]
+fn unknown_enum_strings_round_trip_without_accepting_other_json_types() {
+    for unknown in ["In-Progress", "DONE", "", "Unknown", "ready/新\n\""] {
+        let text = event_with("status", Some(json!(unknown)));
+        let event = decode_event(&text).expect("new status");
+        assert_eq!(event.status, JobStatus::Unknown(unknown.to_owned()));
+        assert_eq!(serde_json::to_value(event).expect("encodes"), parse(&text));
+    }
+    for other in [
+        json!(null),
+        json!(0),
+        json!(false),
+        json!([]),
+        json!({"done": null}),
+    ] {
+        assert!(serde_json::from_value::<JobStatus>(other).is_err());
     }
 }
 

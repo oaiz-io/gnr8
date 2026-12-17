@@ -50,18 +50,20 @@ pub type Money = i64;
 
 /// Generated from schema `jobs.Never`.
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-    ::serde::Serialize,
-    ::serde::Deserialize,
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ::serde::Serialize, ::serde::Deserialize,
 )]
-pub enum Never {}
+#[serde(from = "String")]
+pub enum Never {
+    /// An unrecognized wire value, preserved verbatim.
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+impl ::core::convert::From<String> for Never {
+    fn from(wire: String) -> Self {
+        Self::Unknown(wire)
+    }
+}
 
 /// Generated from schema `jobs.Node`.
 #[derive(Debug, Clone, PartialEq, ::serde::Serialize, ::serde::Deserialize)]
@@ -214,17 +216,9 @@ pub type RightAlias = Right;
 
 /// Generated from schema `jobs.Status`.
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    PartialOrd,
-    Ord,
-    ::serde::Serialize,
-    ::serde::Deserialize,
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, ::serde::Serialize, ::serde::Deserialize,
 )]
+#[serde(from = "String")]
 pub enum Status {
     #[serde(rename = "IN_PROGRESS")]
     InProgress,
@@ -236,6 +230,22 @@ pub enum Status {
     Match,
     #[serde(rename = "Self")]
     SelfValue,
+    /// An unrecognized wire value, preserved verbatim.
+    #[serde(untagged)]
+    Unknown(String),
+}
+
+impl ::core::convert::From<String> for Status {
+    fn from(wire: String) -> Self {
+        match wire.as_str() {
+            "IN_PROGRESS" => Self::InProgress,
+            "done" => Self::Done,
+            "in-progress" => Self::InProgress2,
+            "match" => Self::Match,
+            "Self" => Self::SelfValue,
+            _ => Self::Unknown(wire),
+        }
+    }
 }
 
 /// Deserialize a key that must be present and may be `null`.

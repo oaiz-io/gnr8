@@ -9,6 +9,24 @@ must move the minor version.
 
 ## Unreleased
 
+## 0.26.0 — 2026-12-17
+
+### Breaking
+
+- **Generated Rust string enums preserve unrecognized values** in `Unknown(String)`. Handle
+  the new variant in exhaustive matches and borrow or clone values previously copied.
+  Declared variants that would be named `Unknown` receive a numeric suffix.
+- **The host/worker protocol is now version 11.** Upgrade the CLI and the `.gnr8/` dependency
+  together so both understand Rust target exclusions.
+
+### Added
+
+- `RustModels::all_models()` accepts the same `.exclude(OperationSelector)` filters as
+  `PySdk`. Shared dependencies and registered input and result schemas stay in the output.
+- Rust models now represent bytes as `Vec<u8>` and multipart file parts as `MultipartFile`,
+  including repeated and aliased parts. Serde JSON writes bytes as arrays of numbers.
+  The consumer handles HTTP transport and multipart encoding.
+
 ## 0.25.0 — 2026-12-14
 
 ### Breaking

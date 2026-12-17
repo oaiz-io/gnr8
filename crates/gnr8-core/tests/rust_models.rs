@@ -466,7 +466,7 @@ fn only_a_wire_name_serde_would_not_spell_is_renamed() {
     // An enum member that already is its variant's name is not renamed either.
     assert!(
         root.contains(
-            "pub enum Mixed {\n    Done,\n    #[serde(rename = \"queued\")]\n    Queued,\n}\n"
+            "pub enum Mixed {\n    Done,\n    #[serde(rename = \"queued\")]\n    Queued,\n"
         ),
         "{root}"
     );
@@ -555,7 +555,6 @@ fn every_unrepresentable_shape_is_named_in_one_error() {
             "jobs.Bad",
             vec![
                 required("choice", Type::Union(vec![Type::string(), Type::integer()])),
-                required("blob", Type::Primitive(Prim::Bytes)),
                 required("inline", Type::Object(vec![required("x", Type::string())])),
                 required("mode", Type::enumeration(["a", "b"])),
                 required(
@@ -572,7 +571,13 @@ fn every_unrepresentable_shape_is_named_in_one_error() {
                         value: Box::new(Type::string()),
                     },
                 ),
-                required("blobs", Type::array(Type::Primitive(Prim::Bytes))),
+                required(
+                    "groups",
+                    map_of(Type::array(Type::Union(vec![
+                        Type::string(),
+                        Type::integer(),
+                    ]))),
+                ),
                 required("loop", named("jobs.Loop")),
                 required("either", named("jobs.Either")),
             ],
@@ -586,9 +591,9 @@ fn every_unrepresentable_shape_is_named_in_one_error() {
     ]);
     let message = error(target("m").model_root("jobs.Bad"), &graph);
     for expected in [
-        "RustModels cannot represent 8 graph positions faithfully:",
-        "schema `jobs.Bad` field `blob`: a byte string: the graph does not state its JSON text encoding",
-        "schema `jobs.Bad` field `blobs`: an array whose items are a byte string",
+        "RustModels cannot represent 7 graph positions faithfully:",
+        "schema `jobs.Bad` field `groups`: a map whose values are an array whose items are a union",
+        "Use a named object or a free-form JSON value",
         "schema `jobs.Bad` field `by_number`: a map keyed by signed 64-bit integer: a JSON object key is a string",
         "schema `jobs.Bad` field `choice`: a union: the graph states no discriminator",
         "schema `jobs.Bad` field `huge`: a signed 128-bit integer, which has no Rust integer type",
@@ -610,11 +615,19 @@ fn an_unrepresentable_schema_no_root_reaches_does_not_matter() {
         object("jobs.Good", vec![required("x", Type::string())]),
         object(
             "jobs.Bad",
-            vec![required("blob", Type::Primitive(Prim::Bytes))],
+            vec![required(
+                "choice",
+                Type::Union(vec![Type::string(), Type::integer()]),
+            )],
         ),
     ]);
     let files = emit(target("m").model_root("Good"), &graph);
     assert!(text(&files, "m/mod.rs").contains("pub struct Good {"));
+    let message = error(target("m").model_root("Bad"), &graph);
+    assert!(
+        message.contains("schema `jobs.Bad` field `choice`"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -672,12 +685,16 @@ fn a_declaration_must_select_models_one_way() {
 
 #[test]
 fn the_declaration_round_trips_through_the_plan() {
-    let spec =
-        BuiltinTarget::RustModels(target("src/models").model_root("jobs.Event").split_files());
+    let models = target("src/models")
+        .all_models()
+        .split_files()
+        .exclude(OperationSelector::post("/files"));
+    let spec = BuiltinTarget::RustModels(models.clone());
     let json = serde_json::to_string(&spec).unwrap();
     assert!(json.contains("\"stage\":\"rust_models\""), "{json}");
     let back: BuiltinTarget = serde_json::from_str(&json).unwrap();
     assert_eq!(back.label(), "RustModels");
+    assert!(matches!(&back, BuiltinTarget::RustModels(value) if value == &models));
     assert_eq!(
         gnr8_engine::sdk::builtins::target_output_anchors(&back),
         ["src/models"]
@@ -1029,6 +1046,15 @@ fn sweep_constructors(schemas: &mut Vec<Schema>) {
 
 /// Prose, a lone `rename`, a `rename` beside other arguments, and an enum member.
 fn sweep_attributes(schemas: &mut Vec<Schema>) {
+    // The string conversion impl and its match arms cross the line width independently.
+    for length in [59, 60, 89, 90, 92, 93] {
+        let name = "E".repeat(length);
+        schemas.push(schema(
+            &format!("w.{name}"),
+            &name,
+            Type::enumeration((35..=40).map(|size| "v".repeat(size))),
+        ));
+    }
     let mut described: Vec<Field> = (30..=60)
         .chain([70, 85, 100, 150])
         .map(|length| {
@@ -1125,4 +1151,115 @@ fn models_without_a_free_form_field_need_serde_alone() {
         "{files:?}"
     );
     cargo_check("serde-only", &files, "out/", Deps::SerdeOnly);
+}
+
+fn binary_graph() -> ApiGraph {
+    serde_json::from_str(include_str!(
+        "../../../fixtures/sdk-targets/binary-multipart.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn all_models_excludes_only_models_unique_to_matching_operations() {
+    let mut graph = binary_graph();
+    let excluded = target("m")
+        .all_models()
+        .exclude(OperationSelector::operation("sendMultipart"))
+        .exclude(OperationSelector::post("/binary"));
+    let files = emit(excluded.clone(), &graph);
+    let root = text(&files, "m/mod.rs");
+    assert!(root.contains("pub type Payload = Vec<u8>;"), "{root}");
+    assert!(!root.contains("Multipart") && !root.contains("UploadKind"));
+
+    graph.schema_uses.push(SchemaUseRoot {
+        schema_id: "sdk.UploadKind".into(),
+        use_: SchemaUse::Output,
+    });
+    let files = emit(excluded.clone(), &graph);
+    let root = text(&files, "m/mod.rs");
+    assert!(root.contains("pub enum UploadKind"), "{root}");
+    assert!(!root.contains("Multipart"), "{root}");
+    let message = error(excluded.exclude(OperationSelector::get("/gone")), &graph);
+    assert!(
+        message.contains("RustModels") && message.contains("/gone"),
+        "{message}"
+    );
+}
+
+#[test]
+fn raw_bytes_and_multipart_parts_use_the_same_graph_as_python() {
+    let graph = binary_graph();
+    let compact = emit(target("out").all_models(), &graph);
+    let root = cargo_check("bytes-compact", &compact, "out/", Deps::SerdeOnly);
+    rustfmt_check(&root);
+    clippy_check(&root);
+
+    let split = emit(target("out").split_files().all_models(), &graph);
+    let root = consumer_crate("bytes-split", &split, "out/", Deps::SerdeAndJson);
+    rustfmt_check(&root);
+    std::fs::write(
+        root.join("src/lib.rs"),
+        r#"
+pub mod models;
+
+#[test]
+fn parts_preserve_names_and_arbitrary_bytes() {
+    use models::{JsonBytes, MultipartFile, MultipartRequest, Payload, UploadKind};
+    use serde_json::{from_value, json, to_value};
+    let data: Payload = vec![0, 255, 13, 10];
+    let bytes = JsonBytes::new(data.clone(), data.clone());
+    let json = json!({"aliasedData": data, "data": data});
+    assert_eq!(to_value(&bytes).unwrap(), json);
+    assert_eq!(from_value::<JsonBytes>(json).unwrap(), bytes);
+
+    let file = MultipartFile::new("book.bin".into(), data.clone()).unwrap();
+    assert_eq!(file.filename(), "book.bin");
+    assert_eq!(file.content, data);
+    let mut request = MultipartRequest::new("test".into(), UploadKind::Primary, file.clone());
+    assert_eq!(request.optional_file, None);
+    assert!(to_value(&request).unwrap().get("optionalFiles").is_none());
+    request.aliased_file = Some(file.clone());
+    request.optional_file = Some(file.clone());
+    request.optional_files = Some(vec![file]);
+    let model = to_value(&request).unwrap();
+    assert_eq!(model["requiredFile"], json!({"filename": "book.bin", "content": data}));
+    assert_eq!(model["optionalFiles"][0], model["requiredFile"]);
+    assert_eq!(from_value::<MultipartRequest>(model).unwrap(), request);
+    for bad in ["", "a\rb", "a\nb"] {
+        assert!(MultipartFile::new(bad.into(), vec![]).is_err());
+        assert!(from_value::<MultipartFile>(json!({"filename":bad, "content":[]})).is_err());
+    }
+}
+"#,
+    )
+    .unwrap();
+    cargo(
+        &root,
+        "binary model round trip",
+        &["test", "--quiet", "--locked"],
+    );
+}
+
+#[test]
+fn file_helper_is_local_to_selected_multipart_models() {
+    let mut graph = binary_graph();
+    graph.schemas.push(object("sdk.MultipartFile", vec![]));
+    let message = error(target("m").all_models(), &graph);
+    assert!(
+        message.contains("schema `sdk.MultipartFile`") && message.contains("RenameType"),
+        "{message}"
+    );
+
+    // No HTTP encoder is needed to generate models, even with unsupported media elsewhere.
+    graph
+        .operations
+        .iter_mut()
+        .find(|op| op.id == "sendBinary")
+        .unwrap()
+        .request_body_content_type = Some("application/x-custom".into());
+    let files = emit(target("m").model_root("JsonBytes"), &graph);
+    let root = text(&files, "m/mod.rs");
+    assert!(root.contains("pub type Payload = Vec<u8>;"), "{root}");
+    assert!(!root.contains("MultipartFile"), "{root}");
 }

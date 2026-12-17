@@ -7,9 +7,9 @@
 support, generated reference docs, and optional package metadata. Configure API meaning in transforms;
 configure file/public-surface policy on the target.
 
-`RustModels` renders models only: Rust types with Serde serialization for the schemas you select by
-id or name. It reads field presence and nullability from the same graph rules described below; see
-[Rust models](rust-models.md).
+`RustModels` renders Rust types with Serde serialization. Select schemas by id or name, or use
+`.all_models()` with the same `.exclude(...)` selectors as the client targets. It reads field
+presence and nullability from the same graph rules described below. See [Rust models](rust-models.md).
 
 ## Minimal targets
 

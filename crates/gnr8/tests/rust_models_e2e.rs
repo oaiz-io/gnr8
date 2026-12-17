@@ -1,4 +1,4 @@
-//! The `RustModels` target through the real host, worker, Go extractor and writer, over the
+//! The `RustModels` target through the real host, worker, Go and `OpenAPI` sources and writer, over the
 //! `fixtures/rust-models` project.
 //!
 //! One project copy walks the lifecycle a consumer sees: the committed models equal a fresh
@@ -246,4 +246,101 @@ fn rust_models_lifecycle_over_the_fixture() {
     let root_module = std::fs::read_to_string(models.join("mod.rs")).unwrap();
     assert!(!root_module.contains("JobOutput"), "{root_module}");
     assert!(succeed(&root, &["check"]).contains("up to date"));
+}
+
+/// Run the synthetic catalog with the same worker and consumer manifests as the Go fixture.
+#[test]
+fn registered_operations_drive_the_selected_models() {
+    let root = project();
+    let config = root.join(".gnr8/src/main.rs");
+    let models = root.join(MODELS);
+    let all = root.join("consumer/src/all");
+    // The catalog has its own graph and binary consumer. Leave the Go fixture's outputs behind.
+    std::fs::remove_file(root.join("generated/gnr8.graph.json")).unwrap();
+    std::fs::copy(root.join("registry/pipeline.rs"), &config).unwrap();
+    std::fs::copy(
+        root.join("registry/round_trip.rs"),
+        root.join("consumer/src/main.rs"),
+    )
+    .unwrap();
+    std::fs::remove_file(root.join("consumer/src/lib.rs")).unwrap();
+
+    succeed(&root, &["generate"]);
+    let first = files(&models);
+    assert_eq!(
+        first.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["book.rs", "matches.rs", "mod.rs", "search.rs", "state.rs"]
+    );
+    let full = files(&all);
+    let rust = std::fs::read_to_string(all.join("mod.rs")).unwrap();
+    let python = std::fs::read_to_string(root.join("catalog/models.py")).unwrap();
+    for name in [
+        "Book",
+        "Matches",
+        "Receipt",
+        "Search",
+        "State",
+        "Suggest",
+        "Suggestion",
+        "Suggestions",
+        "Upload",
+    ] {
+        assert!(rust.contains(&format!("schema `{name}`.")), "{name}");
+        assert!(
+            python.contains(&format!("class {name}("))
+                || python.contains(&format!("class {name}:")),
+            "{name}"
+        );
+    }
+    assert!(rust.contains("pub file: MultipartFile,"));
+    assert!(python.contains("file: MultipartFile"));
+    assert!(!rust.contains("Audit") && !python.contains("Audit"));
+
+    // Only the registration changes. The schema source and target declarations stay put.
+    let original = std::fs::read_to_string(&config).unwrap();
+    let search = r#"    ("catalog", "Search", "Matches"),"#;
+    let suggest = r#"    ("catalog", "Suggest", "Suggestions"),"#;
+    edit(&config, search, &format!("{search}\n{suggest}"));
+    succeed(&root, &["generate"]);
+    let added = files(&models);
+    assert_eq!(added.len(), first.len() + 3);
+    for path in ["suggest.rs", "suggestions.rs", "suggestion.rs"] {
+        assert!(added.contains_key(path), "{path}");
+    }
+    assert_eq!(files(&all), full);
+    succeed(&root, &["generate", "--force"]);
+    assert_eq!(files(&models), added);
+    assert_eq!(files(&all), full);
+    assert!(succeed(&root, &["check"]).contains("up to date"));
+
+    exchange_catalog_json(&root);
+
+    std::fs::write(&config, original).unwrap();
+    succeed(&root, &["generate"]);
+    assert_eq!(
+        files(&models),
+        first,
+        "only unshared dependencies should disappear"
+    );
+    assert_eq!(files(&all), full);
+    assert!(succeed(&root, &["check"]).contains("up to date"));
+    exchange_catalog_json(&root);
+}
+
+fn exchange_catalog_json(root: &Path) {
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            include_str!("../../../fixtures/rust-models/registry/round_trip.py"),
+        ])
+        .arg(env!("CARGO"))
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", root.join("consumer/target"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "Python/Rust exchange failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

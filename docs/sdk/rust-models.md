@@ -43,23 +43,73 @@ take a dependency at all.
 
 ## Which models it emits
 
-A `RustModels` target has no operations, so nothing reaches a model except a root you name:
+Choose one selection method for each target.
 
+- `.all_models()` emits every schema in the target's view of the graph, including unused schemas.
 - `.model_root(schema)` takes a schema id (`internal/jobspec.Event`) or a bare type name (`Event`),
-  and may be called more than once. The target emits each root and every model it references:
-  through fields, arrays, maps, aliases, and recursive references.
-- `.all_models()` emits every schema in the graph.
+  and may be called more than once. The target follows fields, arrays, maps, aliases and recursive
+  references from each root. Shared dependencies appear once.
 
-A target with neither, a root beside `.all_models()`, a root that names no schema, and a bare name
-several schemas share are configuration errors. Operations do not root models here, and the schemas
-`register_input_schema` / `register_output_schema` register are not roots either: register a schema
-to say which side reads it, and name it with `.model_root` to emit it. `gnr8 inspect graph --json`
-lists every schema's `id` and `name`.
+To emit the same set of schemas as a Python target using `.all_models()`, give the two targets
+the same exclusions.
+
+```rust
+let admin = OperationSelector::PathPrefix("/admin/".into());
+let pipeline = Pipeline::new()
+    .source(OpenApi::new().input("catalog.yaml"))
+    .target(
+        PySdk::new()
+            .module("catalog")
+            .to("python/catalog")
+            .all_models()
+            .exclude(admin.clone()),
+    )
+    .target(
+        RustModels::new()
+            .to("consumer/src/models")
+            .all_models()
+            .exclude(admin),
+    );
+```
+
+Each `.exclude(...)` must match at least one HTTP operation. The target drops those operations and
+the schemas only they reach. Schemas needed by retained operations, registered inputs or outputs,
+or other retained schemas stay. An exclusion affects only its own target. An explicit
+`.model_root(...)` must resolve in the resulting graph.
+
+With explicit roots, HTTP operations and `register_input_schema` / `register_output_schema`
+determine field direction. Only the declared roots and their dependencies are emitted.
+Combining roots with `.all_models()`, omitting both, or using a missing or ambiguous name
+produces a configuration error. `gnr8 inspect graph --json` lists every schema's `id` and `name`.
 
 A schema the graph reaches in both directions with different presence or null rules is projected
 into `TypeInput` and `TypeOutput` models, exactly as in the other SDKs (see
 [field presence](generation.md#field-presence-in-generated-models)). A root naming the source schema
 selects both halves, and each parent refers to the half its own direction reads.
+
+### Select a group from existing registrations
+
+When your application already registers the input and result of each operation, use those same
+values as roots in the selected group. Here `operations` is a slice of `(group, input, result)`
+rows and `uses` is the existing `ApiOverrides` value with the directions registered once each.
+
+```rust
+let mut models = RustModels::new().to("consumer/src/models").split_files();
+for &(group, input, result) in operations {
+    if group == "catalog" {
+        models = models.model_root(input).model_root(result);
+    }
+}
+let pipeline = Pipeline::new()
+    .source(OpenApi::new().input("catalog.yaml"))
+    .transform(uses)
+    .target(models);
+```
+
+The [synthetic pipeline](../../fixtures/rust-models/registry/pipeline.rs) also shows how to
+register the directions when operations share inputs or results. Adding one row selects both
+schemas and their dependencies. Removing it drops models no remaining row needs. An empty
+selection is a configuration error.
 
 ## Layout
 
@@ -191,6 +241,8 @@ Two schemas whose Rust type names collide, and a schema whose Rust name would be
 | Graph type | Rust |
 |---|---|
 | string | `String` |
+| byte string | `Vec<u8>` |
+| multipart file field, single or repeated | `MultipartFile` or `Vec<MultipartFile>` |
 | boolean | `bool` |
 | 8/16/32/64-bit integer | `i8`…`i64`, `u8`…`u64` as the graph states width and sign |
 | 32/64-bit float | `f32`, `f64` |
@@ -199,7 +251,7 @@ Two schemas whose Rust type names collide, and a schema whose Rust name would be
 | map with string keys | `BTreeMap<String, V>` |
 | free-form value | `serde_json::Value` |
 | named object | `pub struct` |
-| named string enum | `pub enum` of unit variants; an unlisted value is a decode error |
+| named string enum | unit variants for declared strings and `Unknown(String)` for every other string |
 | inline enum (a Python `Literal[...]` field) | `String`; an unlisted value decodes like any other |
 | named alias of any of the above | `pub type` |
 | a reference that would make a struct contain itself | `Box<T>` |
@@ -210,11 +262,38 @@ requires an object, check `Value::is_object` when reading the field. A typed Go 
 `map[string]string` generates `BTreeMap<String, String>`.
 
 A struct derives `Debug, Clone, PartialEq, Serialize, Deserialize`, and `Default` when none of its
-fields is required; an enum also derives `Copy, Eq, Hash, PartialOrd, Ord`, so it can key a
+fields is required. An enum also derives `Eq, Hash, PartialOrd, Ord`, so it can key a
 `BTreeMap`. A field's description from the graph becomes its rustdoc, through
 `#[cfg_attr(not(doctest), doc = "…")]` so prose that looks like code never runs as a doctest.
 Validation constraints and declared defaults are not enforced or applied: the models carry values,
 and the service validates them.
+
+### Enum values
+
+An unrecognized string decodes to `Unknown(original)` and serializes back to the exact string.
+Non-string JSON values are rejected. The generated enum owns the string and implements `Clone`
+without `Copy`. A declared value such as `"unknown"` receives a numbered unit variant
+(`Unknown2` when available), keeping `Unknown(String)` available for future values.
+
+### Bytes and multipart files
+
+A graph byte string, including a named alias, carries raw bytes. Serde JSON writes a `Vec<u8>` as
+an array of numbers. The graph supplies no base64 or other text encoding. A wire contract that
+requires encoded text should model that text as a string.
+
+In a `multipart/form-data` request object, a binary field carries a filename as well as bytes.
+This applies through aliases and to repeated parts. Presence and nullability wrap the resulting
+type as usual. The module exports `MultipartFile` only when a selected model needs it.
+
+```rust
+let part = models::MultipartFile::new("cover.bin".into(), vec![0, 255])?;
+assert_eq!(part.filename(), "cover.bin");
+assert_eq!(part.content, [0, 255]);
+```
+
+Construction and deserialization reject empty filenames and filenames containing CR or LF.
+The Serde representation is an object with `filename` and `content`. The consumer handles HTTP
+transport, multipart framing and any application-specific byte encoding.
 
 ## Formatting and lints
 
@@ -255,15 +334,14 @@ one error that names every such position by schema id and field:
 
 ```text
 SDK generation failed: RustModels cannot represent 2 graph positions faithfully:
-  - schema `internal/jobspec.BillingInvoice` field `totals_by_line`: a map keyed by signed 32-bit integer: a JSON object key is a string
-  - schema `internal/jobspec.Choice`: a union: the graph states no discriminator, so a decoder could not tell its variants apart
+  - schema `internal/jobspec.BillingInvoice` field `totals_by_line`: a map keyed by signed 32-bit integer: a JSON object key is a string. Use string keys
+  - schema `internal/jobspec.Choice`: a union: the graph states no discriminator. Use a named object or a free-form JSON value
 See docs/sdk/rust-models.md for the shapes the target supports.
 ```
 
 | Refused shape | Why | What to do |
 |---|---|---|
 | union (`oneOf`, a Python `A \| B`) | nothing in the graph says which variant a JSON value is | model the payload as one object, or as free-form JSON |
-| byte string (a graph `bytes` primitive: Python `bytes`, an imported `format: binary` string) | the graph does not state the JSON text encoding | carry the encoded text as a string field |
 | inline object | a Rust struct needs a name | declare a named type |
 | integer or float of another width | Rust has no such type | use a 8/16/32/64-bit integer or a 32/64-bit float |
 | map keyed by anything but a string | a JSON object key is a string | key the map by string |

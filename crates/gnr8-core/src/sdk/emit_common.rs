@@ -2904,10 +2904,26 @@ pub(crate) fn schema_is_multipart_request(
     schema_id: &str,
 ) -> Result<bool, CoreError> {
     for operation in &graph.operations {
-        if request_body_models_of(operation, graph)?
+        // A models-only target can select one schema from a much larger graph. Its file
+        // fields do not depend on whether a client could encode unrelated request bodies.
+        if !operation
+            .request_body
             .iter()
-            .any(|body| {
-                body.schema_id == schema_id && body.encoding == RequestBodyEncoding::Multipart
+            .chain(
+                operation
+                    .request_body_variants
+                    .iter()
+                    .map(|variant| &variant.body),
+            )
+            .any(|body| body.ref_id == schema_id)
+        {
+            continue;
+        }
+        if request_body_declarations(operation, graph)?
+            .iter()
+            .any(|(media, id)| {
+                *id == schema_id
+                    && request_body_encoding(media) == Some(RequestBodyEncoding::Multipart)
             })
         {
             return Ok(true);
@@ -3323,18 +3339,14 @@ pub(crate) fn success_responses_of(
     })
 }
 
-/// Resolve an operation's request-body model and requiredness, if it has a typed body.
-///
-/// # Errors
-///
-/// Returns [`CoreError::SdkGen`] if the request-body `$ref` is dangling.
-pub(crate) fn request_body_models_of(
-    op: &Operation,
+/// The schema each request media type declares, before client-specific encoder validation.
+fn request_body_declarations<'a>(
+    op: &'a Operation,
     graph: &ApiGraph,
-) -> Result<Vec<RequestBodyModel>, CoreError> {
+) -> Result<BTreeMap<String, &'a str>, CoreError> {
     let Some(body) = &op.request_body else {
         if op.request_body_variants.is_empty() {
-            return Ok(Vec::new());
+            return Ok(BTreeMap::new());
         }
         return Err(CoreError::SdkGen {
             message: format!(
@@ -3373,6 +3385,19 @@ pub(crate) fn request_body_models_of(
             }
         }
     }
+    Ok(declarations)
+}
+
+/// Resolve an operation's request-body model and requiredness, if it has a typed body.
+///
+/// # Errors
+///
+/// Returns [`CoreError::SdkGen`] if the request-body `$ref` is dangling or cannot be encoded.
+pub(crate) fn request_body_models_of(
+    op: &Operation,
+    graph: &ApiGraph,
+) -> Result<Vec<RequestBodyModel>, CoreError> {
+    let declarations = request_body_declarations(op, graph)?;
     let mut models = Vec::with_capacity(declarations.len());
     for (content_type, schema_id) in declarations {
         let model = graph
