@@ -96,7 +96,7 @@ Pydantic v2 by default or standard-library dataclasses when selected.
    CLI publication requires `publish_crates=true`: generated projects pin the exact release version,
    so the workflow waits for crates.io publication to succeed before it creates the GitHub Release.
 7. The workflow computes and stages the version bump, verifies that `Unreleased` is empty and its
-   dated changelog section exists before any commit or tag, refreshes the root and example lockfiles,
+   dated changelog section exists before any commit or tag, refreshes the root and tracked `.gnr8` lockfiles,
    compile-checks that version-only commit, and pushes it with `vX.Y.Z`. The required focused CI jobs
    on `main` provide the behavioral gate; the dry-run workflow has already checked packaging and the
    unpacked archive. Publishing and platform asset jobs then run independently with the same
