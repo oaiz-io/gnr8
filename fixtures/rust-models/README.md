@@ -9,6 +9,7 @@ standalone crate that uses them.
 | `.gnr8/src/main.rs` | the pipeline: registers `Event` as a service output and `JobOutput` as a service input, then selects both by graph id |
 | `consumer/` | a standalone crate (its own Cargo workspace) holding the generated `src/models/` beside the hand-written `src/job.rs`, which builds its models with their `new` |
 | `consumer/tests/wire.rs` | wire tests against hand-written JSON |
+| [`registry/pipeline.rs`](registry/pipeline.rs) | a second synthetic pipeline that selects a group of inputs and results and compares full Rust and Python selections |
 | `generated/gnr8.graph.json` | the graph artifact |
 
 `FileReference` is reached from both payloads with different presence rules, so the graph projects
@@ -30,3 +31,9 @@ what `rustfmt` writes, and it passes Clippy with warnings denied.
 `crates/gnr8/tests/rust_models_e2e.rs` runs the same lifecycle through the CLI, and
 `make rust-models-consumer-test` runs the consumer's format check, Clippy and tests against the
 committed models.
+
+Run `cargo test --locked -p gnr8-cli --test rust_models_e2e` at the repository root to exercise
+both pipelines. The second test uses the same Cargo manifests in a fresh directory, with
+`registry/catalog.yaml` as its OpenAPI source. It adds and removes a catalog operation, checks
+the files after each generation and exchanges JSON between generated Python dataclasses and
+Rust models. The full targets exclude the admin routes and keep the multipart upload.

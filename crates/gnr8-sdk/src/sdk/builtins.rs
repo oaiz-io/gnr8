@@ -3005,10 +3005,9 @@ impl Default for TsSdk {
 /// crate's `cargo fmt` and `cargo clippy` cover it like any other module. Every struct has a `new`
 /// over its required fields, and a struct with none also derives `Default`.
 ///
-/// Nothing reaches a model here except a root the declaration names, because the target emits no
-/// operations: [`RustModels::model_root`] selects a schema by its id or bare type name, and the
-/// target emits it together with every model it references. [`RustModels::all_models`] emits every
-/// model in the graph instead. A declaration with neither is a configuration error.
+/// [`RustModels::model_root`] selects a schema by id or bare type name together with every model it
+/// references. [`RustModels::all_models`] selects every model in the target's view of the graph,
+/// after [`RustModels::exclude`]. A declaration with neither is a configuration error.
 ///
 /// Field presence and nullability follow the direction the API graph reaches each schema from,
 /// exactly as in the other SDK targets. A graph shape the target cannot represent faithfully fails
@@ -3026,6 +3025,8 @@ pub struct RustModels {
     dir: String,
     #[serde(default)]
     layout: SdkFileLayout,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    excluded_operations: Vec<OperationSelector>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     model_roots: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3047,6 +3048,15 @@ impl RustModels {
         self
     }
 
+    /// Leave matching HTTP operations and the schemas only they reach out of this target's
+    /// graph. Shared models, registered schemas and their dependencies stay. Each selector must
+    /// match at least one operation. Other targets keep their own views.
+    #[must_use]
+    pub fn exclude(mut self, selector: OperationSelector) -> Self {
+        self.excluded_operations.push(selector);
+        self
+    }
+
     /// Emit the model `schema` names, and every model it references. `schema` is a schema id or a
     /// bare type name, as in [`RenameType`]. A name the graph splits into input and output models
     /// selects both.
@@ -3059,8 +3069,8 @@ impl RustModels {
         self
     }
 
-    /// Emit every model in the graph. Declaring a [`RustModels::model_root`] as well is a
-    /// configuration error.
+    /// Emit every model except those only excluded operations reach, including schemas no
+    /// operation reaches. Declaring a [`RustModels::model_root`] as well is a configuration error.
     #[must_use]
     pub const fn all_models(mut self) -> Self {
         self.all_models = true;
@@ -3092,6 +3102,12 @@ impl RustModels {
     #[must_use]
     pub const fn file_layout(&self) -> &SdkFileLayout {
         &self.layout
+    }
+
+    /// The operations this target leaves out, in declaration order.
+    #[must_use]
+    pub fn excluded_operations(&self) -> &[OperationSelector] {
+        &self.excluded_operations
     }
 
     /// The model roots, in declaration order.

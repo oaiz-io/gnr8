@@ -9,6 +9,20 @@ must move the minor version.
 
 ## Unreleased
 
+### Breaking
+
+- **Generated Rust string enums preserve unrecognized values** in `Unknown(String)`. Handle
+  the new variant in exhaustive matches and borrow or clone values previously copied.
+  Declared variants that would be named `Unknown` receive a numeric suffix.
+- **The host/worker protocol is now version 11.** Upgrade the CLI and the `.gnr8/` dependency
+  together so both understand Rust target exclusions.
+
+### Added
+
+- `RustModels::all_models()` accepts the same `.exclude(OperationSelector)` filters as
+  `PySdk`. Rust models now represent bytes as `Vec<u8>` and multipart file parts as
+  `MultipartFile`, including repeated and aliased parts.
+
 ## 0.25.0 — 2026-12-14
 
 ### Breaking

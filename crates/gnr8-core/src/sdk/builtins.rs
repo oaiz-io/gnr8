@@ -4750,10 +4750,8 @@ fn excluded_operations(spec: &BuiltinTarget) -> &[OperationSelector] {
         BuiltinTarget::GoSdk(t) => &t.excluded_operations,
         BuiltinTarget::PySdk(t) => &t.excluded_operations,
         BuiltinTarget::TsSdk(t) => &t.excluded_operations,
-        // `RustModels` emits no operations, so it has none to leave out.
-        BuiltinTarget::StaticFiles(_)
-        | BuiltinTarget::StaticDocs(_)
-        | BuiltinTarget::RustModels(_) => &[],
+        BuiltinTarget::RustModels(t) => t.excluded_operations(),
+        BuiltinTarget::StaticFiles(_) | BuiltinTarget::StaticDocs(_) => &[],
     }
 }
 

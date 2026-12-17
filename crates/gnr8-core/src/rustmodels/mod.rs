@@ -38,7 +38,10 @@ use std::fmt::Write as _;
 use crate::graph::direction::{directions_of, schema_directions, SchemaDirections};
 use crate::graph::{ApiGraph, Field, Prim, Schema, Type};
 use crate::sdk::bundle::{check_unique_file_names, SdkFile};
-use crate::sdk::emit_common::{file_stem, is_json_object_key, model_file_name, split_words};
+use crate::sdk::emit_common::{
+    binary_value_shape, file_stem, is_json_object_key, model_file_name,
+    schema_is_multipart_request, split_words, BinaryValueShape,
+};
 use crate::sdk::layout::SdkFileLayout;
 use crate::CoreError;
 
@@ -101,12 +104,10 @@ const STRUCT_DERIVES: [&str; 5] = [
     "::serde::Deserialize",
 ];
 
-/// The derives on a generated enum. `Ord` lets an enum key a `BTreeMap`; `Copy` and `Hash` cost a
-/// fieldless enum nothing.
-const ENUM_DERIVES: [&str; 10] = [
+/// The unknown variant owns the original wire string, so enums can be cloned but cannot be copied.
+const ENUM_DERIVES: [&str; 9] = [
     "Debug",
     "Clone",
-    "Copy",
     "PartialEq",
     "Eq",
     "Hash",
@@ -264,6 +265,8 @@ struct Plan<'g> {
     directions: BTreeMap<&'g str, SchemaDirections>,
     /// The schemas each schema holds by value, transitively.
     by_value: BTreeMap<&'g str, BTreeSet<&'g str>>,
+    /// File parts by request schema id and wire field name.
+    file_parts: BTreeMap<(&'g str, &'g str), BinaryValueShape>,
     split: bool,
 }
 
@@ -361,12 +364,12 @@ impl<'g> Plan<'g> {
             return Err(unrepresentable(&problems));
         }
 
-        let by_value = by_value_reach(&schemas);
         Ok(Self {
             models,
             idents,
             directions: schema_directions(graph),
-            by_value,
+            by_value: by_value_reach(&schemas),
+            file_parts: multipart_file_parts(graph, &schemas, &owners)?,
             split,
         })
     }
@@ -393,6 +396,10 @@ impl<'g> Plan<'g> {
              generate` rewrites this module and `gnr8 check` reports any change to it.\n",
         );
         root.push_str(LINT_ALLOWS);
+        if !self.file_parts.is_empty() {
+            root.push('\n');
+            root.push_str(MULTIPART_FILE);
+        }
         let mut files = Vec::new();
         if self.split {
             // Each module is declared beside its re-export, one pair to a paragraph. `rustfmt`
@@ -445,24 +452,7 @@ impl<'g> Plan<'g> {
                 let plans = self.plan_fields(schema, fields)?;
                 self.render_struct(&mut out, &model.ident, &plans, helpers);
             }
-            Type::Enum(members) => {
-                out.push_str(&derive(&ENUM_DERIVES));
-                if members.is_empty() {
-                    let _ = writeln!(out, "pub enum {} {{}}", model.ident);
-                    return Ok(out);
-                }
-                let _ = writeln!(out, "pub enum {} {{", model.ident);
-                for (member, variant) in members.iter().zip(variant_idents(members)) {
-                    // Serde names a variant by its identifier, so only a different wire value is
-                    // stated.
-                    if variant != *member {
-                        let rename = [format!("rename = {}", rust_str(member))];
-                        out.push_str(&attribute(&pad(INDENT), "serde", &rename));
-                    }
-                    let _ = writeln!(out, "    {variant},");
-                }
-                out.push_str("}\n");
-            }
+            Type::Enum(members) => render_enum(&mut out, &model.ident, members),
             body @ (Type::Primitive(_)
             | Type::WellKnown(_)
             | Type::Array(_)
@@ -489,7 +479,15 @@ impl<'g> Plan<'g> {
         let mut plans = Vec::with_capacity(fields.len());
         for (field, ident) in fields.iter().zip(field_idents(fields)) {
             let presence = Presence::of(directions, field);
-            let mut ty = self.rust_type(&field.schema)?;
+            let part = self
+                .file_parts
+                .get(&(schema.id.as_str(), field.json_name.as_str()));
+            let file = || RustType::leaf(format!("{}MultipartFile", self.root()));
+            let mut ty = match part {
+                Some(BinaryValueShape::Single) => file(),
+                Some(BinaryValueShape::Repeated) => file().inside("Vec"),
+                Some(BinaryValueShape::Other) | None => self.rust_type(&field.schema)?,
+            };
             if self.needs_box(&schema.id, &field.schema) {
                 ty = ty.inside("Box");
             }
@@ -622,6 +620,36 @@ impl<'g> Plan<'g> {
     }
 }
 
+/// Only direct file parts of a multipart body carry filenames. A byte alias used elsewhere
+/// still represents the bytes themselves, even when the same alias also occurs in a form.
+fn multipart_file_parts<'g>(
+    graph: &'g ApiGraph,
+    schemas: &[&'g Schema],
+    owners: &BTreeMap<String, &str>,
+) -> Result<BTreeMap<(&'g str, &'g str), BinaryValueShape>, CoreError> {
+    let mut parts = BTreeMap::new();
+    for schema in schemas {
+        let Type::Object(fields) = &schema.body else {
+            continue;
+        };
+        if schema_is_multipart_request(graph, &schema.id)? {
+            for field in fields {
+                let shape = binary_value_shape(&field.schema, graph)?;
+                if shape != BinaryValueShape::Other {
+                    parts.insert((schema.id.as_str(), field.json_name.as_str()), shape);
+                }
+            }
+        }
+    }
+    if let Some(id) = owners.get("MultipartFile").filter(|_| !parts.is_empty()) {
+        return Err(unrepresentable(&[format!(
+            "schema `{id}`: its Rust name `MultipartFile` conflicts with the generated \
+             file part type. Rename the schema with RenameType"
+        )]));
+    }
+    Ok(parts)
+}
+
 /// Whether `#[serde(rename_all = "camelCase")]` on the struct leaves fewer fields to rename one by
 /// one than stating none does. A field the convention does not spell keeps its own `rename`.
 ///
@@ -668,6 +696,58 @@ fn serde_name(ident: &str, camel_case: bool) -> String {
         out.push_str(chars.as_str());
         out
     })
+}
+
+/// Decode exactly one string. Serde's externally tagged enum decoder also accepts objects such
+/// as `{"done": null}`, which are not wire strings. Only the unknown variant needs untagged
+/// serialization so its payload is written directly.
+fn render_enum(out: &mut String, ident: &str, members: &[String]) {
+    let variants = variant_idents(members);
+    out.push_str(&derive(&ENUM_DERIVES));
+    out.push_str("#[serde(from = \"String\")]\n");
+    let declaration = format!("pub enum {ident}");
+    let brace = if width(&declaration) + 2 <= MAX_WIDTH {
+        " {"
+    } else {
+        "\n{"
+    };
+    let _ = writeln!(out, "{declaration}{brace}");
+    for (member, variant) in members.iter().zip(&variants) {
+        if variant != member {
+            let rename = [format!("rename = {}", rust_str(member))];
+            out.push_str(&attribute(&pad(INDENT), "serde", &rename));
+        }
+        let _ = writeln!(out, "    {variant},");
+    }
+    out.push_str("    /// An unrecognized wire value, preserved verbatim.\n");
+    out.push_str("    #[serde(untagged)]\n    Unknown(String),\n}\n\n");
+    let header = "impl ::core::convert::From<String>";
+    let line = format!("{header} for {ident} {{");
+    if width(&line) <= MAX_WIDTH {
+        let _ = writeln!(out, "{line}");
+    } else {
+        let _ = writeln!(out, "{header}\n    for {ident}\n{{");
+    }
+    out.push_str("    fn from(wire: String) -> Self {\n");
+    if members.is_empty() {
+        out.push_str("        Self::Unknown(wire)\n");
+    } else {
+        out.push_str("        match wire.as_str() {\n");
+        for (member, variant) in members.iter().zip(&variants) {
+            let literal = rust_str(member);
+            let arm = format!("            {literal} => Self::{variant},");
+            if width(&arm) <= MAX_WIDTH {
+                let _ = writeln!(out, "{arm}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "            {literal} => {{\n                Self::{variant}\n            }}"
+                );
+            }
+        }
+        out.push_str("            _ => Self::Unknown(wire),\n        }\n");
+    }
+    out.push_str("    }\n}\n");
 }
 
 /// The struct's `new`: one argument per required field, in field order, and `None` for every other
@@ -920,7 +1000,7 @@ fn check_schema(
 }
 
 fn union_reason() -> &'static str {
-    "a union: the graph states no discriminator, so a decoder could not tell its variants apart"
+    "a union: the graph states no discriminator. Use a named object or a free-form JSON value"
 }
 
 /// Why the target cannot represent `ty` faithfully, or `None` when it can.
@@ -933,17 +1013,14 @@ fn unsupported(
         Type::Primitive(prim) => match rust_primitive(prim) {
             Some(_) => None,
             None => Some(match prim {
-                Prim::Bytes => {
-                    "a byte string: the graph does not state its JSON text encoding".to_string()
-                }
                 Prim::Int { bits, signed } => format!(
-                    "a {}{bits}-bit integer, which has no Rust integer type",
+                    "a {}{bits}-bit integer, which has no Rust integer type. Use 8, 16, 32 or 64 bits",
                     if *signed { "signed " } else { "unsigned " }
                 ),
                 Prim::Float { bits } => {
-                    format!("a {bits}-bit float, which has no Rust float type")
+                    format!("a {bits}-bit float, which has no Rust float type. Use 32 or 64 bits")
                 }
-                Prim::String | Prim::Bool => "an unsupported primitive".to_string(),
+                Prim::String | Prim::Bool | Prim::Bytes => "an unsupported primitive".to_string(),
             }),
         },
         Type::WellKnown(_) | Type::Enum(_) | Type::Any {} => None,
@@ -952,7 +1029,7 @@ fn unsupported(
         Type::Map { key, value } => {
             if !is_json_object_key(key) {
                 return Some(format!(
-                    "a map keyed by {}: a JSON object key is a string",
+                    "a map keyed by {}: a JSON object key is a string. Use string keys",
                     describe(key)
                 ));
             }
@@ -1004,6 +1081,7 @@ const fn rust_primitive(prim: &Prim) -> Option<&'static str> {
     Some(match prim {
         Prim::String => "String",
         Prim::Bool => "bool",
+        Prim::Bytes => "Vec<u8>",
         Prim::Int {
             bits: 8,
             signed: true,
@@ -1038,7 +1116,7 @@ const fn rust_primitive(prim: &Prim) -> Option<&'static str> {
         } => "u64",
         Prim::Float { bits: 32 } => "f32",
         Prim::Float { bits: 64 } => "f64",
-        Prim::Int { .. } | Prim::Float { .. } | Prim::Bytes => return None,
+        Prim::Int { .. } | Prim::Float { .. } => return None,
     })
 }
 
@@ -1127,7 +1205,7 @@ fn escape_keyword(ident: &str, suffix: &str) -> String {
 /// wire name.
 fn field_idents(fields: &[Field]) -> Vec<String> {
     let bases: Vec<String> = fields.iter().map(|field| snake(&field.json_name)).collect();
-    disambiguate(&bases, |base, n| format!("{base}_{n}"))
+    disambiguate(&bases, &[], |base, n| format!("{base}_{n}"))
         .into_iter()
         .map(|name| escape_keyword(&name, "_"))
         .collect()
@@ -1154,13 +1232,18 @@ fn variant_idents(members: &[String]) -> Vec<String> {
             escape_keyword(&base, "Value")
         })
         .collect();
-    disambiguate(&bases, |base, n| format!("{base}{n}"))
+    // Keep the payload variant stable even when the schema declares a literal "unknown".
+    disambiguate(&bases, &["Unknown"], |base, n| format!("{base}{n}"))
 }
 
-/// `bases`, with every repeat of an earlier name numbered from 2 until it is unique.
-fn disambiguate(bases: &[String], numbered: impl Fn(&str, usize) -> String) -> Vec<String> {
+/// Number collisions with earlier or reserved names from 2 until each name is unique.
+fn disambiguate(
+    bases: &[String],
+    reserved: &[&str],
+    numbered: impl Fn(&str, usize) -> String,
+) -> Vec<String> {
     let taken: BTreeSet<&str> = bases.iter().map(String::as_str).collect();
-    let mut used: BTreeSet<String> = BTreeSet::new();
+    let mut used: BTreeSet<String> = reserved.iter().map(ToString::to_string).collect();
     let mut out = Vec::with_capacity(bases.len());
     for base in bases {
         let mut name = base.clone();
@@ -1175,12 +1258,15 @@ fn disambiguate(bases: &[String], numbered: impl Fn(&str, usize) -> String) -> V
     out
 }
 
-/// A `#[derive(...)]` as `rustfmt` lays it out: on one line when the line fits, and otherwise one
-/// trait per line with a trailing comma.
+/// A `#[derive(...)]` as `rustfmt` lays it out, breaking before the trait list first.
 fn derive(traits: &[&str]) -> String {
-    let line = format!("#[derive({})]", traits.join(", "));
+    let list = traits.join(", ");
+    let line = format!("#[derive({list})]");
     if width(&line) <= MAX_WIDTH {
         return format!("{line}\n");
+    }
+    if INDENT + width(&list) < MAX_WIDTH {
+        return format!("#[derive(\n    {list},\n)]\n");
     }
     let mut out = "#[derive(\n".to_string();
     for name in traits {
@@ -1232,6 +1318,46 @@ fn rust_str(value: &str) -> String {
     out.push('"');
     out
 }
+
+/// A named part is a model value. Encoding an HTTP multipart body belongs to the consumer.
+const MULTIPART_FILE: &str = r#"/// One named file part of a multipart request.
+#[derive(Debug, Clone, PartialEq, Eq, ::serde::Serialize, ::serde::Deserialize)]
+pub struct MultipartFile {
+    #[serde(deserialize_with = "MultipartFile::deserialize_filename")]
+    filename: String,
+    pub content: Vec<u8>,
+}
+
+impl MultipartFile {
+    /// Build a file part. The filename must be nonempty and contain no CR or LF.
+    pub fn new(filename: String, content: Vec<u8>) -> ::core::result::Result<Self, &'static str> {
+        Ok(Self {
+            filename: Self::validate_filename(filename)?,
+            content,
+        })
+    }
+
+    #[must_use]
+    pub fn filename(&self) -> &str {
+        &self.filename
+    }
+
+    fn validate_filename(filename: String) -> ::core::result::Result<String, &'static str> {
+        if filename.is_empty() || filename.contains(['\r', '\n']) {
+            return Err("multipart filename must be nonempty and contain no CR or LF");
+        }
+        Ok(filename)
+    }
+
+    fn deserialize_filename<'de, D>(deserializer: D) -> ::core::result::Result<String, D::Error>
+    where
+        D: ::serde::Deserializer<'de>,
+    {
+        let filename = <String as ::serde::Deserialize<'de>>::deserialize(deserializer)?;
+        Self::validate_filename(filename).map_err(::serde::de::Error::custom)
+    }
+}
+"#;
 
 /// The source of one root-module deserializer helper.
 const fn helper_source(presence: Presence) -> &'static str {
@@ -1425,12 +1551,11 @@ mod tests {
             "#[derive(Debug, Clone, Default, PartialEq, ::serde::Serialize, \
              ::serde::Deserialize)]\n"
         );
-        assert!(
-            derive(&ENUM_DERIVES).starts_with("#[derive(\n    Debug,\n    Clone,\n"),
-            "{}",
-            derive(&ENUM_DERIVES)
+        assert_eq!(
+            derive(&ENUM_DERIVES),
+            "#[derive(\n    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, \
+             ::serde::Serialize, ::serde::Deserialize,\n)]\n"
         );
-        assert!(derive(&ENUM_DERIVES).ends_with("    ::serde::Deserialize,\n)]\n"));
     }
 
     #[test]

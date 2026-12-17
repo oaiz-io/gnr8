@@ -1,0 +1,88 @@
+openapi: 3.1.0
+info: { title: Catalog, version: 1.0.0 }
+paths:
+  /admin/audit:
+    get:
+      operationId: audit
+      responses:
+        "200":
+          description: Internal audit entry
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Audit" }
+  /uploads:
+    post:
+      operationId: upload
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema: { $ref: "#/components/schemas/Upload" }
+      responses:
+        "200":
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Receipt" }
+components:
+  schemas:
+    Audit:
+      type: object
+      required: [book, detail]
+      properties:
+        book: { $ref: "#/components/schemas/Book" }
+        detail: { $ref: "#/components/schemas/AuditDetail" }
+    AuditDetail:
+      type: object
+      properties:
+        # A union in an excluded dependency must never reach the Rust emitter.
+        comment: { oneOf: [{ type: string }, { type: integer }] }
+    Search:
+      type: object
+      required: [queryText]
+      properties:
+        queryText: { type: string }
+        max-items: { type: integer, format: int32 }
+    Matches:
+      type: object
+      required: [byCategory, nextPage]
+      properties:
+        byCategory:
+          type: object
+          additionalProperties:
+            type: array
+            items: { $ref: "#/components/schemas/Book" }
+        nextPage: { type: [string, "null"] }
+    Book:
+      type: object
+      required: [title, state]
+      properties:
+        title: { type: string }
+        state: { $ref: "#/components/schemas/State" }
+        subtitle: { type: [string, "null"] }
+    State: { type: string, enum: [in-stock, reserved, unknown] }
+    Suggest:
+      type: object
+      required: [prefix]
+      properties:
+        prefix: { type: string }
+    Suggestions:
+      type: object
+      required: [best]
+      properties:
+        best: { $ref: "#/components/schemas/Suggestion" }
+    Suggestion:
+      type: object
+      required: [book]
+      properties:
+        book: { $ref: "#/components/schemas/Book" }
+    Upload:
+      type: object
+      required: [file]
+      properties:
+        file: { type: string, format: binary }
+    Receipt:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string }

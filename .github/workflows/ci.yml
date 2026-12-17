@@ -112,7 +112,7 @@ jobs:
           - package: gnr8-cli
             name: gnr8-cli rust models
             needs_go: "true"
-            needs_python: "false"
+            needs_python: "true"
             needs_node: "false"
             test_args: "--test rust_models_e2e"
     steps:
