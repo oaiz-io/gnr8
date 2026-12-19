@@ -165,18 +165,23 @@ func main() {
 
 /// Run `gnr8 <args...>` with `current_dir = root`, returning (success, stdout, stderr).
 ///
-/// Every invocation shares through a store INSIDE the staging dir. The machine-global store is on by
-/// default, and a test that used the developer's own would both read answers it did not produce and
-/// leave answers behind; rooting it here keeps the run hermetic and still exercises the sharing path.
+fn shared_store() -> std::path::PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("generate-e2e-store")
+}
+
+/// Every invocation shares through a per-binary store inside `CARGO_TARGET_TMPDIR`. The
+/// machine-global store is on by default, and a test that used the developer's own would both read
+/// answers it did not produce and leave answers behind; rooting it here keeps the run hermetic
+/// while reusing warm worker builds across test cases.
 fn run_gnr8(root: &Path, args: &[&str]) -> (bool, String, String) {
-    run_gnr8_sharing_through(root, args, &root.join("gnr8-store"))
+    run_gnr8_sharing_through(root, args, &shared_store())
 }
 
 fn gnr8_output(root: &Path, args: &[&str]) -> std::process::Output {
     Command::new(GNR8_BIN)
         .args(args)
         .current_dir(root)
-        .env("GNR8_CACHE_STORE", root.join("gnr8-store"))
+        .env("GNR8_CACHE_STORE", shared_store())
         .output()
         .expect("spawn the gnr8 host binary")
 }
@@ -261,7 +266,7 @@ fn tree_bytes(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
 /// second may have the first one's answer — and what it generates must be indistinguishable from
 /// what it would have computed itself.
 fn assert_a_second_checkout_generates_the_same_bytes(root: &Path) {
-    let store = root.join("gnr8-store");
+    let store = shared_store();
     let second = root.with_file_name(format!(
         "{}-second",
         root.file_name().unwrap_or_default().to_string_lossy()
@@ -323,7 +328,7 @@ fn assert_cached_watch_cold_start_preserves_outputs(root: &Path) {
     command
         .arg("watch")
         .current_dir(root)
-        .env("GNR8_CACHE_STORE", root.join("gnr8-store"))
+        .env("GNR8_CACHE_STORE", shared_store())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]

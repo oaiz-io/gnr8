@@ -1110,5 +1110,92 @@ fn changes_uses_exit_one_only_for_a_gating_break() {
         serde_json::Value::Null
     );
 
+    assert_combined_and_graph_only_changes(&root, &gating.stdout, &exempt.stdout);
+
     let _ = std::fs::remove_dir_all(root);
+}
+
+fn assert_combined_and_graph_only_changes(
+    root: &std::path::Path,
+    gating_json: &[u8],
+    exempt_json: &[u8],
+) {
+    // Combined file outputs + --graph-only must match full `changes` byte for byte on both
+    // gating (exit 1) and passing (exit 0) runs, and reject aliased output paths with exit 2.
+    let full_md = gnr8(root, &["changes", "--base", "HEAD", "--markdown"], None);
+    assert_eq!(full_md.status.code(), Some(1), "{}", combined(&full_md));
+
+    let out_dir = root.join("reports");
+    let md_file = out_dir.join("gating.md");
+    let json_file = out_dir.join("gating.json");
+    let combined_gating = gnr8(
+        root,
+        &[
+            "--json",
+            "changes",
+            "--base",
+            "HEAD",
+            "--graph-only",
+            "--markdown-output",
+            md_file.to_str().unwrap(),
+            "--json-output",
+            json_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        combined_gating.status.code(),
+        Some(1),
+        "{}",
+        combined(&combined_gating)
+    );
+    assert_eq!(combined_gating.stdout, gating_json);
+    assert_eq!(std::fs::read(&json_file).unwrap(), gating_json);
+    assert_eq!(std::fs::read(&md_file).unwrap(), full_md.stdout);
+
+    let pass_md = out_dir.join("exempt.md");
+    let combined_exempt = gnr8(
+        root,
+        &[
+            "--json",
+            "changes",
+            "--base",
+            "HEAD",
+            "--exempt-tag",
+            "internal",
+            "--graph-only",
+            "--markdown-output",
+            pass_md.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert!(
+        combined_exempt.status.success(),
+        "{}",
+        combined(&combined_exempt)
+    );
+    assert_eq!(combined_exempt.stdout, exempt_json);
+    assert!(std::fs::read_to_string(&pass_md)
+        .unwrap()
+        .contains("Breaking — advisory or exempt"));
+
+    let collided = gnr8(
+        root,
+        &[
+            "changes",
+            "--base",
+            "HEAD",
+            "--markdown-output",
+            "reports/same.out",
+            "--json-output",
+            "./reports/../reports/same.out",
+        ],
+        None,
+    );
+    assert_eq!(collided.status.code(), Some(2), "{}", combined(&collided));
+    assert!(
+        combined(&collided).contains("resolve to the same file"),
+        "{}",
+        combined(&collided)
+    );
 }

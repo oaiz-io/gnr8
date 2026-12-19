@@ -117,6 +117,11 @@ if [[ "$annotate" == true ]] && ! command -v python3 >/dev/null 2>&1; then
 fi
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+supports_markdown_output=false
+if changes_help="$("$GNR8_BIN" changes --help 2>/dev/null)" && [[ "$changes_help" == *"--markdown-output"* ]]; then
+  supports_markdown_output=true
+fi
+
 gating=false
 breaking_changes=false
 breaking_count=0
@@ -138,19 +143,32 @@ for dir in "${dirs[@]}"; do
   stderr="$project_root/stderr.txt"
 
   echo "::group::gnr8 changes project $index"
-  # Each format is rendered by the CLI. The Markdown report is a second invocation rather than a
-  # second implementation of the format here: `changes` is deterministic and this run reads the
-  # cache the first one just filled, so it costs a fraction of it and no formatting lives here.
-  status=0
-  report "$json" --json "${change_args[@]}" || status=$?
-  body_status=0
-  report "$body" "${change_args[@]}" --markdown || body_status=$?
-  if [[ "$status" -ne "$body_status" ]]; then
-    echo "gnr8 action: '$dir' reported gate status $status as JSON and $body_status as Markdown" >&2
-    exit 2
-  fi
-  if [[ "$status" -eq 1 ]]; then
-    gating=true
+  if [[ "$supports_markdown_output" == true ]]; then
+    # Both formats come from one CLI invocation: JSON on stdout and Markdown via --markdown-output,
+    # rendered from the same report with a single gate exit code and no second pipeline run.
+    status=0
+    report "$json" --json "${change_args[@]}" --markdown-output "$body" || status=$?
+    if [[ ! -f "$body" ]]; then
+      echo "gnr8 action: '$dir' did not write Markdown report to '$body'" >&2
+      exit 2
+    fi
+    if [[ "$status" -eq 1 ]]; then
+      gating=true
+    fi
+  else
+    # Earlier CLI builds render one format per invocation: collect JSON and Markdown separately and
+    # require identical gate status from both.
+    json_status=0
+    report "$json" --json "${change_args[@]}" || json_status=$?
+    markdown_status=0
+    report "$body" "${change_args[@]}" --markdown || markdown_status=$?
+    if [[ "$json_status" -ne "$markdown_status" ]]; then
+      echo "gnr8 action: JSON ($json_status) and Markdown ($markdown_status) change checks disagreed for '$dir'" >&2
+      exit 2
+    fi
+    if [[ "$json_status" -eq 1 ]]; then
+      gating=true
+    fi
   fi
 
   project_breaking="$(sed -n 's/^[[:space:]]*"breaking": \([0-9][0-9]*\),$/\1/p' "$json")"

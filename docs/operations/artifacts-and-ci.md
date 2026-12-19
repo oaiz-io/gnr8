@@ -330,6 +330,7 @@ Action inputs:
 | `install-method` | `release` | `release`, `source`, or `path` |
 | `version` | `lock` | exact release or version resolved from every `.gnr8/Cargo.lock` |
 | `extra-args` | empty | shell-split arguments passed to `gnr8 check` |
+| `skip-check` | `false` | skip `gnr8 check` when another job or step already verifies generated outputs |
 | `report-api-changes` | `false` | publish Markdown/JSON change reports and, by default, fail on protected-surface breaking changes |
 | `fail-on-breaking` | `true` | fail on protected-surface breaking findings; `false` keeps reports but treats status 1 as advisory |
 | `annotate-api-changes` | `true` | emit current-source workflow annotations when change reporting is enabled; requires `python3` |
@@ -340,6 +341,7 @@ Action inputs:
 | `cache-key-prefix` | `gnr8` | cache-key prefix |
 | `setup-rust` / `rust-toolchain` | `true` / `auto` | generator toolchain; `auto` honors a repository-root `rust-toolchain.toml` (or `rust-toolchain`) pin and installs `stable` when there is none |
 | `setup-go` / `go-version` | `false` / `stable` | Go source toolchain |
+| `go-cache-dependency-path` | empty | optional newline-separated `go.sum` paths passed to `actions/setup-go`'s `cache-dependency-path` |
 | `setup-python` / `python-version` | `false` / `3.x` | Python source toolchain |
 | `setup-node` / `node-version` | `false` / `lts/*` | NestJS source toolchain |
 
@@ -376,8 +378,9 @@ or branch-owned allow list. The issue-ready threat model, payload, and acceptanc
 [Protected-change attestations](protected-change-attestations.md); it is deliberately not implemented
 until the repository has an external authorization and signing boundary.
 
-Both reports are rendered by `gnr8 changes` itself — `--json` and `--markdown` — so the published
-Markdown is the CLI's own output rather than a second rendering of the JSON.
+Both reports are rendered by one `gnr8 changes` invocation — `--json` on stdout and
+`--markdown-output` to a file — so the published Markdown is the CLI's own output rather than a
+second rendering of the JSON or a second pipeline run.
 
 Each invocation owns one comment using
 `<!-- gnr8-api-changes:gnr8-api-changes-<job>-<8-hex-digest> -->`, where the digest is the first eight

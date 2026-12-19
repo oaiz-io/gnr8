@@ -59,12 +59,16 @@ fn example(name: &str) -> PathBuf {
     root
 }
 
+fn shared_store() -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("committed-outputs-store")
+}
+
 fn generate(root: &Path) {
     let output = Command::new(env!("CARGO_BIN_EXE_gnr8"))
         .args(["generate", "--force"])
         .current_dir(root)
         .env("GNR8_RESOURCE_DIR", repository())
-        .env("GNR8_CACHE_STORE", root.join(".gnr8/store"))
+        .env("GNR8_CACHE_STORE", shared_store())
         .output()
         .unwrap();
     assert!(

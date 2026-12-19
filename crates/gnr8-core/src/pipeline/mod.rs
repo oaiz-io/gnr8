@@ -370,6 +370,19 @@ pub struct PipelineOutcome {
     pub timings: PipelineTimings,
 }
 
+/// Result of a graph-only run (`source -> transforms -> generation projection -> identity check`).
+#[derive(Debug, Clone)]
+pub struct GraphOutcome {
+    /// The generation-projected graph validated for comparison identities.
+    pub graph: ApiGraph,
+    /// Source and transform diagnostics carried by the graph.
+    pub diagnostics: Vec<Diagnostic>,
+    /// How many distinct source files contributed a fact to the graph.
+    pub source_files: usize,
+    /// Per-phase timing breakdown for this run.
+    pub timings: PipelineTimings,
+}
+
 /// The models one SDK target leaves out because none of its operations or model roots reaches them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreachedModels {
@@ -998,6 +1011,59 @@ fn run_with_options_inner(
         cli_help_suites,
         source_files,
         unreached_models,
+        timings,
+    })
+}
+
+/// Run source → transforms → generation projection → comparison-identity validation, skipping
+/// target emission and post-processors (`gnr8 changes --graph-only`).
+///
+/// # Errors
+///
+/// Propagates source, transform, projection, or graph comparison-identity validation failures.
+pub fn run_graph_only(
+    plan: &StagePlan,
+    cx: &Cx,
+    runner: &mut dyn StageRunner,
+    store: Option<&Store>,
+) -> Result<GraphOutcome, CoreError> {
+    let mut public_runner = PublicRunner(runner);
+    run_graph_only_inner(plan, cx, &mut public_runner, store, false)
+}
+
+pub(crate) fn run_graph_only_terminal(
+    plan: &StagePlan,
+    cx: &Cx,
+    runner: &mut dyn SessionRunner,
+    store: Option<&Store>,
+) -> Result<GraphOutcome, CoreError> {
+    run_graph_only_inner(plan, cx, runner, store, true)
+}
+
+fn run_graph_only_inner(
+    plan: &StagePlan,
+    cx: &Cx,
+    runner: &mut dyn SessionRunner,
+    store: Option<&Store>,
+    terminal_session: bool,
+) -> Result<GraphOutcome, CoreError> {
+    let mut timings = PipelineTimings::default();
+    let (ir, extract_elapsed, transforms_elapsed) =
+        build_ir_timed(plan, cx, runner, store, terminal_session, !terminal_session)?;
+    timings.extract = extract_elapsed;
+    timings.transforms = transforms_elapsed;
+    let diagnostics = ir.diagnostics.clone();
+    let source_files = distinct_source_files(&ir);
+
+    let projection_start = Instant::now();
+    let generation_ir = crate::graph::projection::into_generation(ir)?;
+    crate::graph_artifact::validate_graph(&generation_ir)?;
+    timings.projection = projection_start.elapsed();
+
+    Ok(GraphOutcome {
+        graph: generation_ir,
+        diagnostics,
+        source_files,
         timings,
     })
 }
@@ -2774,5 +2840,95 @@ mod tests {
             17,
             "all 17 BuiltinTransform variants must be exercised"
         );
+    }
+
+    #[test]
+    fn run_graph_only_matches_full_projected_graph_without_calling_targets_or_posts() {
+        use gnr8::sdk::stage::PlanStage;
+        use std::time::Duration;
+
+        struct GraphOnlyRunner {
+            source_graph: ApiGraph,
+            frozen_or_emitted: bool,
+        }
+
+        impl StageRunner for GraphOnlyRunner {
+            fn load_source(&mut self, _index: usize) -> Result<ApiGraph, CoreError> {
+                Ok(self.source_graph.clone())
+            }
+
+            fn apply_transforms(
+                &mut self,
+                _indices: &[usize],
+                graph: ApiGraph,
+            ) -> Result<ApiGraph, CoreError> {
+                Ok(graph)
+            }
+
+            fn freeze_graph(&mut self, _graph: &mut ApiGraph) -> Result<(), CoreError> {
+                self.frozen_or_emitted = true;
+                Err(CoreError::Protocol {
+                    message: "graph-only run must not freeze_graph".to_string(),
+                })
+            }
+
+            fn generate_targets(
+                &mut self,
+                _indices: &[usize],
+                _artifacts: Vec<Artifact>,
+            ) -> Result<Vec<Artifact>, CoreError> {
+                self.frozen_or_emitted = true;
+                Err(CoreError::Protocol {
+                    message: "graph-only run must not generate_targets".to_string(),
+                })
+            }
+
+            fn run_posts(
+                &mut self,
+                _indices: &[usize],
+                _artifacts: Vec<Artifact>,
+            ) -> Result<Vec<Artifact>, CoreError> {
+                self.frozen_or_emitted = true;
+                Err(CoreError::Protocol {
+                    message: "graph-only run must not run_posts".to_string(),
+                })
+            }
+        }
+
+        let mut plan = StagePlan::default();
+        plan.sources.push(PlanStage::Custom {
+            index: 0,
+            label: "FakeSource".to_string(),
+            output_anchors: Vec::new(),
+            readiness_targets: Vec::new(),
+        });
+        plan.transforms
+            .push(PlanStage::Builtin(gnr8::sdk::BuiltinTransform::SetTitle(
+                gnr8::sdk::prelude::SetTitle::new("Projected"),
+            )));
+        plan.targets.push(PlanStage::Custom {
+            index: 0,
+            label: "FailingTarget".to_string(),
+            output_anchors: Vec::new(),
+            readiness_targets: Vec::new(),
+        });
+        plan.posts.push(PlanStage::Custom {
+            index: 0,
+            label: "FailingPost".to_string(),
+            output_anchors: Vec::new(),
+            readiness_targets: Vec::new(),
+        });
+
+        let mut runner = GraphOnlyRunner {
+            source_graph: ApiGraph::default(),
+            frozen_or_emitted: false,
+        };
+        let outcome = super::run_graph_only(&plan, &cx(), &mut runner, None)
+            .expect("graph-only run succeeds without invoking targets or posts");
+        assert!(!runner.frozen_or_emitted);
+        assert_eq!(outcome.graph.title, "Projected");
+        assert_eq!(outcome.timings.emit, Duration::ZERO);
+        assert_eq!(outcome.timings.posts, Duration::ZERO);
+        assert_eq!(outcome.timings.emission_memo_hit, None);
     }
 }

@@ -196,6 +196,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-cli-${{ matrix.target }}
+
       - name: Build and package gnr8
         shell: bash
         env:

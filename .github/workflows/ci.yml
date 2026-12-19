@@ -130,6 +130,10 @@ jobs:
         with:
           go-version: "1.27"
           check-latest: true
+          cache-dependency-path: |
+            goextract/go.sum
+            fixtures/goalservice/go.sum
+            examples/*/go.sum
 
       - uses: actions/setup-python@v6
         if: matrix.needs_python == 'true'
@@ -162,6 +166,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: "workspace"
           key: tests-${{ matrix.name || matrix.package }}
 
       - name: Test package
@@ -182,6 +187,9 @@ jobs:
         with:
           go-version: "1.27"
           check-latest: true
+          cache-dependency-path: |
+            goextract/go.sum
+            fixtures/goalservice/go.sum
 
       - uses: actions/setup-python@v6
         with:

@@ -15,7 +15,7 @@ mod render;
 mod verify;
 mod watch;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context as _, Result};
 use clap::Parser;
 use cli::{Cli, Commands, GuideTopic, InspectAction, SdkPreset, SourcePreset};
 use gnr8_engine::store::Store;
@@ -62,58 +62,249 @@ fn run() -> Result<()> {
             exempt_tag,
             gate_operation,
             markdown,
-        } => run_changes(base, exempt_tag, gate_operation, *markdown, policy, output),
+            markdown_output,
+            json_output,
+            graph_only,
+        } => run_changes(
+            &ChangesRequest {
+                base_reference: base,
+                exempt_tags: exempt_tag,
+                gate_operations: gate_operation,
+                markdown: *markdown,
+                markdown_output: markdown_output.as_deref(),
+                json_output: json_output.as_deref(),
+                graph_only: *graph_only,
+            },
+            policy,
+            output,
+        ),
         Commands::Watch { debounce_ms } => run_watch(*debounce_ms, policy, output),
         Commands::Doctor => run_doctor(policy, output),
     }
 }
 
+struct ChangesRequest<'a> {
+    base_reference: &'a str,
+    exempt_tags: &'a [String],
+    gate_operations: &'a [cli::GateOperation],
+    markdown: bool,
+    markdown_output: Option<&'a Path>,
+    json_output: Option<&'a Path>,
+    graph_only: bool,
+}
+
+fn resolve_report_target_path(path: &Path, cwd: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    };
+    resolve_path_preserving_symlinks(&abs, 0)
+}
+
+fn resolve_path_preserving_symlinks(abs: &Path, depth: u8) -> PathBuf {
+    const MAX_SYMLINK_DEPTH: u8 = 40;
+    let mut resolved = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                resolved.pop();
+            }
+            Component::Normal(part) => {
+                resolved.push(part);
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                } else if depth < MAX_SYMLINK_DEPTH
+                    && std::fs::symlink_metadata(&resolved)
+                        .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    if let Ok(target) = std::fs::read_link(&resolved) {
+                        let expanded = if target.is_absolute() {
+                            target
+                        } else {
+                            resolved
+                                .parent()
+                                .map_or_else(|| target.clone(), |parent| parent.join(&target))
+                        };
+                        resolved = resolve_path_preserving_symlinks(&expanded, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+    resolved
+}
+
+fn paths_refer_to_same_existing_file(left: &Path, right: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(lm), Ok(rm)) = (std::fs::metadata(left), std::fs::metadata(right)) {
+            return lm.dev() == rm.dev() && lm.ino() == rm.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        if let (Ok(lc), Ok(rc)) = (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+            return lc == rc;
+        }
+        false
+    }
+}
+
+fn check_distinct_report_outputs(
+    markdown_output: Option<&Path>,
+    json_output: Option<&Path>,
+    cwd: &Path,
+) -> Result<()> {
+    if let Some(path) = markdown_output {
+        if path.as_os_str().is_empty() {
+            bail!("--markdown-output path must not be empty");
+        }
+    }
+    if let Some(path) = json_output {
+        if path.as_os_str().is_empty() {
+            bail!("--json-output path must not be empty");
+        }
+    }
+    if let (Some(md), Some(js)) = (markdown_output, json_output) {
+        let md_abs = if md.is_absolute() {
+            md.to_path_buf()
+        } else {
+            cwd.join(md)
+        };
+        let js_abs = if js.is_absolute() {
+            js.to_path_buf()
+        } else {
+            cwd.join(js)
+        };
+        if resolve_report_target_path(md, cwd) == resolve_report_target_path(js, cwd)
+            || paths_refer_to_same_existing_file(&md_abs, &js_abs)
+        {
+            bail!(
+                "--markdown-output ({}) and --json-output ({}) resolve to the same file; pass \
+                 distinct paths",
+                md.display(),
+                js.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn write_report_file(path: &Path, label: &str, contents: &str) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        bail!("{label} path must not be empty");
+    }
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create parent directory {} for {label}",
+                parent.display()
+            )
+        })?;
+    }
+    std::fs::write(path, contents)
+        .with_context(|| format!("failed to write {label} to {}", path.display()))?;
+    Ok(())
+}
+
 /// Run the current pipeline without writing, then compare its canonical projected graph with the
 /// sole historical source: the base revision's committed graph artifact.
-fn run_changes(
-    base_reference: &str,
-    exempt_tags: &[String],
-    gate_operations: &[cli::GateOperation],
-    markdown: bool,
-    policy: WorkerPolicy,
-    output: Output,
-) -> Result<()> {
+fn run_changes(request: &ChangesRequest<'_>, policy: WorkerPolicy, output: Output) -> Result<()> {
     // Markdown is a report a machine publishes, exactly like JSON: stdout carries the document and
     // nothing else, so progress, verbose prose and the diagnostic summary are suppressed for both.
-    let format = changes::ReportFormat::select(output.json, markdown)?;
+    let format = changes::ReportFormat::select(output.json, request.markdown)?;
     let output = if format.suppresses_prose() {
         output.machine()
     } else {
         output
     };
+    let cwd = std::env::current_dir()?;
+    check_distinct_report_outputs(request.markdown_output, request.json_output, &cwd)?;
     let root = project_root()?;
     let total_start = Instant::now();
-    output.verbose(format!("changes: loading base {base_reference}"));
-    let base = gnr8_engine::changes::load_base_graph(&root, base_reference)?;
+    output.verbose(format!("changes: loading base {}", request.base_reference));
+    let base = gnr8_engine::changes::load_base_graph(&root, request.base_reference)?;
 
-    output.verbose("changes: running current pipeline");
-    let run = gnr8_engine::worker::run_pipeline_with_options(
-        &root,
-        policy,
-        cache_store().as_ref(),
-        gnr8_engine::pipeline::RunOptions::none(),
-    )?;
-    let exempt_tags: std::collections::BTreeSet<String> = exempt_tags.iter().cloned().collect();
+    output.verbose(if request.graph_only {
+        "changes: running current pipeline (graph-only)"
+    } else {
+        "changes: running current pipeline"
+    });
+    let (graph, diagnostics, worker_origin, timings) = if request.graph_only {
+        let run = gnr8_engine::worker::run_graph_pipeline(&root, policy, cache_store().as_ref())?;
+        (
+            run.outcome.graph,
+            run.outcome.diagnostics,
+            run.worker_origin,
+            run.outcome.timings,
+        )
+    } else {
+        let run = gnr8_engine::worker::run_pipeline_with_options(
+            &root,
+            policy,
+            cache_store().as_ref(),
+            gnr8_engine::pipeline::RunOptions::none(),
+        )?;
+        (
+            run.outcome.graph,
+            run.outcome.diagnostics,
+            run.worker_origin,
+            run.outcome.timings,
+        )
+    };
+    let exempt_tags: std::collections::BTreeSet<String> =
+        request.exempt_tags.iter().cloned().collect();
     let report = gnr8_engine::changes::diff_base_graph(
         &base,
-        &run.outcome.graph,
+        &graph,
         &exempt_tags,
-        gate_operations,
+        request.gate_operations,
     )?;
-    print_diagnostics(output, &run.outcome.diagnostics);
+
+    let markdown_text = (format == changes::ReportFormat::Markdown
+        || request.markdown_output.is_some())
+    .then(|| changes::render_markdown(&base, &report));
+    let json_text = if format == changes::ReportFormat::Json || request.json_output.is_some() {
+        Some(changes::render_json(&base, &report)?)
+    } else {
+        None
+    };
+    if let (Some(path), Some(text)) = (request.markdown_output, markdown_text.as_deref()) {
+        write_report_file(path, "--markdown-output", text)?;
+    }
+    if let (Some(path), Some(text)) = (request.json_output, json_text.as_deref()) {
+        write_report_file(path, "--json-output", text)?;
+    }
+
+    print_diagnostics(output, &diagnostics);
     match format {
-        changes::ReportFormat::Markdown => print!("{}", changes::render_markdown(&base, &report)),
-        changes::ReportFormat::Json => print!("{}", changes::render_json(&base, &report)?),
+        changes::ReportFormat::Markdown => {
+            if let Some(text) = markdown_text {
+                print!("{text}");
+            }
+        }
+        changes::ReportFormat::Json => {
+            if let Some(text) = json_text {
+                print!("{text}");
+            }
+        }
         changes::ReportFormat::Human => {
             print!("{}", changes::render_human(&report));
             output.verbose(format!("base resolved: {}", base.commit));
-            output.verbose(format!("worker: {}", run.worker_origin.label()));
-            print_phase_timings(output, &run.outcome.timings, None);
+            output.verbose(format!("worker: {}", worker_origin.label()));
+            print_phase_timings(output, &timings, None);
             output.verbose(format!("total: {}", fmt_duration(total_start.elapsed())));
         }
     }
@@ -2548,5 +2739,108 @@ ModuleNotFoundError: No module named 'pydantic'"
             text_output_excerpt(stderr, ""),
             "one | two | three | … | seven | eight"
         );
+    }
+
+    #[test]
+    fn distinct_report_outputs_rejects_identical_or_aliased_paths() {
+        use super::check_distinct_report_outputs;
+        use std::path::Path;
+
+        let root = temp_root("changes-output-collision");
+        std::fs::create_dir_all(root.join("sub/nested")).unwrap();
+
+        assert!(check_distinct_report_outputs(
+            Some(Path::new("report.md")),
+            Some(Path::new("report.json")),
+            &root,
+        )
+        .is_ok());
+
+        let empty = check_distinct_report_outputs(Some(Path::new("")), None, &root)
+            .expect_err("empty output path must be rejected");
+        assert!(empty.to_string().contains("must not be empty"), "{empty}");
+
+        let same = check_distinct_report_outputs(
+            Some(Path::new("report.out")),
+            Some(Path::new("./sub/../report.out")),
+            &root,
+        )
+        .expect_err("equivalent lexical paths must be rejected");
+        assert!(
+            same.to_string().contains("resolve to the same file"),
+            "{same}"
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("sub"), root.join("link")).unwrap();
+            let linked = check_distinct_report_outputs(
+                Some(Path::new("sub/report.out")),
+                Some(Path::new("link/report.out")),
+                &root,
+            )
+            .expect_err("symlinked parent alias must be rejected");
+            assert!(
+                linked.to_string().contains("resolve to the same file"),
+                "{linked}"
+            );
+
+            let nested_missing = check_distinct_report_outputs(
+                Some(Path::new("sub/nonexistent/report.out")),
+                Some(Path::new("link/nonexistent/report.out")),
+                &root,
+            )
+            .expect_err("symlinked ancestor with nonexistent subdir must be rejected");
+            assert!(
+                nested_missing
+                    .to_string()
+                    .contains("resolve to the same file"),
+                "{nested_missing}"
+            );
+
+            std::os::unix::fs::symlink(root.join("sub/nested"), root.join("deep-link")).unwrap();
+            let symlink_dotdot = check_distinct_report_outputs(
+                Some(Path::new("sub/report.out")),
+                Some(Path::new("deep-link/../report.out")),
+                &root,
+            )
+            .expect_err("symlink followed by .. must resolve through target before collapsing");
+            assert!(
+                symlink_dotdot
+                    .to_string()
+                    .contains("resolve to the same file"),
+                "{symlink_dotdot}"
+            );
+
+            std::os::unix::fs::symlink(Path::new("dangling-target.out"), root.join("dangling.out"))
+                .unwrap();
+            let dangling = check_distinct_report_outputs(
+                Some(Path::new("dangling.out")),
+                Some(Path::new("dangling-target.out")),
+                &root,
+            )
+            .expect_err("dangling symlink pointing at the other report path must be rejected");
+            assert!(
+                dangling.to_string().contains("resolve to the same file"),
+                "{dangling}"
+            );
+
+            let orig = root.join("hard-a.out");
+            let hard = root.join("hard-b.out");
+            std::fs::write(&orig, "existing").unwrap();
+            std::fs::hard_link(&orig, &hard).unwrap();
+            let hardlinked = check_distinct_report_outputs(
+                Some(Path::new("hard-a.out")),
+                Some(Path::new("hard-b.out")),
+                &root,
+            )
+            .expect_err("hard-linked existing outputs must be rejected");
+            assert!(
+                hardlinked.to_string().contains("resolve to the same file"),
+                "{hardlinked}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

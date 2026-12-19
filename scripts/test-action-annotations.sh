@@ -49,14 +49,69 @@ step = Path(sys.argv[1]).read_text().split('    - name: Validate gnr8 action inp
 Path(sys.argv[2]).write_text(textwrap.dedent(step.split('      run: |\n')[1]))
 PYTHON
 export CACHE_ENABLED=false INPUT_BINARY=gnr8 INSTALL_METHOD=path REQUESTED_VERSION=lock
-export REPORT_API_CHANGES=false BASE_REF=HEAD SETUP_GO=false SETUP_NODE=false SETUP_PYTHON=false SETUP_RUST=false
+export REPORT_API_CHANGES=false SKIP_CHECK=false BASE_REF=HEAD SETUP_GO=false SETUP_NODE=false SETUP_PYTHON=false SETUP_RUST=false
 export WORKING_DIRECTORIES="$repo_root/examples/bookstore"
 export FAIL_ON_BREAKING=true
 ANNOTATE_API_CHANGES=false bash "$tmp/validate-step"
 ANNOTATE_API_CHANGES=true bash "$tmp/validate-step"
+SKIP_CHECK=true ANNOTATE_API_CHANGES=false bash "$tmp/validate-step"
+if SKIP_CHECK=yes ANNOTATE_API_CHANGES=false bash "$tmp/validate-step" 2> "$tmp/error"; then exit 1; fi
+grep -F 'skip-check must be "true" or "false"' "$tmp/error" >/dev/null
 if ANNOTATE_API_CHANGES=yes bash "$tmp/validate-step" 2> "$tmp/error"; then exit 1; fi
 grep -F 'annotate-api-changes must be "true" or "false"' "$tmp/error" >/dev/null
 if FAIL_ON_BREAKING=yes ANNOTATE_API_CHANGES=true bash "$tmp/validate-step" 2> "$tmp/error"; then exit 1; fi
 grep -F 'fail-on-breaking must be "true" or "false"' "$tmp/error" >/dev/null
 
-echo 'action annotation tests: OK (5 cases)'
+# Older CLI binaries without `--markdown-output` still produce JSON reports and workflow annotations.
+older_cli="$tmp/gnr8-no-md-out"
+cat > "$older_cli" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "changes" && "${2:-}" == "--help" ]]; then
+  printf 'Usage: gnr8 changes [OPTIONS] --base <REF>\n  --markdown\n'
+  exit 0
+fi
+for arg in "$@"; do
+  if [[ "$arg" == "--markdown-output" ]]; then
+    echo "error: unexpected argument '--markdown-output'" >&2
+    exit 2
+  fi
+done
+if [[ "$1" == --json ]]; then
+  cat <<'JSON'
+{
+  "schema_version": 1,
+  "base": {"ref": "HEAD", "resolved": "0123456789012345678901234567890123456789"},
+  "summary": {
+    "breaking": 1,
+    "additive": 0,
+    "doc_only": 0,
+    "gating": 1
+  },
+  "changes": [{
+    "kind": "breaking",
+    "code": "operation.removed",
+    "operation": "DELETE /books/{id}",
+    "gating": true,
+    "message": "operation removed",
+    "file": "main.go",
+    "line": 12
+  }]
+}
+JSON
+else
+  printf 'Summary: 1 breaking changes detected.\n'
+fi
+exit 1
+SH
+chmod +x "$older_cli"
+: > "$tmp/older-output"
+: > "$tmp/older-summary"
+GNR8_BIN="$older_cli" BASE_REF=HEAD \
+  WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="$tmp" \
+  GITHUB_OUTPUT="$tmp/older-output" GITHUB_STEP_SUMMARY="$tmp/older-summary" \
+  GITHUB_JOB=test "$repo_root/scripts/run-action-changes.sh" > "$tmp/older-annotations"
+grep -F '::error file=' "$tmp/older-annotations" >/dev/null
+grep -F 'operation.removed' "$tmp/older-annotations" >/dev/null
+grep -Fx 'gating=true' "$tmp/older-output" >/dev/null
+
+echo 'action annotation tests: OK (7 cases)'

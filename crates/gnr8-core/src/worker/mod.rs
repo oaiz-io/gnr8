@@ -1023,6 +1023,17 @@ pub struct PipelineRun {
     pub plan: StagePlan,
 }
 
+/// One graph-only pipeline run plus how its worker was obtained.
+#[derive(Debug, Clone)]
+pub struct GraphPipelineRun {
+    /// The projected graph, diagnostics, and timings produced before target emission.
+    pub outcome: crate::pipeline::GraphOutcome,
+    /// How this run obtained the worker binary it ran.
+    pub worker_origin: WorkerOrigin,
+    /// The stage plan the run executed.
+    pub plan: StagePlan,
+}
+
 /// Run a complete generation for `project_root`: build/start the worker, run the plan, stop.
 ///
 /// # Errors
@@ -1065,6 +1076,35 @@ pub fn run_pipeline_with_options(
     outcome.timings.worker = worker_elapsed;
     outcome.timings.worker_shutdown = shutdown_start.elapsed();
     Ok(PipelineRun {
+        outcome,
+        worker_origin,
+        plan,
+    })
+}
+
+/// Run a project's pipeline through generation projection and comparison-identity validation,
+/// skipping target emission and post-processors (`gnr8 changes --graph-only`).
+///
+/// # Errors
+///
+/// Propagates workspace, build, protocol, stage, projection, and graph validation failures.
+pub fn run_graph_pipeline(
+    project_root: &std::path::Path,
+    policy: WorkerPolicy,
+    store: Option<&Store>,
+) -> Result<GraphPipelineRun, CoreError> {
+    let worker_start = Instant::now();
+    let mut session = WorkerSession::start(project_root, policy, store)?;
+    let worker_elapsed = worker_start.elapsed();
+    let plan = session.plan().clone();
+    let worker_origin = session.worker_origin();
+    let cx = Cx::new(project_root.to_path_buf());
+    let mut outcome = crate::pipeline::run_graph_only_terminal(&plan, &cx, &mut session, store)?;
+    let shutdown_start = Instant::now();
+    session.shutdown()?;
+    outcome.timings.worker = worker_elapsed;
+    outcome.timings.worker_shutdown = shutdown_start.elapsed();
+    Ok(GraphPipelineRun {
         outcome,
         worker_origin,
         plan,

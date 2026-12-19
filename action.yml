@@ -22,6 +22,10 @@ inputs:
     description: Extra arguments passed to `gnr8 check`.
     required: false
     default: ""
+  skip-check:
+    description: Skip `gnr8 check` (for workflows that already run drift checks independently and only want API change reporting).
+    required: false
+    default: "false"
   report-api-changes:
     description: Run gnr8 changes, publish reports, and gate on checked breaking changes.
     required: false
@@ -73,6 +77,10 @@ inputs:
     description: Go version passed to actions/setup-go.
     required: false
     default: "stable"
+  go-cache-dependency-path:
+    description: Optional newline-separated go.sum paths passed to actions/setup-go cache-dependency-path.
+    required: false
+    default: ""
   setup-python:
     description: Install Python before running gnr8 check.
     required: false
@@ -127,6 +135,7 @@ runs:
         INSTALL_METHOD: ${{ inputs.install-method }}
         REQUESTED_VERSION: ${{ inputs.version }}
         REPORT_API_CHANGES: ${{ inputs.report-api-changes }}
+        SKIP_CHECK: ${{ inputs.skip-check }}
         FAIL_ON_BREAKING: ${{ inputs.fail-on-breaking }}
         ANNOTATE_API_CHANGES: ${{ inputs.annotate-api-changes }}
         BASE_REF: ${{ inputs.base-ref }}
@@ -147,6 +156,7 @@ runs:
         }
 
         validate_boolean cache "$CACHE_ENABLED"
+        validate_boolean skip-check "$SKIP_CHECK"
         validate_boolean report-api-changes "$REPORT_API_CHANGES"
         validate_boolean fail-on-breaking "$FAIL_ON_BREAKING"
         validate_boolean annotate-api-changes "$ANNOTATE_API_CHANGES"
@@ -217,6 +227,7 @@ runs:
       with:
         go-version: ${{ inputs.go-version }}
         check-latest: true
+        cache-dependency-path: ${{ inputs.go-cache-dependency-path }}
 
     - name: Set up Python
       if: ${{ inputs.setup-python == 'true' }}
@@ -384,6 +395,7 @@ runs:
         fi
 
     - name: Run gnr8 check
+      if: ${{ inputs.skip-check != 'true' }}
       shell: bash
       env:
         WORKING_DIRECTORIES: ${{ inputs.working-directories }}

@@ -25,20 +25,25 @@ trap 'rm -rf "$tmp" "$repo_root/target/gnr8-action-changes-test"' EXIT
 fake="$tmp/gnr8"
 cat > "$fake" <<'SH'
 #!/usr/bin/env bash
+if [[ "${1:-}" == "changes" && "${2:-}" == "--help" ]]; then
+  printf 'Usage: gnr8 changes [OPTIONS] --base <REF>\n  --markdown-output <PATH>\n'
+  exit 0
+fi
 printf '%q ' "$@" >> "$FAKE_LOG"
 printf '\n' >> "$FAKE_LOG"
 if [[ -n "${FAIL_PROJECT:-}" && "$PWD" == "$FAIL_PROJECT" ]]; then exit 2; fi
-if [[ "${INVALID_JSON:-false}" == true && "$1" == --json ]]; then
-  printf '{}\n'
-  exit 1
-fi
-for arg in "$@"; do
-  if [[ "$arg" == "--markdown" ]]; then
-    if [[ "${OVERSIZED:-false}" == true ]]; then
-      python3 -c 'print("    " + "x" * (901 * 1024))'
-      exit 1
-    fi
-    cat <<'MARKDOWN'
+markdown_output=""
+args=("$@")
+for ((i=0; i<${#args[@]}; i++)); do
+  if [[ "${args[$i]}" == "--markdown-output" && $((i + 1)) -lt ${#args[@]} ]]; then
+    markdown_output="${args[$((i + 1))]}"
+  fi
+done
+if [[ -n "$markdown_output" ]]; then
+  if [[ "${OVERSIZED:-false}" == true ]]; then
+    python3 -c 'print("    " + "x" * (901 * 1024))' > "$markdown_output"
+  else
+    cat > "$markdown_output" <<'MARKDOWN'
 Base: <code>HEAD</code> → <code>0123456789012345678901234567890123456789</code>
 
 Exempt tags: <code>internal</code>
@@ -54,9 +59,12 @@ Breaking — protected surface (1)
         SDK operations: deleteBook (DELETE /books/{id}), listBooks (GET /books)
         Source: handlers/<books>.go:42
 MARKDOWN
-    exit 1
   fi
-done
+fi
+if [[ "${INVALID_JSON:-false}" == true && "$1" == --json ]]; then
+  printf '{}\n'
+  exit 1
+fi
 cat <<'JSON'
 {
   "schema_version": 1,
@@ -132,9 +140,10 @@ if grep -E '^## injected heading$|^```' "$summary" >/dev/null; then
   echo "report content escaped its indented code block" >&2
   exit 1
 fi
-# Both reports come from the CLI, each asked for exactly one format.
+# Both reports come from ONE CLI invocation: JSON on stdout and Markdown via --markdown-output.
+test "$(wc -l < "$log")" -eq 1
 grep -F -- '--json changes --base HEAD' "$log" >/dev/null
-grep -E -- '^changes --base HEAD .*--markdown $' "$log" >/dev/null
+grep -F -- '--markdown-output ' "$log" >/dev/null
 grep -F -- '--exempt-tag internal --exempt-tag internal' "$log" >/dev/null
 grep -F -- '--exempt-tag \#partner' "$log" >/dev/null
 grep -F -- '--exempt-tag \ partner\ APIs\ ' "$log" >/dev/null
@@ -350,7 +359,7 @@ inputs = action.split('\noutputs:\n', 1)[0].split('\ninputs:\n', 1)[1]
 outputs = action.split('\noutputs:\n', 1)[1].split('\nruns:\n', 1)[0]
 input_names = set(re.findall(r'^  ([a-z][a-z0-9-]*):$', inputs, re.M))
 output_names = set(re.findall(r'^  ([a-z][a-z0-9-]*):$', outputs, re.M))
-for name in ('fail-on-breaking', 'gate-operations'):
+for name in ('fail-on-breaking', 'gate-operations', 'skip-check', 'go-cache-dependency-path'):
     assert name in input_names
     assert f'| `{name}` |' in docs
 for name in ('breaking-changes', 'breaking-count', 'gating-count', 'report-artifact',
@@ -360,9 +369,82 @@ for name in ('breaking-changes', 'breaking-count', 'gating-count', 'report-artif
 fail_block = re.search(r'^  fail-on-breaking:\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)',
                        inputs, re.M | re.S).group(1)
 assert 'default: "true"' in fail_block
+skip_block = re.search(r'^  skip-check:\n(.*?)(?=^  [a-z][a-z0-9-]*:|\Z)',
+                       inputs, re.M | re.S).group(1)
+assert 'default: "false"' in skip_block
+check_step = action.split('    - name: Run gnr8 check\n', 1)[1].split('\n      shell:', 1)[0]
+assert "inputs.skip-check != 'true'" in check_step
 gate_step = action.split('    - name: Enforce API change gate\n', 1)[1]
 assert "inputs.fail-on-breaking == 'true'" in gate_step.split('\n      shell:', 1)[0]
 assert 'exit 1' in gate_step
 PYTHON
 
-echo "action changes tests: OK (14 cases)"
+# Earlier CLI binaries that do not expose `--markdown-output` in `changes --help` must still run
+# cleanly via two invocations (`--json` and `--markdown`) without ever receiving `--markdown-output`.
+fake_two_step="$tmp/gnr8-older"
+cat > "$fake_two_step" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "changes" && "${2:-}" == "--help" ]]; then
+  printf 'Usage: gnr8 changes [OPTIONS] --base <REF>\n  --markdown\n'
+  exit 0
+fi
+printf '%q ' "$@" >> "$FAKE_LOG"
+printf '\n' >> "$FAKE_LOG"
+for arg in "$@"; do
+  if [[ "$arg" == "--markdown-output" ]]; then
+    echo "error: unexpected argument '--markdown-output'" >&2
+    exit 2
+  fi
+done
+if [[ "$1" == --json ]]; then
+  cat <<'JSON'
+{
+  "schema_version": 1,
+  "base": {"ref": "HEAD", "resolved": "0123456789012345678901234567890123456789"},
+  "summary": {
+    "breaking": 1,
+    "additive": 0,
+    "doc_only": 0,
+    "gating": 1
+  },
+  "changes": [{
+    "kind": "breaking",
+    "code": "operation.removed",
+    "operation": "DELETE /books/{id}",
+    "gating": true,
+    "message": "operation removed",
+    "file": "handlers/books.go",
+    "line": 42
+  }]
+}
+JSON
+else
+  cat <<'MARKDOWN'
+Summary: 1 breaking changes detected; 1 protected-surface breaking changes.
+
+    BREAKING  DELETE /books/{id}  operation removed
+MARKDOWN
+fi
+exit 1
+SH
+chmod +x "$fake_two_step"
+
+older_output="$tmp/output-older"
+older_summary="$tmp/summary-older"
+older_log="$tmp/args-older"
+: > "$older_output"
+: > "$older_summary"
+: > "$older_log"
+GNR8_BIN="$fake_two_step" BASE_REF=HEAD \
+  WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="$tmp" \
+  GITHUB_OUTPUT="$older_output" GITHUB_STEP_SUMMARY="$older_summary" \
+  GITHUB_JOB=test FAKE_LOG="$older_log" "$runner" > "$tmp/older-stdout"
+test "$(wc -l < "$older_log")" -eq 2
+grep -F -- '--json changes --base HEAD' "$older_log" >/dev/null
+grep -F -- 'changes --base HEAD --markdown' "$older_log" >/dev/null
+assert_absent -F -- '--markdown-output' "$older_log"
+grep -Fx 'gating=true' "$older_output" >/dev/null
+grep -Fx 'breaking-count=1' "$older_output" >/dev/null
+grep -F 'BREAKING  DELETE /books/{id}  operation removed' "$older_summary" >/dev/null
+
+echo "action changes tests: OK (15 cases)"

@@ -133,13 +133,17 @@ fn toolchains_available() -> bool {
     probe("go", "version") && probe("gofmt", "-h") && probe("cargo", "--version")
 }
 
-/// Run `gnr8 <args...>` in `root`, sharing through a store inside the staging dir so the run never
-/// reads or writes the developer's own.
+fn shared_store() -> std::path::PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join("verify-e2e-store")
+}
+
+/// Run `gnr8 <args...>` in `root`, sharing through a per-binary store inside `CARGO_TARGET_TMPDIR`
+/// so tests stay hermetic while reusing warm worker and `gofmt` cache entries.
 fn run_gnr8_status(root: &Path, args: &[&str]) -> (i32, String, String) {
     let output = Command::new(GNR8_BIN)
         .args(args)
         .current_dir(root)
-        .env("GNR8_CACHE_STORE", root.join("gnr8-store"))
+        .env("GNR8_CACHE_STORE", shared_store())
         .output()
         .expect("spawn the gnr8 host binary");
     (
