@@ -40,13 +40,13 @@ summary_failed() {
   summary_stopped=true
 }
 
-# Run one report for $dir into $1 and hand back the gate status. Only 0 and 1 are gate answers; any
-# other status is a failed analysis and stops the whole step.
+# Run one report for $phys_dir into $1 and hand back the gate status. Only 0 and 1 are gate answers;
+# any other status is a failed analysis and stops the whole step.
 report() {
   local destination="$1"
   shift
   local status=0
-  (cd -P -- "$dir" && "$GNR8_BIN" "$@") > "$destination" 2> "$stderr" || status=$?
+  (cd -- "$phys_dir" && "$GNR8_BIN" "$@") > "$destination" 2> "$stderr" || status=$?
   if [[ -s "$stderr" ]]; then
     cat "$stderr" >&2
   fi
@@ -56,6 +56,8 @@ report() {
   fi
   return "$status"
 }
+
+workspace_root="$(pwd -P)"
 
 if [[ ! -d "$RUNNER_TEMP" ]]; then
   echo "gnr8 action: RUNNER_TEMP '$RUNNER_TEMP' does not exist" >&2
@@ -174,7 +176,22 @@ gating_count=0
 metadata_complete=true
 index=0
 for dir in "${dirs[@]}"; do
-  if ! (cd -P -- "$dir" && git rev-parse --verify --quiet --end-of-options "${BASE_REF}^{commit}" >/dev/null); then
+  if ! phys_dir="$(cd -P -- "$dir" && pwd -P)"; then
+    echo "gnr8 action: working directory is inaccessible: '$dir'" >&2
+    exit 2
+  fi
+  if [[ "$dir" != /* ]]; then
+    if [[ "$phys_dir" == "$workspace_root" ]]; then
+      annotation_dir="."
+    elif [[ "$phys_dir" == "$workspace_root/"* ]]; then
+      annotation_dir="${phys_dir#"$workspace_root/"}"
+    else
+      annotation_dir="$phys_dir"
+    fi
+  else
+    annotation_dir="$phys_dir"
+  fi
+  if ! (cd -- "$phys_dir" && git rev-parse --verify --quiet --end-of-options "${BASE_REF}^{commit}" >/dev/null); then
     echo "gnr8 action: base ref '$BASE_REF' is unavailable from '$dir'; checkout with fetch-depth: 0 and ensure the ref exists" >&2
     exit 2
   fi
@@ -266,11 +283,11 @@ for dir in "${dirs[@]}"; do
   if [[ "$annotate" == true ]]; then
     annotation_status=0
     if [[ "$fail_on_breaking" == true ]]; then
-      python3 "$script_dir/emit-action-annotations.py" "$json" "$dir" "$artifact_name" \
+      python3 "$script_dir/emit-action-annotations.py" "$json" "$annotation_dir" "$artifact_name" \
         || annotation_status=$?
     else
       python3 "$script_dir/emit-action-annotations.py" --advisory \
-        "$json" "$dir" "$artifact_name" || annotation_status=$?
+        "$json" "$annotation_dir" "$artifact_name" || annotation_status=$?
     fi
     if [[ "$annotation_status" -ne 0 ]]; then
       echo "::warning::gnr8 action: could not publish API change annotations; see the reports in the \"$artifact_name\" artifact. The API change gate is unchanged."

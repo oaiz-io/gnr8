@@ -205,139 +205,30 @@ fn classify_fd_alias(path: &Path) -> Option<FdAlias> {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LinuxFdInfo {
-    pos: u64,
-    flags: u64,
-}
-
-#[cfg(target_os = "linux")]
-impl LinuxFdInfo {
-    fn is_read_only(self) -> bool {
-        // O_ACCMODE is bits 0..2; O_RDONLY is 0 (`flags & 0o3 == 0`).
-        self.flags.trailing_zeros() >= 2
-    }
-
-    fn flags_match(self, other: Self) -> bool {
-        // Mask out O_CLOEXEC (0o2000000), which is per-fd rather than per-open-file-description.
-        const O_CLOEXEC: u64 = 0o2_000_000;
-        (self.flags & !O_CLOEXEC) == (other.flags & !O_CLOEXEC)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn read_linux_fdinfo(fdinfo_path: &str) -> Option<LinuxFdInfo> {
+fn linux_fd_is_read_only(fdinfo_path: &str) -> Option<bool> {
     let text = std::fs::read_to_string(fdinfo_path).ok()?;
-    let mut pos = None;
-    let mut flags = None;
     for line in text.lines() {
-        if let Some(val) = line.strip_prefix("pos:") {
-            pos = val.trim().parse::<u64>().ok();
-        } else if let Some(val) = line.strip_prefix("flags:") {
-            flags = u64::from_str_radix(val.trim(), 8).ok();
+        if let Some(val) = line.strip_prefix("flags:") {
+            let flags = u64::from_str_radix(val.trim(), 8).ok()?;
+            // O_ACCMODE is bits 0..2; O_RDONLY is 0 (`flags & 0o3 == 0`).
+            return Some(flags.trailing_zeros() >= 2);
         }
     }
-    Some(LinuxFdInfo {
-        pos: pos?,
-        flags: flags?,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn shares_open_file_description(
-    stdio_fd: std::os::fd::BorrowedFd<'_>,
-    stdio_fdinfo_path: &str,
-    target_fd_path: &str,
-    target_fdinfo_path: &str,
-    target_info: LinuxFdInfo,
-) -> bool {
-    use std::io::{Seek, SeekFrom};
-    use std::os::unix::fs::MetadataExt;
-
-    let Some(stdio_info) = read_linux_fdinfo(stdio_fdinfo_path) else {
-        return false;
-    };
-    if stdio_info.pos != target_info.pos || !stdio_info.flags_match(target_info) {
-        return false;
-    }
-    let Ok(target_meta) = std::fs::metadata(target_fd_path) else {
-        return false;
-    };
-    let Ok(owned) = stdio_fd.try_clone_to_owned() else {
-        return false;
-    };
-    let mut stdio_file = std::fs::File::from(owned);
-    let Ok(stdio_meta) = stdio_file.metadata() else {
-        return false;
-    };
-    if stdio_meta.dev() != target_meta.dev() || stdio_meta.ino() != target_meta.ino() {
-        return false;
-    }
-    if !stdio_meta.file_type().is_file() {
-        // Non-seekable files (pipes, FIFOs, char devices) have no per-description file offset, so
-        // matching `(dev, ino)` and access flags is sufficient.
-        return true;
-    }
-    // For seekable regular files, two independent opens can start at identical `(dev, ino, pos,
-    // flags)`. A zero-write seek probe immediately restored to `stdio_info.pos` proves whether the
-    // kernel shares the same open file description.
-    let probe_pos = if stdio_info.pos == 0 {
-        1
-    } else {
-        stdio_info.pos - 1
-    };
-    if stdio_file.seek(SeekFrom::Start(probe_pos)).is_err() {
-        return false;
-    }
-    let observed_moved =
-        read_linux_fdinfo(target_fdinfo_path).is_some_and(|after| after.pos == probe_pos);
-    let _ = stdio_file.seek(SeekFrom::Start(stdio_info.pos));
-    observed_moved
+    None
 }
 
 fn resolve_fd_alias(alias: FdAlias, original: &Path, label: &str) -> Result<DirectStream> {
     #[cfg(target_os = "linux")]
     {
-        use std::os::fd::AsFd;
-        let _ = std::io::stdout().flush();
-        let _ = std::io::stderr().flush();
-        let (fd_path, fdinfo_path) = match alias {
-            FdAlias::OwnFd(fd) => (
-                format!("/proc/self/fd/{fd}"),
-                format!("/proc/self/fdinfo/{fd}"),
-            ),
-            FdAlias::ForeignFd { pid, fd } => (
-                format!("/proc/{pid}/fd/{fd}"),
-                format!("/proc/{pid}/fdinfo/{fd}"),
-            ),
+        let fdinfo_path = match alias {
+            FdAlias::OwnFd(fd) => format!("/proc/self/fdinfo/{fd}"),
+            FdAlias::ForeignFd { pid, fd } => format!("/proc/{pid}/fdinfo/{fd}"),
         };
-        if let Some(info) = read_linux_fdinfo(&fdinfo_path) {
-            if info.is_read_only() {
-                bail!(
-                    "failed to open {label} at {}: file descriptor is not open for writing",
-                    original.display()
-                );
-            }
-            if !matches!(alias, FdAlias::OwnFd(0..=2)) {
-                if shares_open_file_description(
-                    std::io::stdout().as_fd(),
-                    "/proc/self/fdinfo/1",
-                    &fd_path,
-                    &fdinfo_path,
-                    info,
-                ) {
-                    return Ok(DirectStream::Stdout);
-                }
-                if shares_open_file_description(
-                    std::io::stderr().as_fd(),
-                    "/proc/self/fdinfo/2",
-                    &fd_path,
-                    &fdinfo_path,
-                    info,
-                ) {
-                    return Ok(DirectStream::Stderr);
-                }
-            }
+        if linux_fd_is_read_only(&fdinfo_path) == Some(true) {
+            bail!(
+                "failed to open {label} at {}: file descriptor is not open for writing",
+                original.display()
+            );
         }
     }
     let _ = (original, label);
@@ -596,6 +487,50 @@ fn check_distinct_resolved_destinations(
     Ok(())
 }
 
+#[cfg(unix)]
+fn check_distinct_from_stdout_with(
+    raw: &Path,
+    label: &str,
+    dest: &ResolvedDestination,
+    stdout_meta: Option<&std::fs::Metadata>,
+) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if dest.stream() == Some(DirectStream::Stdout) {
+        return Ok(());
+    }
+    let Some(out_meta) = stdout_meta.filter(|meta| meta.file_type().is_file()) else {
+        return Ok(());
+    };
+    if let Ok(dest_meta) = std::fs::metadata(dest.path()) {
+        if dest_meta.dev() == out_meta.dev() && dest_meta.ino() == out_meta.ino() {
+            bail!(
+                "{label} ({}) resolves to the same regular file as stdout; pass a distinct path \
+                 or use /dev/stdout",
+                raw.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn check_distinct_from_stdout(raw: &Path, label: &str, dest: &ResolvedDestination) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let stdout_meta = std::io::stdout()
+            .as_fd()
+            .try_clone_to_owned()
+            .ok()
+            .and_then(|fd| std::fs::File::from(fd).metadata().ok());
+        check_distinct_from_stdout_with(raw, label, dest, stdout_meta.as_ref())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (raw, label, dest);
+        Ok(())
+    }
+}
+
 fn check_distinct_report_outputs(
     markdown_output: Option<&Path>,
     json_output: Option<&Path>,
@@ -607,6 +542,12 @@ fn check_distinct_report_outputs(
     let js_resolved = json_output
         .map(|path| resolve_report_destination(path, "--json-output", cwd))
         .transpose()?;
+    if let (Some(md_raw), Some(md_res)) = (markdown_output, md_resolved.as_ref()) {
+        check_distinct_from_stdout(md_raw, "--markdown-output", md_res)?;
+    }
+    if let (Some(js_raw), Some(js_res)) = (json_output, js_resolved.as_ref()) {
+        check_distinct_from_stdout(js_raw, "--json-output", js_res)?;
+    }
     if let (Some(md_raw), Some(md_res), Some(js_raw), Some(js_res)) = (
         markdown_output,
         md_resolved.as_ref(),
@@ -1011,6 +952,7 @@ fn write_report_files(reports: &[(&Path, &str, &str)], cwd: &Path) -> Result<()>
         Vec::with_capacity(reports.len());
     for &(raw_path, label, contents) in reports {
         let dest = resolve_report_destination(raw_path, label, cwd)?;
+        check_distinct_from_stdout(raw_path, label, &dest)?;
         resolved_reports.push((raw_path, label, contents, dest));
     }
     if let [first, second] = resolved_reports.as_slice() {
@@ -1108,10 +1050,16 @@ where
 
 fn write_stdout_report(text: &str, label: &str) -> Result<()> {
     let _ = std::io::stdout().flush();
+    let report_label = format!("{label} report");
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
-        write_duplicated_stdio(std::io::stdout().as_fd(), Path::new("stdout"), label, text)
+        write_duplicated_stdio(
+            std::io::stdout().as_fd(),
+            Path::new("stdout"),
+            &report_label,
+            text,
+        )
     }
     #[cfg(not(unix))]
     {
@@ -1119,7 +1067,7 @@ fn write_stdout_report(text: &str, label: &str) -> Result<()> {
         stdout
             .write_all(text.as_bytes())
             .and_then(|()| stdout.flush())
-            .with_context(|| format!("failed to write {label} report to stdout"))
+            .with_context(|| format!("failed to write {report_label} to stdout"))
     }
 }
 
@@ -4141,62 +4089,61 @@ ModuleNotFoundError: No module named 'pydantic'"
                 "keep-sibling"
             );
 
-            // Shared open-file-description detection must accept a true duplicated descriptor and
-            // reject an independent open of the exact same regular file at the same offset/flags.
+            // Non-mutating stdout-conflict check must reject any non-`/dev/stdout` destination
+            // (regular file or secondary fd alias) that resolves to the same regular file as
+            // stdout, while permitting explicit `DirectStream::Stdout` and distinct files.
             {
-                use std::os::fd::AsFd;
-                let shared_path = root.join("shared-desc.log");
-                std::fs::write(&shared_path, "prior-shared\n").unwrap();
-                let fd_a = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&shared_path)
-                    .unwrap();
-                let fd_dup = fd_a.try_clone().unwrap();
-                let fd_indep = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(&shared_path)
-                    .unwrap();
-
-                let a_info_path = format!("/proc/self/fdinfo/{}", fd_a.as_raw_fd());
-                let dup_path = format!("/proc/self/fd/{}", fd_dup.as_raw_fd());
-                let dup_info_path = format!("/proc/self/fdinfo/{}", fd_dup.as_raw_fd());
-                let indep_path = format!("/proc/self/fd/{}", fd_indep.as_raw_fd());
-                let indep_info_path = format!("/proc/self/fdinfo/{}", fd_indep.as_raw_fd());
-
-                let dup_info = super::read_linux_fdinfo(&dup_info_path).unwrap();
-                let indep_info = super::read_linux_fdinfo(&indep_info_path).unwrap();
-                assert!(super::shares_open_file_description(
-                    fd_a.as_fd(),
-                    &a_info_path,
-                    &dup_path,
-                    &dup_info_path,
-                    dup_info,
-                ));
-                assert!(!super::shares_open_file_description(
-                    fd_a.as_fd(),
-                    &a_info_path,
-                    &indep_path,
-                    &indep_info_path,
-                    indep_info,
-                ));
-                assert_eq!(super::read_linux_fdinfo(&a_info_path).unwrap().pos, 0);
-                assert_eq!(super::read_linux_fdinfo(&indep_info_path).unwrap().pos, 0);
-
-                // Also test `resolve_fd_alias` directly against a real duplicate of stdout.
-                let stdout_dup = std::io::stdout().as_fd().try_clone_to_owned().unwrap();
-                let dup_num = u32::try_from(stdout_dup.as_raw_fd()).unwrap();
-                assert_eq!(
-                    super::resolve_fd_alias(
-                        super::FdAlias::OwnFd(dup_num),
-                        std::path::Path::new("/dev/fd/dup"),
-                        "--markdown-output",
-                    )
-                    .unwrap(),
-                    super::DirectStream::Stdout
+                let dual_path = root.join("dual-stdout-conflict.log");
+                std::fs::write(&dual_path, "prior\n").unwrap();
+                let dual_meta = std::fs::metadata(&dual_path).unwrap();
+                let regular_dest = super::ResolvedDestination::Regular(dual_path.clone());
+                let regular_err = super::check_distinct_from_stdout_with(
+                    dual_path.as_path(),
+                    "--markdown-output",
+                    &regular_dest,
+                    Some(&dual_meta),
+                )
+                .expect_err("regular file matching stdout must be rejected");
+                assert!(
+                    regular_err
+                        .to_string()
+                        .contains("same regular file as stdout"),
+                    "{regular_err:#}"
                 );
-                drop(stdout_dup);
+
+                let fd_file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&dual_path)
+                    .unwrap();
+                let fd_alias_path = PathBuf::from(format!("/proc/self/fd/{}", fd_file.as_raw_fd()));
+                let fd_dest = super::ResolvedDestination::Direct {
+                    path: fd_alias_path.clone(),
+                    stream: super::DirectStream::PathAppend,
+                };
+                let fd_err = super::check_distinct_from_stdout_with(
+                    fd_alias_path.as_path(),
+                    "--markdown-output",
+                    &fd_dest,
+                    Some(&dual_meta),
+                )
+                .expect_err("non-stdout fd alias targeting stdout's regular file must be rejected");
+                assert!(
+                    fd_err.to_string().contains("same regular file as stdout"),
+                    "{fd_err:#}"
+                );
+                drop(fd_file);
+
+                let explicit_stdout = super::ResolvedDestination::Direct {
+                    path: PathBuf::from("/dev/stdout"),
+                    stream: super::DirectStream::Stdout,
+                };
+                super::check_distinct_from_stdout_with(
+                    std::path::Path::new("/dev/stdout"),
+                    "--markdown-output",
+                    &explicit_stdout,
+                    Some(&dual_meta),
+                )
+                .expect("explicit /dev/stdout must remain allowed");
             }
 
             // `classify_fd_alias` recognizes foreign PIDs, `/task/<tid>/`, and embedded `/./`.

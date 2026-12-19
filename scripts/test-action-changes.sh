@@ -535,8 +535,9 @@ phys_log="$tmp/args-phys"
 test "$(wc -l < "$phys_log")" -eq 1
 grep -Fx 'gating=true' "$phys_out" >/dev/null
 
-# Working-directory traversal and base-ref verification must use physical resolution (`cd -P`) so
-# `symlink/../proj` checks the physical target rather than a logical sibling directory.
+# Working-directory traversal, base-ref verification, and annotation paths must all use physical
+# resolution (`cd -P`) so `symlink/../proj` checks and annotates the physical target rather than a
+# logical sibling decoy directory. Leaving the decoy without `.git` also pins the base-ref check.
 mkdir -p "$tmp/wd-actual/inner" "$tmp/wd-actual/proj" "$tmp/proj"
 (
   cd "$tmp/wd-actual/proj"
@@ -546,15 +547,6 @@ mkdir -p "$tmp/wd-actual/inner" "$tmp/wd-actual/proj" "$tmp/proj"
   touch README.md
   git add README.md
   git commit -qm real-proj
-)
-(
-  cd "$tmp/proj"
-  git init -q
-  git config user.email test@example.com
-  git config user.name test
-  touch README.md
-  git add README.md
-  git commit -qm decoy-proj
 )
 ln -s "$tmp/wd-actual/inner" "$tmp/wd-shim"
 wd_out="$tmp/output-wd-phys"
@@ -572,6 +564,8 @@ wd_log="$tmp/args-wd-phys"
 )
 test "$(wc -l < "$wd_log")" -eq 1
 grep -Fx 'gating=true' "$wd_out" >/dev/null
+grep -F 'file=wd-actual/proj/handlers/<books>.go,' "$tmp/wd-phys-stdout" >/dev/null
+assert_absent -F 'file=proj/handlers/' "$tmp/wd-phys-stdout"
 
 dir_bin_status=0
 GNR8_BIN="$tmp/rel-bin" BASE_REF=HEAD \
