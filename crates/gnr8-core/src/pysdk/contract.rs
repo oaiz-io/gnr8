@@ -16,14 +16,14 @@ use std::fmt::Write as _;
 
 use crate::graph::direction::{directions_of, schema_directions, SchemaDirections};
 use crate::graph::{ApiGraph, Operation, Type};
-use crate::sdk::emit_common::{CallInputs, Qualify};
+use crate::sdk::emit_common::{CallInputs, Qualify, SchemaLookup};
 use crate::sdk::model_style::PyModelStyle;
 
 use super::ERROR_TYPE;
 use crate::verify::{CaseOutcome, ContractCase, ContractTestPlan, DecodedField};
 use crate::CoreError;
 
-use super::callsite::{py_scalar, render_call};
+use super::callsite::{py_scalar, render_call_with_lookup};
 use super::emit::{defaults_to_unset, py_field_ident, py_string_literal};
 
 /// The file name the Python SDK's contract test is emitted at.
@@ -53,6 +53,7 @@ pub(crate) fn emit_contract_test(
     let mut models: BTreeSet<String> = BTreeSet::new();
     let mut cases = String::new();
     let mut emitted = CaseContext {
+        lookup: SchemaLookup::new(graph),
         directions: schema_directions(graph),
         uses_unset: false,
     };
@@ -90,8 +91,9 @@ fn operation<'graph>(
         })
 }
 
-/// What the cases share: the graph's schema directions, and whether an assertion reads `UNSET`.
+/// What the cases share: the graph's schema index, directions, and whether an assertion reads `UNSET`.
 struct CaseContext<'g> {
+    lookup: SchemaLookup<'g>,
     directions: BTreeMap<&'g str, SchemaDirections>,
     uses_unset: bool,
 }
@@ -211,8 +213,9 @@ fn emit_case(
     models: &mut BTreeSet<String>,
     emitted: &mut CaseContext<'_>,
 ) -> Result<String, CoreError> {
-    let site = render_call(
+    let site = render_call_with_lookup(
         graph,
+        &emitted.lookup,
         op,
         &CallInputs {
             params: &case.params,
@@ -242,7 +245,7 @@ fn emit_case(
             writeln!(out, "        result = {call}").map_err(sink)?;
             emit_wire_assertions(&mut out, case)?;
             if let Some(field) = field {
-                emit_field_assertion(&mut out, graph, case, field, model_style, emitted)?;
+                emit_field_assertion(&mut out, case, field, model_style, emitted)?;
             } else {
                 writeln!(out, "        del result").map_err(sink)?;
             }
@@ -301,7 +304,6 @@ fn emit_wire_assertions(out: &mut String, case: &ContractCase) -> Result<(), Cor
 
 fn emit_field_assertion(
     out: &mut String,
-    graph: &ApiGraph,
     case: &ContractCase,
     field: &DecodedField,
     model_style: PyModelStyle,
@@ -314,7 +316,7 @@ fn emit_field_assertion(
         return Ok(());
     };
     let Some((ident, unset)) = py_model_field(
-        graph,
+        &emitted.lookup,
         model,
         &field.json_name,
         model_style,
@@ -356,13 +358,13 @@ fn emit_field_assertion(
 /// The Python attribute of one model field, and whether it defaults to `UNSET` ([`defaults_to_unset`],
 /// dataclass style only).
 fn py_model_field(
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     model: &str,
     json_name: &str,
     model_style: PyModelStyle,
     directions: &BTreeMap<&str, SchemaDirections>,
 ) -> Result<Option<(String, bool)>, CoreError> {
-    let Some(schema) = graph.schemas.iter().find(|schema| schema.name == model) else {
+    let Some(schema) = lookup.by_name(model) else {
         return Ok(None);
     };
     let Type::Object(fields) = &schema.body else {

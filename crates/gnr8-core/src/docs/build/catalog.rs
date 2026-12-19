@@ -1,6 +1,6 @@
 //! The API-wide facts: the API itself, its groups, the error catalog and authentication.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::docs::identity::error_type;
 use crate::docs::markdown::escape::one_line;
@@ -10,7 +10,7 @@ use crate::docs::model::{
 };
 use crate::graph::ApiGraph;
 use crate::sdk::builtins::SiblingSdk;
-use crate::sdk::emit_common::{declared_auth_schemes, operation_auth_alternatives};
+use crate::sdk::emit_common::{declared_auth_schemes, operation_auth_alternatives, SchemaLookup};
 use crate::sdk::model::SdkErrorPlan;
 use crate::verify::ContractTestLanguage;
 use crate::CoreError;
@@ -50,16 +50,21 @@ pub(super) fn groups(graph: &ApiGraph, nav: &Nav<'_>) -> (Vec<GroupDoc>, Vec<usi
             None => ungrouped.push(index),
         }
     }
+    let mut group_summaries: HashMap<&str, &str> = HashMap::with_capacity(graph.group_docs.len());
+    for docs in &graph.group_docs {
+        group_summaries
+            .entry(docs.name.as_str())
+            .or_insert(docs.summary.as_str());
+    }
     let groups = grouped
         .into_iter()
         .filter_map(|(name, members)| {
             let page = nav.groups.get(name)?.clone();
-            let summary = graph
-                .group_docs
-                .iter()
-                .find(|docs| docs.name == name)
-                .map(|docs| docs.summary.clone())
-                .filter(|summary| !summary.trim().is_empty());
+            let summary = group_summaries
+                .get(name)
+                .copied()
+                .filter(|summary| !summary.trim().is_empty())
+                .map(str::to_string);
             Some(GroupDoc {
                 name: name.to_string(),
                 summary,
@@ -75,7 +80,7 @@ pub(super) fn groups(graph: &ApiGraph, nav: &Nav<'_>) -> (Vec<GroupDoc>, Vec<usi
 /// It is the SDK model's own error plan, so the page lists exactly the error responses every
 /// generated client models.
 pub(super) fn error_catalog(
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     nav: &Nav<'_>,
     plan: &SdkErrorPlan,
     sdks: &[(SiblingSdk<'_>, SdkDoc)],
@@ -93,13 +98,9 @@ pub(super) fn error_catalog(
     for ((status, schema), operations) in rows {
         let body = match schema {
             Some(name) => {
-                let schema = graph
-                    .schemas
-                    .iter()
-                    .find(|schema| schema.name == name)
-                    .ok_or_else(|| CoreError::DocsGen {
-                        message: format!("StaticDocs error catalog names unknown schema '{name}'"),
-                    })?;
+                let schema = lookup.by_name(name).ok_or_else(|| CoreError::DocsGen {
+                    message: format!("StaticDocs error catalog names unknown schema '{name}'"),
+                })?;
                 let (page, _) = nav.schema(&schema.id)?;
                 Inline::link(page, Inline::code(name))
             }
@@ -111,10 +112,8 @@ pub(super) fn error_catalog(
                 nav.operation(operation_id)?,
                 Inline::code(operation_id),
             )];
-            let description = graph
-                .operation_docs
-                .iter()
-                .find(|policy| policy.operation_id == operation_id)
+            let description = lookup
+                .docs_policy(operation_id)
                 .and_then(|policy| {
                     policy
                         .responses

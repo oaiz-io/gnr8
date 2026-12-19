@@ -6,9 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::graph::{ApiGraph, PaginationMode, PaginationTermination, RuntimeHookKind, Type};
-use crate::sdk::emit_common::{
-    api_key_credential_names, api_key_header_names, request_body_models_of,
-};
+use crate::sdk::emit_common::{api_key_credential_names, api_key_header_names, SchemaLookup};
 use crate::sdk::layout::SdkFileLayout;
 use crate::CoreError;
 
@@ -335,6 +333,7 @@ impl SdkModel {
         let mut error_responses = Vec::new();
         let mut operation_docs = Vec::with_capacity(graph.operations.len());
         let effective_tags = crate::graph::EffectiveOperationTags::new(graph);
+        let lookup = SchemaLookup::new(graph);
         for op in &graph.operations {
             let service = op.group.clone().unwrap_or_else(|| "default".to_string());
             services
@@ -344,9 +343,10 @@ impl SdkModel {
             let request_schema = op
                 .request_body
                 .as_ref()
-                .map(|body| schema_name_by_ref(graph, &body.ref_id))
+                .map(|body| schema_name_by_ref(&lookup, &body.ref_id))
                 .transpose()?;
-            let request_bodies = request_body_models_of(op, graph)?
+            let request_bodies = lookup
+                .request_body_models_of(op, graph)?
                 .into_iter()
                 .map(|body| SdkRequestBody {
                     content_type: body.content_type,
@@ -359,14 +359,15 @@ impl SdkModel {
                 .iter()
                 .filter_map(|response| {
                     response.body.as_ref().map(|body| {
-                        schema_name_by_ref(graph, &body.ref_id).map(|name| (response.status, name))
+                        schema_name_by_ref(&lookup, &body.ref_id)
+                            .map(|name| (response.status, name))
                     })
                 })
                 .collect::<Result<Vec<_>, CoreError>>()?;
             let responses = op
                 .responses
                 .iter()
-                .map(|response| response_model(graph, response))
+                .map(|response| response_model(&lookup, response))
                 .collect::<Result<Vec<_>, CoreError>>()?;
             let (success_responses, op_error_responses): (Vec<_>, Vec<_>) = responses
                 .into_iter()
@@ -379,10 +380,7 @@ impl SdkModel {
                     content_types: response.content_types.clone(),
                 });
             }
-            let docs_policy = graph
-                .operation_docs
-                .iter()
-                .find(|policy| policy.operation_id == op.id);
+            let docs_policy = lookup.docs_policy(&op.id);
             let tags = effective_tags.resolve(op).to_vec();
             operation_docs.push(SdkOperationDocs {
                 operation_id: op.id.clone(),
@@ -408,8 +406,8 @@ impl SdkModel {
                 response_schemas,
                 success_responses,
                 error_responses: op_error_responses,
-                runtime: operation_runtime(graph, &op.id),
-                pagination: operation_pagination(graph, &op.id),
+                runtime: operation_runtime(&lookup, &op.id),
+                pagination: operation_pagination(&lookup, &op.id),
             });
         }
         let schema_docs = graph
@@ -488,28 +486,22 @@ fn effective_retry_statuses(graph: &ApiGraph) -> Vec<u16> {
     statuses
 }
 
-fn operation_runtime(graph: &ApiGraph, operation_id: &str) -> SdkOperationRuntime {
-    graph
-        .operation_runtime
-        .iter()
-        .find(|policy| policy.operation_id == operation_id)
-        .map_or(
-            SdkOperationRuntime {
-                idempotent: false,
-                idempotency_key_header: None,
-            },
-            |policy| SdkOperationRuntime {
-                idempotent: policy.idempotent,
-                idempotency_key_header: policy.idempotency_key_header.clone(),
-            },
-        )
+fn operation_runtime(lookup: &SchemaLookup<'_>, operation_id: &str) -> SdkOperationRuntime {
+    lookup.runtime_policy(operation_id).map_or(
+        SdkOperationRuntime {
+            idempotent: false,
+            idempotency_key_header: None,
+        },
+        |policy| SdkOperationRuntime {
+            idempotent: policy.idempotent,
+            idempotency_key_header: policy.idempotency_key_header.clone(),
+        },
+    )
 }
 
-fn operation_pagination(graph: &ApiGraph, operation_id: &str) -> Option<SdkPagination> {
-    graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == operation_id)
+fn operation_pagination(lookup: &SchemaLookup<'_>, operation_id: &str) -> Option<SdkPagination> {
+    lookup
+        .pagination_policy(operation_id)
         .map(|policy| SdkPagination {
             mode: policy.mode,
             items_field: policy.items_field.clone(),
@@ -524,13 +516,13 @@ fn operation_pagination(graph: &ApiGraph, operation_id: &str) -> Option<SdkPagin
 }
 
 fn response_model(
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     response: &crate::graph::Response,
 ) -> Result<SdkResponse, CoreError> {
     let body_schema = response
         .body
         .as_ref()
-        .map(|body| schema_name_by_ref(graph, &body.ref_id))
+        .map(|body| schema_name_by_ref(lookup, &body.ref_id))
         .transpose()?;
     let content_types = if response.content_types.is_empty() {
         response.content_type.clone().into_iter().collect()
@@ -566,11 +558,9 @@ fn api_key_query_names(graph: &ApiGraph) -> Result<Vec<String>, CoreError> {
     Ok(queries)
 }
 
-fn schema_name_by_ref(graph: &ApiGraph, ref_id: &str) -> Result<String, CoreError> {
-    graph
-        .schemas
-        .iter()
-        .find(|schema| schema.id == ref_id)
+fn schema_name_by_ref(lookup: &SchemaLookup<'_>, ref_id: &str) -> Result<String, CoreError> {
+    lookup
+        .by_id(ref_id)
         .map(|schema| schema.name.clone())
         .ok_or_else(|| CoreError::SdkGen {
             message: format!("dangling $ref '{ref_id}' is not among graph.schemas"),

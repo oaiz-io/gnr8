@@ -98,6 +98,7 @@ pub fn generate_with_layout(
 /// The projection belongs to the entry point rather than to this function: every caller is one
 /// ([`generate_with_layout`] above, and the `GoSdk` target, which needs the same projected graph for
 /// its docs), so doing it here as well would walk the graph a second time for one bundle.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn generate_files_with_layout(
     graph: &ApiGraph,
     package: &str,
@@ -129,21 +130,35 @@ pub(crate) fn generate_files_with_layout(
     ));
     files.push(raw_go_file("errors.go", emit::emit_errors(package)));
     let ops: Vec<&Operation> = graph.operations.iter().collect();
+    let lookup = crate::sdk::emit_common::SchemaLookup::new(graph);
+    // One walk for the whole bundle: the positions a schema is reached from are a property of the
+    // graph, not of the file it lands in, and pagination helpers share the same map.
+    let directions = schema_directions(graph);
     if layout.is_split() {
-        if let Some(raw) = emit::emit_shared_request_helpers(graph, package, &ops)? {
+        if let Some(raw) = emit::emit_shared_request_helpers(graph, &lookup, package, &ops)? {
             files.push(raw_go_file("wire_helpers.go", raw));
         }
         match layout.operation_split() {
             OperationFileSplit::Compact => {
                 files.push(raw_go_file(
                     "operations.go",
-                    emit::emit_operations_without_facades(graph, package, base_path, &ops, false)?,
+                    emit::emit_operations_without_facades_with_lookup(
+                        graph,
+                        &lookup,
+                        &directions,
+                        package,
+                        base_path,
+                        &ops,
+                        false,
+                    )?,
                 ));
             }
             OperationFileSplit::PerEndpoint => {
                 for op in &ops {
-                    let raw = emit::emit_operations_without_facades(
+                    let raw = emit::emit_operations_without_facades_with_lookup(
                         graph,
+                        &lookup,
+                        &directions,
                         package,
                         base_path,
                         &[*op],
@@ -156,8 +171,14 @@ pub(crate) fn generate_files_with_layout(
             }
             OperationFileSplit::PerTag => {
                 for (group, group_ops) in operation_groups(&ops) {
-                    let raw = emit::emit_operations_without_facades(
-                        graph, package, base_path, &group_ops, false,
+                    let raw = emit::emit_operations_without_facades_with_lookup(
+                        graph,
+                        &lookup,
+                        &directions,
+                        package,
+                        base_path,
+                        &group_ops,
+                        false,
                     )?;
                     let name = operation_group_file_name(
                         layout,
@@ -171,15 +192,12 @@ pub(crate) fn generate_files_with_layout(
         if let Some(raw) = emit::emit_facades(graph, package, &ops)? {
             files.push(raw_go_file("facades.go", raw));
         }
-        // One walk for the whole bundle: the positions a schema is reached from are a property of the
-        // graph, not of the file it lands in.
-        let directions = schema_directions(graph);
         // Each model file is a pure function of the frozen graph and its own schema, and on a large
         // SDK rendering them is the bulk of generation. `map_ordered` fills the result by index, so
         // the sequence — and the bytes — do not depend on how many cores rendered it.
         files.extend(crate::parallel::map_ordered(&graph.schemas, |schema| {
-            let raw = emit::emit_model_schema(
-                graph,
+            let raw = emit::emit_model_schema_with_lookup(
+                &lookup,
                 package,
                 schema,
                 directions_of(&directions, &schema.id),
@@ -195,11 +213,21 @@ pub(crate) fn generate_files_with_layout(
         // All operations go into a single generic `operations.go` resource surface. Tags were an
         // annotation fact and have been removed (AGENTS.md rules 1 & 3), so there is no per-tag grouping;
         // the file name is generic (not the package/fixture name) so it never overfits to one service.
-        let raw = emit::emit_operations(graph, package, base_path, &ops)?;
+        let raw = emit::emit_operations_with_lookup(
+            graph,
+            &lookup,
+            &directions,
+            package,
+            base_path,
+            &ops,
+        )?;
         files.push(raw_go_file("operations.go", raw));
 
         // Trailing models.go.
-        files.push(raw_go_file("models.go", emit::emit_models(graph, package)?));
+        files.push(raw_go_file(
+            "models.go",
+            emit::emit_models_with_lookup(graph, &lookup, &directions, package)?,
+        ));
     }
 
     check_unique_file_names(&files, "Go SDK")?;

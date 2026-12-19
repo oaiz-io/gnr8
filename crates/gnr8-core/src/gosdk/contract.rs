@@ -10,17 +10,19 @@
 //! the call shape in the test cannot drift from the method it calls. The call itself is rendered by
 //! [`super::callsite`], the renderer docs code samples share.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::graph::direction::{directions_of, schema_directions};
+use crate::graph::direction::{directions_of, schema_directions, SchemaDirections};
 use crate::graph::{ApiGraph, Operation, Type};
-use crate::sdk::emit_common::{quoted_string_literal, CallInputs, Qualify};
+use crate::sdk::emit_common::{quoted_string_literal, CallInputs, Qualify, SchemaLookup};
 use crate::verify::{CaseOutcome, ContractCase, ContractTestPlan, DecodedField};
 use crate::CoreError;
 
-use super::callsite::{go_scalar, render_call, TIME_IMPORT};
+use super::callsite::{go_scalar, render_call_with_lookup, TIME_IMPORT};
 use super::emit::{
-    exported, go_field_emissions, go_pointer_depth, go_struct_field_type, operation_method_name,
+    exported, go_field_emissions, go_pointer_depth, go_struct_field_type_lookup,
+    operation_method_name,
 };
 use super::ERROR_TYPE;
 
@@ -49,13 +51,22 @@ pub(crate) fn emit_contract_test(
         return Ok(None);
     }
 
+    let lookup = SchemaLookup::new(graph);
+    let directions = schema_directions(graph);
     let mut body = String::new();
     let mut needs_time = false;
     let mut cases = String::new();
     for case in &plan.cases {
         let op = operation(graph, &case.operation_id)?;
         cases.push('\n');
-        cases.push_str(&emit_case(graph, op, case, &mut needs_time)?);
+        cases.push_str(&emit_case(
+            graph,
+            &lookup,
+            &directions,
+            op,
+            case,
+            &mut needs_time,
+        )?);
     }
 
     writeln!(body, "package {package}").map_err(sink)?;
@@ -233,13 +244,17 @@ func contractTime(value string) time.Time {
 
 fn emit_case(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
     op: &Operation,
     case: &ContractCase,
     needs_time: &mut bool,
 ) -> Result<String, CoreError> {
     let method_name = operation_method_name(op);
-    let site = render_call(
+    let site = render_call_with_lookup(
         graph,
+        lookup,
+        directions,
         op,
         &CallInputs {
             params: &case.params,
@@ -268,7 +283,7 @@ fn emit_case(
             writeln!(out, "_ = out").map_err(sink)?;
             emit_wire_assertions(&mut out, case)?;
             if let Some(field) = field {
-                emit_field_assertion(&mut out, graph, case, field)?;
+                emit_field_assertion(&mut out, lookup, directions, case, field)?;
             }
         }
         CaseOutcome::TypedError { status } => {
@@ -320,7 +335,8 @@ fn emit_wire_assertions(out: &mut String, case: &ContractCase) -> Result<(), Cor
 
 fn emit_field_assertion(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
     case: &ContractCase,
     field: &DecodedField,
 ) -> Result<(), CoreError> {
@@ -330,7 +346,8 @@ fn emit_field_assertion(
     else {
         return Ok(());
     };
-    let Some((go_name, depth)) = go_model_field(graph, model, &field.json_name)? else {
+    let Some((go_name, depth)) = go_model_field(lookup, directions, model, &field.json_name)?
+    else {
         return Ok(());
     };
     match &field.value {
@@ -367,24 +384,25 @@ fn emit_field_assertion(
 
 /// The Go field name and pointer depth for one decoded model field.
 fn go_model_field(
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    all_directions: &BTreeMap<&str, SchemaDirections>,
     model: &str,
     json_name: &str,
 ) -> Result<Option<(String, usize)>, CoreError> {
-    let Some(schema) = graph.schemas.iter().find(|schema| schema.name == model) else {
+    let Some(schema) = lookup.by_name(model) else {
         return Ok(None);
     };
     let Type::Object(fields) = &schema.body else {
         return Ok(None);
     };
-    let directions = directions_of(&schema_directions(graph), &schema.id);
+    let directions = directions_of(all_directions, &schema.id);
     for emission in go_field_emissions(fields)? {
         if emission.field.json_name != json_name {
             continue;
         }
-        let depth = go_pointer_depth(&go_struct_field_type(
+        let depth = go_pointer_depth(&go_struct_field_type_lookup(
             emission.field,
-            graph,
+            lookup,
             false,
             directions,
         )?);

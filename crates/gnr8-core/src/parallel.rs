@@ -18,6 +18,10 @@
 
 use crate::CoreError;
 
+/// Worker stack size matching the typical 8 MiB main-thread stack so parallel generation never
+/// fails with a stack overflow on deeply nested inputs that succeed sequentially.
+const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+
 /// Below this many items the work is smaller than the cost of handing it out.
 const MIN_PARALLEL_ITEMS: usize = 64;
 
@@ -88,29 +92,40 @@ where
             .chunks(span)
             .enumerate()
             .map(|(index, chunk)| {
-                scope.spawn(move || {
-                    let mut rendered = Vec::with_capacity(chunk.len());
-                    for (offset, item) in chunk.iter().enumerate() {
-                        match render(item) {
-                            Ok(value) => rendered.push(value),
-                            Err(err) => return Err((index * span + offset, err)),
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_SIZE)
+                    .spawn_scoped(scope, move || {
+                        let mut rendered = Vec::with_capacity(chunk.len());
+                        for (offset, item) in chunk.iter().enumerate() {
+                            match render(item) {
+                                Ok(value) => rendered.push(value),
+                                Err(err) => return Err((index * span + offset, err)),
+                            }
                         }
-                    }
-                    Ok(rendered)
-                })
+                        Ok(rendered)
+                    })
+                    .map_err(|err| {
+                        (
+                            usize::MAX,
+                            CoreError::SdkGen {
+                                message: format!("failed to spawn generation worker thread: {err}"),
+                            },
+                        )
+                    })
             })
             .collect();
         handles
             .into_iter()
-            .map(|handle| {
-                handle.join().unwrap_or_else(|_| {
+            .map(|handle| match handle {
+                Ok(handle) => handle.join().unwrap_or_else(|_| {
                     Err((
                         usize::MAX,
                         CoreError::SdkGen {
                             message: "a generation worker thread stopped unexpectedly".to_string(),
                         },
                     ))
-                })
+                }),
+                Err(err) => Err(err),
             })
             .collect()
     });
@@ -161,14 +176,25 @@ where
     T: Send + 'scope,
 {
     Started {
-        running: tasks.into_iter().map(|task| scope.spawn(task)).collect(),
+        running: tasks
+            .into_iter()
+            .map(|task| {
+                std::thread::Builder::new()
+                    .stack_size(WORKER_STACK_SIZE)
+                    .spawn_scoped(scope, task)
+                    .map_err(|err| CoreError::SdkGen {
+                        message: format!("failed to spawn generation worker thread: {err}"),
+                    })
+            })
+            .collect(),
     }
 }
 
 /// Tasks handed to [`run_ahead`], taken back in the order they were given.
 pub(crate) struct Started<'scope, T> {
-    running:
-        std::collections::VecDeque<std::thread::ScopedJoinHandle<'scope, Result<T, CoreError>>>,
+    running: std::collections::VecDeque<
+        Result<std::thread::ScopedJoinHandle<'scope, Result<T, CoreError>>, CoreError>,
+    >,
 }
 
 impl<T> Started<'_, T> {
@@ -176,14 +202,15 @@ impl<T> Started<'_, T> {
     ///
     /// # Errors
     ///
-    /// Returns the task's own failure, or [`CoreError::SdkGen`] if it panicked or if more results
-    /// were asked for than tasks were given.
+    /// Returns the task's own failure, or [`CoreError::SdkGen`] if spawning failed, if it panicked,
+    /// or if more results were asked for than tasks were given.
     pub(crate) fn next(&mut self) -> Result<T, CoreError> {
         let Some(handle) = self.running.pop_front() else {
             return Err(CoreError::SdkGen {
                 message: "asked for the result of a computation that was never started".to_string(),
             });
         };
+        let handle = handle?;
         handle.join().unwrap_or_else(|_| {
             Err(CoreError::SdkGen {
                 message: "a generation worker thread stopped unexpectedly".to_string(),
@@ -211,14 +238,21 @@ where
     TR: Send,
 {
     let (left, right) = std::thread::scope(|scope| {
-        let handle = scope.spawn(right);
+        let handle = std::thread::Builder::new()
+            .stack_size(WORKER_STACK_SIZE)
+            .spawn_scoped(scope, right);
         let left = left();
-        (left, handle.join())
-    });
-    let right = right.unwrap_or_else(|_| {
-        Err(CoreError::SdkGen {
-            message: "a worker thread stopped unexpectedly".to_string(),
-        })
+        let right = match handle {
+            Ok(handle) => handle.join().unwrap_or_else(|_| {
+                Err(CoreError::SdkGen {
+                    message: "a worker thread stopped unexpectedly".to_string(),
+                })
+            }),
+            Err(err) => Err(CoreError::SdkGen {
+                message: format!("failed to spawn worker thread: {err}"),
+            }),
+        };
+        (left, right)
     });
     Ok((left?, right?))
 }

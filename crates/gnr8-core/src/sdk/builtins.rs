@@ -25,7 +25,7 @@ use gnr8::sdk::{
 
 use crate::analyze::facts::LiteralValue;
 use crate::analyze::helper::ExtractorIdentity;
-use crate::graph::exclusion::{target_view, Models};
+use crate::graph::exclusion::{target_view, unreached_schema_ids, Models};
 use crate::graph::{
     ApiGraph, DiagnosticCategory, Field, MediaExample, OperationDocsPolicy, OperationRuntimePolicy,
     PaginationMode, PaginationPolicy, Response, ResponseDocsPolicy, RuntimeHookKind, Schema,
@@ -43,7 +43,7 @@ use crate::verify::{
     CliHelpSuite, CliHelpTarget, ContractTestLanguage, ContractTestSuite, GoVerificationModule,
 };
 use crate::CoreError;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -206,6 +206,32 @@ impl<'a> SiblingSdk<'a> {
         }
     }
 
+    fn models(&self) -> Result<Models<'_>, CoreError> {
+        let (roots, all_models, registered) = match self {
+            Self::Go(t) => (&t.model_roots, t.all_models, t.registered_schema_roots),
+            Self::Python(t) => (&t.model_roots, t.all_models, t.registered_schema_roots),
+            Self::TypeScript(t) => (&t.model_roots, t.all_models, t.registered_schema_roots),
+        };
+        match (all_models, roots.as_slice(), registered) {
+            (false, roots, registered) => Ok(Models::Reached { roots, registered }),
+            (true, [], true) => Ok(Models::All),
+            (true, [root, ..], _) => Err(CoreError::Config {
+                message: format!(
+                    "{} emits every model with `all_models()`, so its model root {root:?} \
+                     has no effect; remove one of them",
+                    self.label()
+                ),
+            }),
+            (true, [], false) => Err(CoreError::Config {
+                message: format!(
+                    "{} emits every model with `all_models()`, so \
+                     `without_registered_schema_roots()` has no effect; remove one of them",
+                    self.label()
+                ),
+            }),
+        }
+    }
+
     /// The graph this SDK reads: the operations it emits and the models they reach, together with
     /// the model roots it declares and, unless it opts out, the registered non-HTTP schemas, or
     /// every model with `all_models`.
@@ -219,34 +245,7 @@ impl<'a> SiblingSdk<'a> {
         &self,
         ir: &'g ApiGraph,
     ) -> Result<std::borrow::Cow<'g, ApiGraph>, CoreError> {
-        let (roots, all_models, registered) = match self {
-            Self::Go(t) => (&t.model_roots, t.all_models, t.registered_schema_roots),
-            Self::Python(t) => (&t.model_roots, t.all_models, t.registered_schema_roots),
-            Self::TypeScript(t) => (&t.model_roots, t.all_models, t.registered_schema_roots),
-        };
-        let models = match (all_models, roots.as_slice(), registered) {
-            (false, roots, registered) => Models::Reached { roots, registered },
-            (true, [], true) => Models::All,
-            (true, [root, ..], _) => {
-                return Err(CoreError::Config {
-                    message: format!(
-                        "{} emits every model with `all_models()`, so its model root {root:?} \
-                         has no effect; remove one of them",
-                        self.label()
-                    ),
-                })
-            }
-            (true, [], false) => {
-                return Err(CoreError::Config {
-                    message: format!(
-                        "{} emits every model with `all_models()`, so \
-                         `without_registered_schema_roots()` has no effect; remove one of them",
-                        self.label()
-                    ),
-                })
-            }
-        };
-        target_view(ir, self.excluded_operations(), models, self.label())
+        target_view(ir, self.excluded_operations(), self.models()?, self.label())
     }
 
     /// The schemas this SDK leaves out only because its operations and model roots do not reach
@@ -256,19 +255,7 @@ impl<'a> SiblingSdk<'a> {
     ///
     /// Returns the same configuration errors as [`Self::view`].
     pub fn unreached_models(&self, ir: &ApiGraph) -> Result<Vec<String>, CoreError> {
-        let kept: BTreeSet<String> = self
-            .view(ir)?
-            .schemas
-            .iter()
-            .map(|schema| schema.id.clone())
-            .collect();
-        let every = target_view(ir, self.excluded_operations(), Models::All, self.label())?;
-        Ok(every
-            .schemas
-            .iter()
-            .map(|schema| schema.id.clone())
-            .filter(|id| !kept.contains(id))
-            .collect())
+        unreached_schema_ids(ir, self.excluded_operations(), self.models()?, self.label())
     }
 }
 
@@ -1223,6 +1210,170 @@ impl TransformExec for SetSchemaFieldType {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum IndexMatch {
+    One(usize),
+    Many(usize),
+}
+
+impl IndexMatch {
+    fn insert(map: &mut HashMap<String, Self>, key: String, index: usize) {
+        map.entry(key)
+            .and_modify(|existing| {
+                *existing = match *existing {
+                    Self::One(_) => Self::Many(2),
+                    Self::Many(count) => Self::Many(count + 1),
+                };
+            })
+            .or_insert(Self::One(index));
+    }
+
+    fn insert_pair(map: &mut HashMap<(String, String), Self>, key: (String, String), index: usize) {
+        map.entry(key)
+            .and_modify(|existing| {
+                *existing = match *existing {
+                    Self::One(_) => Self::Many(2),
+                    Self::Many(count) => Self::Many(count + 1),
+                };
+            })
+            .or_insert(Self::One(index));
+    }
+}
+
+/// Pre-indexed lookup tables for [`ApiOverrides::apply`].
+///
+/// `ApiOverrides` never adds, removes, or renames schemas or operations, so indexing them once
+/// avoids O(overrides * schemas) and O(overrides * operations) scans while preserving exact
+/// ambiguity detection and ID-vs-name precedence rules.
+struct ApiOverrideIndex {
+    schema_by_id: HashMap<String, usize>,
+    schema_by_name: HashMap<String, IndexMatch>,
+    schema_by_id_or_name: HashMap<String, IndexMatch>,
+    op_by_id: HashMap<String, IndexMatch>,
+    op_by_route: HashMap<(String, String), IndexMatch>,
+}
+
+impl ApiOverrideIndex {
+    fn new(ir: &ApiGraph) -> Self {
+        let mut schema_by_id = HashMap::with_capacity(ir.schemas.len());
+        let mut schema_by_name = HashMap::with_capacity(ir.schemas.len());
+        let mut schema_by_id_or_name = HashMap::with_capacity(ir.schemas.len() * 2);
+        for (index, schema) in ir.schemas.iter().enumerate() {
+            schema_by_id.entry(schema.id.clone()).or_insert(index);
+            IndexMatch::insert(&mut schema_by_name, schema.name.clone(), index);
+            IndexMatch::insert(&mut schema_by_id_or_name, schema.id.clone(), index);
+            if schema.name != schema.id {
+                IndexMatch::insert(&mut schema_by_id_or_name, schema.name.clone(), index);
+            }
+        }
+        let mut op_by_id = HashMap::with_capacity(ir.operations.len());
+        let mut op_by_route = HashMap::with_capacity(ir.operations.len());
+        for (index, op) in ir.operations.iter().enumerate() {
+            IndexMatch::insert(&mut op_by_id, op.id.clone(), index);
+            IndexMatch::insert_pair(
+                &mut op_by_route,
+                (op.method.clone(), op.path.clone()),
+                index,
+            );
+        }
+        Self {
+            schema_by_id,
+            schema_by_name,
+            schema_by_id_or_name,
+            op_by_id,
+            op_by_route,
+        }
+    }
+
+    fn override_target_schema(&self, schema_match: &str, label: &str) -> Result<usize, CoreError> {
+        match self.schema_by_id_or_name.get(schema_match) {
+            Some(IndexMatch::One(single)) => Ok(*single),
+            None => Err(CoreError::Config {
+                message: format!(
+                    "{label} schema {schema_match:?} does not match any graph schema id or name"
+                ),
+            }),
+            Some(IndexMatch::Many(count)) => Err(CoreError::Config {
+                message: format!(
+                    "{label} schema {schema_match:?} matches {count} schemas; use the full schema id"
+                ),
+            }),
+        }
+    }
+
+    fn resolve_schema_ref(
+        &self,
+        ir: &ApiGraph,
+        schema: &str,
+        label: &str,
+    ) -> Result<String, CoreError> {
+        if let Some(&index) = self.schema_by_id.get(schema) {
+            return Ok(ir.schemas[index].id.clone());
+        }
+        match self.schema_by_name.get(schema) {
+            Some(IndexMatch::One(single)) => Ok(ir.schemas[*single].id.clone()),
+            None => Err(CoreError::Config {
+                message: format!("{label} '{schema}' did not match any schema"),
+            }),
+            Some(IndexMatch::Many(count)) => Err(CoreError::Config {
+                message: format!(
+                    "{label} '{schema}' matches {count} schemas; use the full schema id"
+                ),
+            }),
+        }
+    }
+
+    fn find_operation_index(
+        &self,
+        matcher: &OperationMatcher,
+        label: &str,
+    ) -> Result<usize, CoreError> {
+        let hit = match matcher {
+            OperationMatcher::Id(id) => self.op_by_id.get(id).copied(),
+            OperationMatcher::Route { method, path } => self
+                .op_by_route
+                .get(&(method.clone(), path.clone()))
+                .copied(),
+        };
+        match hit {
+            Some(IndexMatch::One(single)) => Ok(single),
+            None => Err(CoreError::Config {
+                message: format!("{label} did not match any operation: {matcher:?}"),
+            }),
+            Some(IndexMatch::Many(count)) => Err(CoreError::Config {
+                message: format!("{label} matched {count} operations: {matcher:?}"),
+            }),
+        }
+    }
+
+    fn find_selected_operation_index(
+        &self,
+        ir: &ApiGraph,
+        selector: &OperationSelector,
+        label: &str,
+    ) -> Result<usize, CoreError> {
+        let hit = match selector {
+            OperationSelector::OperationId(id) => self.op_by_id.get(id).copied(),
+            OperationSelector::Route { method, path } => self
+                .op_by_route
+                .get(&(method.clone(), path.clone()))
+                .copied(),
+            _ => return find_selected_operation_index(ir, selector, label),
+        };
+        match hit {
+            Some(IndexMatch::One(single)) => Ok(single),
+            None => Err(CoreError::Config {
+                message: format!("{label} did not match any operation: {selector:?}"),
+            }),
+            Some(IndexMatch::Many(count)) => Err(CoreError::Config {
+                message: format!(
+                    "{label} must match exactly one operation but matched {count}: {selector:?}"
+                ),
+            }),
+        }
+    }
+}
+
 impl TransformExec for ApiOverrides {
     fn apply(&self, ir: &mut ApiGraph, _cx: &Cx) -> Result<(), CoreError> {
         if let Some(message) = self.configuration_errors.first() {
@@ -1230,11 +1381,25 @@ impl TransformExec for ApiOverrides {
                 message: message.clone(),
             });
         }
-        apply_field_contract_overrides(ir, &self.field_presence, &self.field_nullability)?;
-        apply_schema_use_roots(ir, &self.schema_uses)?;
+        let has_overrides = !self.field_presence.is_empty()
+            || !self.field_nullability.is_empty()
+            || !self.schema_uses.is_empty()
+            || !self.parameters.is_empty()
+            || !self.security_overrides.is_empty()
+            || !self.request_bodies.is_empty()
+            || !self.responses.is_empty()
+            || !self.default_responses.is_empty();
+        if !has_overrides {
+            sort_schema_uses(&mut ir.schema_uses);
+            return Ok(());
+        }
+        let index = ApiOverrideIndex::new(ir);
+        apply_field_contract_overrides(ir, &index, &self.field_presence, &self.field_nullability)?;
+        apply_schema_use_roots(ir, &index, &self.schema_uses)?;
         let mut touched = BTreeSet::new();
         for (selector, override_) in &self.parameters {
-            let op_index = find_selected_operation_index(ir, selector, "parameter override")?;
+            let op_index =
+                index.find_selected_operation_index(ir, selector, "parameter override")?;
             let key = (
                 op_index,
                 override_.parameter.name.clone(),
@@ -1254,7 +1419,8 @@ impl TransformExec for ApiOverrides {
         }
         let mut secured_operations = BTreeSet::new();
         for (selector, override_) in &self.security_overrides {
-            let op_index = find_selected_operation_index(ir, selector, "security override")?;
+            let op_index =
+                index.find_selected_operation_index(ir, selector, "security override")?;
             if !secured_operations.insert(op_index) {
                 return Err(CoreError::Config {
                     message: format!(
@@ -1268,6 +1434,7 @@ impl TransformExec for ApiOverrides {
         for override_ in &self.request_bodies {
             apply_request_body_override(
                 ir,
+                &index,
                 &override_.matcher,
                 override_.required,
                 override_.schema_ref.as_deref(),
@@ -1276,7 +1443,8 @@ impl TransformExec for ApiOverrides {
         }
         let mut response_keys = BTreeSet::new();
         for (selector, override_) in &self.responses {
-            let op_index = find_selected_operation_index(ir, selector, "response override")?;
+            let op_index =
+                index.find_selected_operation_index(ir, selector, "response override")?;
             if !response_keys.insert((op_index, override_.status)) {
                 return Err(CoreError::Config {
                     message: format!(
@@ -1285,10 +1453,10 @@ impl TransformExec for ApiOverrides {
                     ),
                 });
             }
-            apply_response_override(ir, op_index, override_)?;
+            apply_response_override(ir, &index, op_index, override_)?;
         }
         for override_ in &self.default_responses {
-            apply_default_response_override(ir, override_)?;
+            apply_default_response_override(ir, &index, override_)?;
         }
         Ok(())
     }
@@ -1296,11 +1464,18 @@ impl TransformExec for ApiOverrides {
 
 fn apply_field_contract_overrides(
     ir: &mut ApiGraph,
+    index: &ApiOverrideIndex,
     presence: &[FieldPresenceOverride],
     nullability: &[FieldNullabilityOverride],
 ) -> Result<(), CoreError> {
     for override_ in presence {
-        apply_field_presence_override(ir, &override_.schema, &override_.field, override_.required)?;
+        apply_field_presence_override(
+            ir,
+            index,
+            &override_.schema,
+            &override_.field,
+            override_.required,
+        )?;
     }
 
     let mut targets = BTreeSet::new();
@@ -1318,33 +1493,44 @@ fn apply_field_contract_overrides(
                 ),
             });
         }
-        apply_field_nullability_override(ir, override_)?;
+        apply_field_nullability_override(ir, index, override_)?;
     }
     Ok(())
 }
 
-fn apply_schema_use_roots(
-    ir: &mut ApiGraph,
-    schema_uses: &[(String, SchemaUse)],
-) -> Result<(), CoreError> {
-    for (schema, use_) in schema_uses {
-        let schema_id = resolve_schema_ref(ir, schema, "schema-use root")?;
-        let root = SchemaUseRoot {
-            schema_id,
-            use_: *use_,
-        };
-        if ir.schema_uses.contains(&root) {
-            return Err(CoreError::Config {
-                message: format!("redundant {use_:?} schema-use root {schema:?}"),
-            });
-        }
-        ir.schema_uses.push(root);
-    }
-    ir.schema_uses.sort_by(|left, right| {
+fn sort_schema_uses(schema_uses: &mut [SchemaUseRoot]) {
+    schema_uses.sort_by(|left, right| {
         left.schema_id
             .cmp(&right.schema_id)
             .then_with(|| left.use_.cmp(&right.use_))
     });
+}
+
+fn apply_schema_use_roots(
+    ir: &mut ApiGraph,
+    index: &ApiOverrideIndex,
+    schema_uses: &[(String, SchemaUse)],
+) -> Result<(), CoreError> {
+    if !schema_uses.is_empty() {
+        let mut seen: BTreeSet<(String, SchemaUse)> = ir
+            .schema_uses
+            .iter()
+            .map(|root| (root.schema_id.clone(), root.use_))
+            .collect();
+        for (schema, use_) in schema_uses {
+            let schema_id = index.resolve_schema_ref(ir, schema, "schema-use root")?;
+            if !seen.insert((schema_id.clone(), *use_)) {
+                return Err(CoreError::Config {
+                    message: format!("redundant {use_:?} schema-use root {schema:?}"),
+                });
+            }
+            ir.schema_uses.push(SchemaUseRoot {
+                schema_id,
+                use_: *use_,
+            });
+        }
+    }
+    sort_schema_uses(&mut ir.schema_uses);
     Ok(())
 }
 
@@ -1649,11 +1835,12 @@ fn request_parameter_matches(existing: &crate::graph::Param, requested: &Request
 /// correction that has gone stale still says which one it was.
 fn override_target_field<'a>(
     ir: &'a mut ApiGraph,
+    index: &ApiOverrideIndex,
     schema_match: &str,
     field_name: &str,
     label: &str,
 ) -> Result<&'a mut Field, CoreError> {
-    let schema_index = override_target_schema(ir, schema_match, label)?;
+    let schema_index = index.override_target_schema(schema_match, label)?;
     let schema = &mut ir.schemas[schema_index];
     let Type::Object(fields) = &mut schema.body else {
         return Err(CoreError::Config {
@@ -1671,43 +1858,20 @@ fn override_target_field<'a>(
         })
 }
 
-/// The index of the ONE schema a field-level override names by id or bare name.
-fn override_target_schema(
-    ir: &ApiGraph,
-    schema_match: &str,
-    label: &str,
-) -> Result<usize, CoreError> {
-    let matches: Vec<usize> = ir
-        .schemas
-        .iter()
-        .enumerate()
-        .filter_map(|(index, schema)| {
-            (schema.id == schema_match || schema.name == schema_match).then_some(index)
-        })
-        .collect();
-    match matches.as_slice() {
-        [single] => Ok(*single),
-        [] => Err(CoreError::Config {
-            message: format!(
-                "{label} schema {schema_match:?} does not match any graph schema id or name"
-            ),
-        }),
-        many => Err(CoreError::Config {
-            message: format!(
-                "{label} schema {schema_match:?} matches {} schemas; use the full schema id",
-                many.len()
-            ),
-        }),
-    }
-}
-
 fn apply_field_presence_override(
     ir: &mut ApiGraph,
+    index: &ApiOverrideIndex,
     schema_match: &str,
     field_name: &str,
     required: bool,
 ) -> Result<(), CoreError> {
-    let field = override_target_field(ir, schema_match, field_name, "field presence override")?;
+    let field = override_target_field(
+        ir,
+        index,
+        schema_match,
+        field_name,
+        "field presence override",
+    )?;
     // Presence is ONE question, and the graph carries two code-derived answers to it: `required`
     // (what request validation demands) and `!optional` (what the serializer always writes). Which
     // one an artifact reads depends on the direction the schema is reached from
@@ -1729,10 +1893,11 @@ fn apply_field_presence_override(
 /// the field already has is an error.
 fn apply_field_nullability_override(
     ir: &mut ApiGraph,
+    index: &ApiOverrideIndex,
     override_: &FieldNullabilityOverride,
 ) -> Result<(), CoreError> {
     const LABEL: &str = "nullability override";
-    let schema_id = ir.schemas[override_target_schema(ir, &override_.schema, LABEL)?]
+    let schema_id = ir.schemas[index.override_target_schema(&override_.schema, LABEL)?]
         .id
         .clone();
     let unresolved = (override_.use_ == SchemaUse::Input).then(|| {
@@ -1742,13 +1907,13 @@ fn apply_field_nullability_override(
                 && diagnostic.subject.as_deref() == Some(override_.field.as_str())
         })
     });
-    let field = override_target_field(ir, &override_.schema, &override_.field, LABEL)?;
-    if let Some(Some(index)) = unresolved {
+    let field = override_target_field(ir, index, &override_.schema, &override_.field, LABEL)?;
+    if let Some(Some(diag_index)) = unresolved {
         field.deserializer_accepts_null = override_.nullable;
         if override_.nullable {
             field.validator_rejects_null = false;
         }
-        ir.diagnostics.remove(index);
+        ir.diagnostics.remove(diag_index);
         return Ok(());
     }
     let current = match override_.use_ {
@@ -1780,14 +1945,15 @@ fn apply_field_nullability_override(
 
 fn apply_request_body_override(
     ir: &mut ApiGraph,
+    index: &ApiOverrideIndex,
     matcher: &OperationMatcher,
     required: Option<bool>,
     schema_ref: Option<&str>,
     content_type: Option<&str>,
 ) -> Result<(), CoreError> {
-    let op_index = find_operation_index(ir, matcher, "request body override")?;
+    let op_index = index.find_operation_index(matcher, "request body override")?;
     if let Some(schema_ref) = schema_ref {
-        let resolved = resolve_schema_ref(ir, schema_ref, "request body override schema")?;
+        let resolved = index.resolve_schema_ref(ir, schema_ref, "request body override schema")?;
         let identity = OperationDiagnosticIdentity::from(&ir.operations[op_index]);
         let op = &mut ir.operations[op_index];
         op.request_body = Some(SchemaRef {
@@ -1816,6 +1982,7 @@ fn apply_request_body_override(
 
 fn apply_response_override(
     ir: &mut ApiGraph,
+    index: &ApiOverrideIndex,
     op_index: usize,
     override_: &ResponseOverride,
 ) -> Result<(), CoreError> {
@@ -1847,7 +2014,7 @@ fn apply_response_override(
             ),
         });
     }
-    let body = response_override_body(ir, override_.schema_ref.as_deref())?;
+    let body = response_override_body(ir, index, override_.schema_ref.as_deref())?;
     let identity = OperationDiagnosticIdentity::from(&ir.operations[op_index]);
     let replacement = Response {
         status: override_.status,
@@ -1884,6 +2051,7 @@ fn apply_response_override(
 
 fn apply_default_response_override(
     ir: &mut ApiGraph,
+    index: &ApiOverrideIndex,
     override_: &DefaultResponseOverride,
 ) -> Result<(), CoreError> {
     if (200..300).contains(&override_.status) {
@@ -1897,7 +2065,7 @@ fn apply_default_response_override(
     let body_ref = override_
         .schema_ref
         .as_deref()
-        .map(|schema| resolve_schema_ref(ir, schema, "default response override schema"))
+        .map(|schema| index.resolve_schema_ref(ir, schema, "default response override schema"))
         .transpose()?;
     let content_types = response_override_content_types(
         override_.content_type.as_deref(),
@@ -1929,12 +2097,13 @@ fn apply_default_response_override(
 
 fn response_override_body(
     ir: &ApiGraph,
+    index: &ApiOverrideIndex,
     schema_ref: Option<&str>,
 ) -> Result<Option<SchemaRef>, CoreError> {
     schema_ref
         .map(|schema| {
             Ok(SchemaRef {
-                ref_id: resolve_schema_ref(ir, schema, "response override schema")?,
+                ref_id: index.resolve_schema_ref(ir, schema, "response override schema")?,
                 provenance: None,
             })
         })
@@ -1972,36 +2141,6 @@ fn resolve_schema_ref(ir: &ApiGraph, schema: &str, label: &str) -> Result<String
                 "{label} '{schema}' matches {} schemas; use the full schema id",
                 many.len()
             ),
-        }),
-    }
-}
-
-fn find_operation_index(
-    ir: &ApiGraph,
-    matcher: &OperationMatcher,
-    label: &str,
-) -> Result<usize, CoreError> {
-    let matched_indices: Vec<usize> = ir
-        .operations
-        .iter()
-        .enumerate()
-        .filter_map(|(index, op)| {
-            let is_match = match matcher {
-                OperationMatcher::Id(id) => op.id == *id,
-                OperationMatcher::Route { method, path } => {
-                    op.method == *method && op.path == *path
-                }
-            };
-            is_match.then_some(index)
-        })
-        .collect();
-    match matched_indices.as_slice() {
-        [single] => Ok(*single),
-        [] => Err(CoreError::Config {
-            message: format!("{label} did not match any operation: {matcher:?}"),
-        }),
-        many => Err(CoreError::Config {
-            message: format!("{label} matched {} operations: {matcher:?}", many.len()),
         }),
     }
 }
@@ -9341,5 +9480,34 @@ func (s Server) create(c *gin.Context) {
             ]
         );
         assert_eq!(PlanTargets::new(&[]).sdks().count(), 0);
+    }
+
+    #[test]
+    fn empty_api_overrides_still_sorts_schema_uses() {
+        let mut graph = ApiGraph {
+            schema_uses: vec![
+                crate::graph::SchemaUseRoot {
+                    schema_id: "pkg.Zebra".to_string(),
+                    use_: crate::graph::SchemaUse::Output,
+                },
+                crate::graph::SchemaUseRoot {
+                    schema_id: "pkg.Alpha".to_string(),
+                    use_: crate::graph::SchemaUse::Input,
+                },
+            ],
+            ..ApiGraph::default()
+        };
+        let cx = Cx::new(std::path::PathBuf::from("."));
+        ApiOverrides::new()
+            .apply(&mut graph, &cx)
+            .expect("empty ApiOverrides succeeds");
+        assert_eq!(
+            graph
+                .schema_uses
+                .iter()
+                .map(|r| r.schema_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pkg.Alpha", "pkg.Zebra"]
+        );
     }
 }

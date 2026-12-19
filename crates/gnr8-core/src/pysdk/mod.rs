@@ -180,15 +180,17 @@ pub(crate) fn generate_files_with_options(
     });
 
     let ops: Vec<&Operation> = graph.operations.iter().collect();
+    let lookup = crate::sdk::emit_common::SchemaLookup::new(graph);
     let split_operations =
         layout.is_split() && !matches!(layout.operation_split(), OperationFileSplit::Compact);
     let model_refs = if split_operations {
         Vec::new()
     } else {
-        emit::client_referenced_models(graph, &ops)?
+        emit::client_referenced_models(graph, &lookup, &ops)?
     };
     let http_auth = http_auth_features(graph)?;
-    let has_multiple_request_bodies = emit::operations_have_multiple_request_bodies(&ops, graph)?;
+    let has_multiple_request_bodies =
+        emit::operations_have_multiple_request_bodies(&ops, graph, &lookup)?;
     let mut client = emit::emit_client_with_models(
         package,
         &model_module,
@@ -207,8 +209,9 @@ pub(crate) fn generate_files_with_options(
     if split_operations {
         client.push_str(&emit_operation_module_imports(layout, graph)?);
     } else {
-        client.push_str(&emit::emit_operations_with_style(
+        client.push_str(&emit::emit_operations_with_style_and_lookup(
             graph,
+            &lookup,
             package,
             base_path,
             &ops,
@@ -240,6 +243,7 @@ pub(crate) fn generate_files_with_options(
     if split_operations {
         files.extend(generate_operation_files(
             graph,
+            &lookup,
             package,
             base_path,
             layout,
@@ -319,8 +323,8 @@ pub(crate) fn generate_files_with_options(
                     .ok_or_else(|| crate::CoreError::SdkGen {
                         message: format!("schema {} did not have a module map", schema.name),
                     })?;
-            let contents = emit::emit_model_schema(
-                graph,
+            let contents = emit::emit_model_schema_with_lookup(
+                &lookup,
                 schema,
                 model_style,
                 dep_modules,
@@ -344,6 +348,7 @@ pub(crate) fn generate_files_with_options(
 
 fn generate_operation_files(
     graph: &ApiGraph,
+    lookup: &crate::sdk::emit_common::SchemaLookup<'_>,
     package: &str,
     base_path: &str,
     layout: &SdkFileLayout,
@@ -364,6 +369,7 @@ fn generate_operation_files(
                 files.push(SdkFile {
                     contents: emit_operation_file(
                         graph,
+                        lookup,
                         package,
                         base_path,
                         &[op],
@@ -385,6 +391,7 @@ fn generate_operation_files(
                 files.push(SdkFile {
                     contents: emit_operation_file(
                         graph,
+                        lookup,
                         package,
                         base_path,
                         &group_ops,
@@ -430,8 +437,10 @@ fn mentions_symbol(body: &str, symbol: &str) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_operation_file(
     graph: &ApiGraph,
+    lookup: &crate::sdk::emit_common::SchemaLookup<'_>,
     package: &str,
     base_path: &str,
     ops: &[&Operation],
@@ -442,7 +451,14 @@ fn emit_operation_file(
     // Render the method bodies FIRST so the import line can follow what is actually emitted.
     // Deriving it from a hand-maintained list of conditions is how `RequestOptions` came to be used
     // but never imported, and `Any` to be imported but never used.
-    let methods = emit::emit_operations_with_style(graph, package, base_path, ops, model_style)?;
+    let methods = emit::emit_operations_with_style_and_lookup(
+        graph,
+        lookup,
+        package,
+        base_path,
+        ops,
+        model_style,
+    )?;
     let body = unindent_python_methods(&methods);
 
     let mut out = String::from("from __future__ import annotations\n\n");
@@ -452,12 +468,10 @@ fn emit_operation_file(
     if body.contains("urllib.parse.") {
         out.push_str("import urllib.parse\n");
     }
-    if ops.iter().any(|op| {
-        graph
-            .pagination
-            .iter()
-            .any(|policy| policy.operation_id == op.id)
-    }) {
+    if ops
+        .iter()
+        .any(|op| lookup.pagination_policy(&op.id).is_some())
+    {
         out.push_str("from collections.abc import Iterator\n");
     }
     // Under a split layout the method signatures live here, not in client.py, so this file needs
@@ -477,7 +491,7 @@ fn emit_operation_file(
     } else {
         let _ = writeln!(out, "from {prefix}client import Client");
     }
-    let model_refs = emit::client_referenced_models(graph, ops)?;
+    let model_refs = emit::client_referenced_models(graph, lookup, ops)?;
     if !model_refs.is_empty() {
         let _ = writeln!(out, "from {prefix}{model_module} import (");
         for model in &model_refs {
@@ -493,7 +507,7 @@ fn emit_operation_file(
     out.push('\n');
     for op in ops {
         let mut methods = vec![emit::operation_method_name(op)];
-        methods.extend(emit::pagination_method_names(graph, op));
+        methods.extend(emit::pagination_method_names(lookup, op));
         for method in methods {
             let _ = writeln!(out, "Client.{method} = {method}");
         }

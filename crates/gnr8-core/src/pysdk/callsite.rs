@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use crate::graph::{ApiGraph, Operation, Prim, Type};
-use crate::sdk::emit_common::{CallInputs, CallSite, Qualify};
+use crate::sdk::emit_common::{CallInputs, CallSite, Qualify, SchemaLookup};
 use crate::sdk::model_style::PyModelStyle;
 use crate::verify::{
     SampleAuth, SampleBody, SampleCredential, CONTRACT_TEST_BASIC_PASSWORD,
@@ -22,7 +22,9 @@ use crate::verify::{
 };
 use crate::CoreError;
 
-use super::emit::{operation_method_name, py_field_ident, py_string_literal, resolve_op_args_for};
+use super::emit::{
+    operation_method_name, py_field_ident, py_string_literal, resolve_op_args_for_with_lookup,
+};
 
 /// The pagination iterator a paginated operation's client gains, as the emitter names it.
 pub(crate) fn iterate_method(op: &Operation) -> String {
@@ -37,8 +39,9 @@ pub(crate) fn iterate_method(op: &Operation) -> String {
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] when a sampled value has no Python literal of its type.
-pub(crate) fn render_call(
+pub(crate) fn render_call_with_lookup(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     inputs: &CallInputs<'_>,
     qualify: &Qualify<'_>,
@@ -46,7 +49,7 @@ pub(crate) fn render_call(
 ) -> Result<CallSite, CoreError> {
     let consumer = matches!(qualify, Qualify::Consumer { .. });
     let mut models = BTreeSet::new();
-    let args = call_arguments(graph, op, inputs, model_style, &mut models)?;
+    let args = call_arguments(graph, lookup, op, inputs, model_style, &mut models)?;
     let credentials = client_credentials(inputs.auth, consumer);
     let construct = if consumer {
         format!("client = Client(base_url{credentials})")
@@ -111,16 +114,17 @@ pub(crate) fn client_credentials(auth: &[SampleAuth], consumer: bool) -> String 
 /// The keyword arguments for one operation call.
 ///
 /// Python names every argument, so the call passes each parameter by the identifier
-/// [`resolve_op_args_for`] reserved for it — the same resolution the method signature was emitted
+/// [`resolve_op_args_for_with_lookup`] reserved for it — the same resolution the method signature was emitted
 /// with, so the two cannot drift.
 fn call_arguments(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     inputs: &CallInputs<'_>,
     model_style: PyModelStyle,
     models: &mut BTreeSet<String>,
 ) -> Result<Vec<String>, CoreError> {
-    let idents = resolve_op_args_for(op, graph)?;
+    let idents = resolve_op_args_for_with_lookup(op, graph, lookup)?;
     let mut args = Vec::new();
     for sample in inputs.params {
         let Some(ident) = idents.get(&sample.name) else {
@@ -128,13 +132,13 @@ fn call_arguments(
         };
         args.push(format!(
             "{ident}={}",
-            py_literal(&sample.schema, &sample.value, graph, model_style, models)?
+            py_literal(&sample.schema, &sample.value, lookup, model_style, models)?
         ));
     }
     if let Some(body) = inputs.body {
         args.push(format!(
             "body={}",
-            body_literal(graph, op, body, model_style, models)?
+            body_literal(graph, lookup, op, body, model_style, models)?
         ));
     }
     Ok(args)
@@ -142,6 +146,7 @@ fn call_arguments(
 
 fn body_literal(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     body: &SampleBody,
     model_style: PyModelStyle,
@@ -150,12 +155,12 @@ fn body_literal(
     let literal = py_literal(
         &Type::Named(body.schema_id.clone()),
         &body.value,
-        graph,
+        lookup,
         model_style,
         models,
     )?;
     if body.representations > 1 {
-        let content_type = body.declared_content_type(op, graph)?;
+        let content_type = body.declared_content_type_with_lookup(op, graph, lookup)?;
         return Ok(format!("({}, {literal})", py_string_literal(&content_type)));
     }
     Ok(literal)
@@ -165,7 +170,7 @@ fn body_literal(
 fn py_literal(
     ty: &Type,
     value: &Value,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     model_style: PyModelStyle,
     models: &mut BTreeSet<String>,
 ) -> Result<String, CoreError> {
@@ -180,7 +185,7 @@ fn py_literal(
                 .as_array()
                 .ok_or_else(|| unrenderable(ty))?
                 .iter()
-                .map(|item| py_literal(items, item, graph, model_style, models))
+                .map(|item| py_literal(items, item, lookup, model_style, models))
                 .collect::<Result<Vec<_>, CoreError>>()?;
             Ok(format!("[{}]", elements.join(", ")))
         }
@@ -193,7 +198,7 @@ fn py_literal(
                     Ok(format!(
                         "{}: {}",
                         py_string_literal(name),
-                        py_literal(item, entry, graph, model_style, models)?
+                        py_literal(item, entry, lookup, model_style, models)?
                     ))
                 })
                 .collect::<Result<Vec<_>, CoreError>>()?;
@@ -211,23 +216,19 @@ fn py_literal(
                 rendered.push(format!(
                     "{}: {}",
                     py_string_literal(&field.json_name),
-                    py_literal(&field.schema, entry, graph, model_style, models)?
+                    py_literal(&field.schema, entry, lookup, model_style, models)?
                 ));
             }
             Ok(format!("{{{}}}", rendered.join(", ")))
         }
         Type::Union(variants) => {
             let first = variants.first().ok_or_else(|| unrenderable(ty))?;
-            py_literal(first, value, graph, model_style, models)
+            py_literal(first, value, lookup, model_style, models)
         }
         Type::Named(id) => {
-            let schema = graph
-                .schemas
-                .iter()
-                .find(|schema| &schema.id == id)
-                .ok_or_else(|| CoreError::SdkGen {
-                    message: format!("sampled call references dangling $ref '{id}'"),
-                })?;
+            let schema = lookup.by_id(id).ok_or_else(|| CoreError::SdkGen {
+                message: format!("sampled call references dangling $ref '{id}'"),
+            })?;
             match &schema.body {
                 Type::Enum(_) => {
                     let text = value.as_str().ok_or_else(|| unrenderable(ty))?;
@@ -245,12 +246,12 @@ fn py_literal(
                         rendered.push(format!(
                             "{}={}",
                             py_field_ident(fields, field, model_style)?,
-                            py_literal(&field.schema, entry, graph, model_style, models)?
+                            py_literal(&field.schema, entry, lookup, model_style, models)?
                         ));
                     }
                     Ok(format!("{}({})", schema.name, rendered.join(", ")))
                 }
-                other => py_literal(other, value, graph, model_style, models),
+                other => py_literal(other, value, lookup, model_style, models),
             }
         }
     }
@@ -363,10 +364,12 @@ pub(crate) mod tests {
     #[test]
     fn the_selected_representation_spells_its_declared_media_type() {
         let graph = two_representations();
+        let lookup = crate::sdk::emit_common::SchemaLookup::new(&graph);
         let op = &graph.operations[0];
         let mut models = BTreeSet::new();
         let literal = body_literal(
             &graph,
+            &lookup,
             op,
             &selecting(1),
             PyModelStyle::Pydantic,
@@ -384,10 +387,12 @@ pub(crate) mod tests {
     #[test]
     fn an_undeclared_selection_is_a_typed_error() {
         let graph = two_representations();
+        let lookup = crate::sdk::emit_common::SchemaLookup::new(&graph);
         let op = &graph.operations[0];
         let mut models = BTreeSet::new();
         let err = body_literal(
             &graph,
+            &lookup,
             op,
             &selecting(2),
             PyModelStyle::Pydantic,

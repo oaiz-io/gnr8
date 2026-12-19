@@ -10,7 +10,7 @@
 use serde_json::Value;
 
 use crate::graph::{ApiGraph, Operation, Prim, Type};
-use crate::sdk::emit_common::{CallInputs, CallSite, Qualify};
+use crate::sdk::emit_common::{CallInputs, CallSite, Qualify, SchemaLookup};
 use crate::verify::{
     SampleAuth, SampleBody, SampleCredential, SampleParam, CONTRACT_TEST_BASIC_PASSWORD,
     CONTRACT_TEST_BASIC_USER, CONTRACT_TEST_BEARER, CONTRACT_TEST_CREDENTIAL,
@@ -18,8 +18,8 @@ use crate::verify::{
 use crate::CoreError;
 
 use super::emit::{
-    is_ident, operation_method_name, ts_operation_args, ts_operation_shape, ts_string_literal,
-    TsOperationShape,
+    is_ident, operation_method_name, ts_operation_args_with_lookup, ts_operation_shape_with_lookup,
+    ts_string_literal, TsOperationShape,
 };
 
 /// The expression the generated call passes in the params-object slot.
@@ -43,13 +43,14 @@ pub(crate) fn iterate_method(op: &Operation) -> String {
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] when a sampled value has no TypeScript literal of its type.
-pub(crate) fn render_call(
+pub(crate) fn render_call_with_lookup(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     inputs: &CallInputs<'_>,
     qualify: &Qualify<'_>,
 ) -> Result<CallSite, CoreError> {
-    let args = call_arguments(graph, op, inputs)?;
+    let args = call_arguments(graph, lookup, op, inputs)?;
     let consumer = matches!(qualify, Qualify::Consumer { .. });
     let credentials = client_credentials(inputs.auth, consumer);
     let construct = if consumer {
@@ -131,17 +132,18 @@ pub(crate) fn client_credentials(auth: &[SampleAuth], consumer: bool) -> String 
 
 /// Build the positional argument list for one operation call, plus the params-object literal.
 ///
-/// The slot ORDER is taken from [`ts_operation_args`] — the very function the method signature was
+/// The slot ORDER is taken from [`ts_operation_args_with_lookup`] — the very function the method signature was
 /// emitted from — so a required body that lands before the params object here lands there too.
 fn call_arguments(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     inputs: &CallInputs<'_>,
 ) -> Result<Vec<String>, CoreError> {
-    let shape = ts_operation_shape(op, graph)?;
-    let slots = ts_operation_args(
+    let shape = ts_operation_shape_with_lookup(op, graph, lookup)?;
+    let slots = ts_operation_args_with_lookup(
         op,
-        graph,
+        lookup,
         &shape.path_params,
         &shape.body_models,
         &shape.resolved,
@@ -166,14 +168,14 @@ fn call_arguments(
             })?;
         path_values.push((
             ident.clone(),
-            ts_literal(&sample.schema, &sample.value, graph)?,
+            ts_literal(&sample.schema, &sample.value, lookup)?,
         ));
     }
 
     let params_literal = params_object(&shape, inputs.params);
     let body_literal = inputs
         .body
-        .map(|body| body_expression(graph, op, body))
+        .map(|body| body_expression(graph, lookup, op, body))
         .transpose()?;
 
     let mut args = Vec::new();
@@ -240,12 +242,13 @@ fn params_object(shape: &TsOperationShape<'_>, samples: &[SampleParam]) -> Strin
 
 fn body_expression(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     body: &SampleBody,
 ) -> Result<String, CoreError> {
-    let literal = ts_literal(&Type::Named(body.schema_id.clone()), &body.value, graph)?;
+    let literal = ts_literal(&Type::Named(body.schema_id.clone()), &body.value, lookup)?;
     if body.representations > 1 {
-        let content_type = body.declared_content_type(op, graph)?;
+        let content_type = body.declared_content_type_with_lookup(op, graph, lookup)?;
         return Ok(format!(
             "{{ contentType: {}, value: {literal} }}",
             ts_string_literal(&content_type)
@@ -259,7 +262,7 @@ fn body_expression(
 /// TypeScript is structurally typed, so a plain object literal is the model: no constructor, no
 /// import of the interface, and excess-property checking still holds every emitted key to the
 /// declared shape.
-fn ts_literal(ty: &Type, value: &Value, graph: &ApiGraph) -> Result<String, CoreError> {
+fn ts_literal(ty: &Type, value: &Value, lookup: &SchemaLookup<'_>) -> Result<String, CoreError> {
     match ty {
         Type::Primitive(prim) => ts_primitive_literal(prim, value),
         Type::WellKnown(_) | Type::Enum(_) => value
@@ -271,7 +274,7 @@ fn ts_literal(ty: &Type, value: &Value, graph: &ApiGraph) -> Result<String, Core
                 .as_array()
                 .ok_or_else(|| unrenderable(ty))?
                 .iter()
-                .map(|item| ts_literal(items, item, graph))
+                .map(|item| ts_literal(items, item, lookup))
                 .collect::<Result<Vec<_>, CoreError>>()?;
             Ok(format!("[{}]", elements.join(", ")))
         }
@@ -284,7 +287,7 @@ fn ts_literal(ty: &Type, value: &Value, graph: &ApiGraph) -> Result<String, Core
                     Ok(format!(
                         "{}: {}",
                         ts_key(name),
-                        ts_literal(item, entry, graph)?
+                        ts_literal(item, entry, lookup)?
                     ))
                 })
                 .collect::<Result<Vec<_>, CoreError>>()?;
@@ -293,7 +296,7 @@ fn ts_literal(ty: &Type, value: &Value, graph: &ApiGraph) -> Result<String, Core
         Type::Any {} => Ok("{}".to_string()),
         Type::Union(variants) => {
             let first = variants.first().ok_or_else(|| unrenderable(ty))?;
-            ts_literal(first, value, graph)
+            ts_literal(first, value, lookup)
         }
         Type::Object(fields) => {
             let object = value.as_object().ok_or_else(|| unrenderable(ty))?;
@@ -305,20 +308,16 @@ fn ts_literal(ty: &Type, value: &Value, graph: &ApiGraph) -> Result<String, Core
                 let key = ts_key(&field.json_name);
                 rendered.push(format!(
                     "{key}: {}",
-                    ts_literal(&field.schema, entry, graph)?
+                    ts_literal(&field.schema, entry, lookup)?
                 ));
             }
             Ok(format!("{{ {} }}", rendered.join(", ")))
         }
         Type::Named(id) => {
-            let schema = graph
-                .schemas
-                .iter()
-                .find(|schema| &schema.id == id)
-                .ok_or_else(|| CoreError::SdkGen {
-                    message: format!("sampled call references dangling $ref '{id}'"),
-                })?;
-            ts_literal(&schema.body, value, graph)
+            let schema = lookup.by_id(id).ok_or_else(|| CoreError::SdkGen {
+                message: format!("sampled call references dangling $ref '{id}'"),
+            })?;
+            ts_literal(&schema.body, value, lookup)
         }
     }
 }
@@ -367,7 +366,9 @@ mod tests {
     #[test]
     fn the_selected_representation_spells_its_declared_media_type() {
         let graph = two_representations();
-        let literal = body_expression(&graph, &graph.operations[0], &selecting(1)).unwrap();
+        let lookup = crate::sdk::emit_common::SchemaLookup::new(&graph);
+        let literal =
+            body_expression(&graph, &lookup, &graph.operations[0], &selecting(1)).unwrap();
         assert!(
             literal.starts_with("{ contentType: \"application/vnd.note+json\", value: "),
             "{literal}"
@@ -379,7 +380,9 @@ mod tests {
     #[test]
     fn an_undeclared_selection_is_a_typed_error() {
         let graph = two_representations();
-        let err = body_expression(&graph, &graph.operations[0], &selecting(2)).unwrap_err();
+        let lookup = crate::sdk::emit_common::SchemaLookup::new(&graph);
+        let err =
+            body_expression(&graph, &lookup, &graph.operations[0], &selecting(2)).unwrap_err();
         assert!(matches!(err, CoreError::SdkGen { .. }), "{err:?}");
         assert!(
             err.to_string()

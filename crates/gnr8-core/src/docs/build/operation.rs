@@ -1,5 +1,7 @@
 //! One operation's page facts.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use crate::docs::markdown::escape::one_line;
 use crate::docs::model::{
     AuthSchemeRef, CliDoc, DeclaredExample, DiagnosticDoc, ExampleDoc, ExampleValue, Inline,
@@ -7,16 +9,17 @@ use crate::docs::model::{
     SdkSamples, Table,
 };
 use crate::docs::sample::{error_reply_doc, http_request, reply_doc, sdk_samples};
+use crate::graph::direction::SchemaDirections;
 use crate::graph::{
-    ApiGraph, MediaExample, Operation, OperationDocsPolicy, PaginationMode, PaginationTermination,
-    Param,
+    ApiGraph, EffectiveOperationTags, MediaExample, Operation, OperationDocsPolicy, PaginationMode,
+    PaginationTermination, Param,
 };
 use crate::sdk::builtins::SiblingSdk;
 use crate::sdk::emit_common::{
     cli_operations, command_examples, command_invocation, join_path, operation_auth_alternatives,
-    request_body_models_of, ApiKeyLocation, HttpAuthScheme, OperationAuthScheme,
+    ApiKeyLocation, HttpAuthScheme, OperationAuthScheme, SchemaLookup,
 };
-use crate::verify::{sample_operation, Sampled, SuccessOutcome};
+use crate::verify::{sample_operation_with_lookup, Sampled, SuccessOutcome};
 use crate::CoreError;
 
 use super::nav::Nav;
@@ -43,20 +46,25 @@ const PARAMETER_COLUMNS: [&str; 7] = [
 const RESPONSE_COLUMNS: [&str; 5] = ["Status", "Body", "Media types", "Headers", "Description"];
 
 /// Everything one operation's page prints.
-pub(super) fn operation_doc(
-    graph: &ApiGraph,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "borrows precomputed graph indexes built once per DocsModel::build"
+)]
+pub(super) fn operation_doc<'g>(
+    graph: &'g ApiGraph,
+    lookup: &SchemaLookup<'g>,
+    directions: &BTreeMap<&str, SchemaDirections>,
+    effective_tags: &EffectiveOperationTags<'_>,
     nav: &Nav<'_>,
     sdks: &[(SiblingSdk<'_>, SdkDoc)],
-    published_diagnostics: &[&crate::graph::Diagnostic],
+    sdk_cli_ops: &mut [(&gnr8::sdk::SdkCli, Option<HashSet<&'g str>>)],
+    diagnostics_by_op: &HashMap<&str, Vec<&crate::graph::Diagnostic>>,
     op: &Operation,
 ) -> Result<OperationDoc, CoreError> {
     let page = nav.operation(&op.id)?;
-    let policy = graph
-        .operation_docs
-        .iter()
-        .find(|policy| policy.operation_id == op.id);
-    let (example, shown) = example_doc(graph, op, sdks)?;
-    let cli = cli_docs(graph, op, sdks)?;
+    let policy = lookup.docs_policy(&op.id);
+    let (example, shown) = example_doc(graph, lookup, directions, op, sdks)?;
+    let cli = cli_docs(graph, op, sdk_cli_ops)?;
     let group = op.group.as_deref().and_then(|name| {
         nav.groups
             .get(name)
@@ -68,7 +76,7 @@ pub(super) fn operation_doc(
         request_line: request_line(graph, op),
         summary_line: nonblank(op.summary.as_deref()).map(one_line),
         group,
-        tags: crate::graph::effective_operation_tags(graph, op).to_vec(),
+        tags: effective_tags.resolve(op).to_vec(),
         deprecated: policy.is_some_and(|policy| policy.deprecated),
         // The graph's own words, verbatim (D-PROSE). The SDK emitters fold and sanitize the same
         // prose for their comment forms (`operation_prose`); a page is not a comment, so nothing
@@ -81,12 +89,12 @@ pub(super) fn operation_doc(
         }),
         auth: auth_alternatives(graph, op)?,
         parameters: parameters(nav, op)?,
-        request_body: request_body(graph, nav, op, policy, &shown)?,
+        request_body: request_body(graph, lookup, nav, op, policy, &shown)?,
         responses: responses(nav, op, policy, &shown)?,
         example,
         cli,
-        pagination: pagination(graph, op),
-        diagnostics: diagnostics(published_diagnostics, op),
+        pagination: pagination(lookup, op),
+        diagnostics: diagnostics(diagnostics_by_op, op),
     })
 }
 
@@ -110,12 +118,14 @@ struct ShownExamples {
 
 /// The sampled exchange and one call per sibling SDK, or the refusal that stands in for all of
 /// them, with the declared examples the exchange prints.
-fn example_doc(
-    graph: &ApiGraph,
+fn example_doc<'g>(
+    graph: &'g ApiGraph,
+    lookup: &SchemaLookup<'g>,
+    directions: &BTreeMap<&str, SchemaDirections>,
     op: &Operation,
     sdks: &[(SiblingSdk<'_>, SdkDoc)],
 ) -> Result<(ExampleDoc, ShownExamples), CoreError> {
-    let sample = match sample_operation(op, graph)?.for_docs() {
+    let sample = match sample_operation_with_lookup(op, graph, lookup)?.for_docs() {
         Sampled::Sample(sample) => sample,
         // A refused required input refuses the operation: the reason stands in place of the
         // exchange and of every code sample.
@@ -139,13 +149,15 @@ fn example_doc(
             shown.reply = Some((wire.status, wire.content_type.clone(), name.clone()));
         }
     }
-    let error_reply = error_reply_doc(graph, op)?;
+    let error_reply = error_reply_doc(graph, lookup, op)?;
     let per_sdk = sdks
         .iter()
         .map(|(sdk, doc)| match &doc.identity {
             None => Ok(SdkSamples::NoIdentity),
             Some(identity) => sdk_samples(
                 graph,
+                lookup,
+                directions,
                 op,
                 &sample,
                 &reply,
@@ -169,25 +181,24 @@ fn example_doc(
 /// One entry per sibling SDK whose generated CLI wraps this operation, in plan order: the
 /// invocation the program prints in its usage, then the command examples the user declared,
 /// verbatim. A TypeScript SDK emits no CLI.
-fn cli_docs(
-    graph: &ApiGraph,
+fn cli_docs<'g>(
+    graph: &'g ApiGraph,
     op: &Operation,
-    sdks: &[(SiblingSdk<'_>, SdkDoc)],
+    sdk_cli_ops: &mut [(&gnr8::sdk::SdkCli, Option<HashSet<&'g str>>)],
 ) -> Result<Vec<CliDoc>, CoreError> {
     let mut out = Vec::new();
-    for (sdk, _) in sdks {
-        let cli = match sdk {
-            SiblingSdk::Go(t) => t.cli.as_ref(),
-            SiblingSdk::Python(t) => t.cli.as_ref(),
-            SiblingSdk::TypeScript(_) => None,
+    for (cli, wrapped) in sdk_cli_ops {
+        let wrapped = match wrapped {
+            Some(wrapped) => wrapped,
+            slot @ None => {
+                let ops: HashSet<&'g str> = cli_operations(graph, cli)?
+                    .into_iter()
+                    .map(|op| op.id.as_str())
+                    .collect();
+                slot.insert(ops)
+            }
         };
-        let Some(cli) = cli else {
-            continue;
-        };
-        if !cli_operations(graph, cli)?
-            .iter()
-            .any(|wrapped| wrapped.id == op.id)
-        {
+        if !wrapped.contains(op.id.as_str()) {
             continue;
         }
         out.push(CliDoc {
@@ -305,12 +316,13 @@ fn parameters(nav: &Nav<'_>, op: &Operation) -> Result<Vec<(&'static str, Table)
 
 fn request_body(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     nav: &Nav<'_>,
     op: &Operation,
     policy: Option<&OperationDocsPolicy>,
     shown: &ShownExamples,
 ) -> Result<Option<RequestBodyDoc>, CoreError> {
-    let models = request_body_models_of(op, graph)?;
+    let models = lookup.request_body_models_of(op, graph)?;
     let Some(first) = models.first() else {
         return Ok(None);
     };
@@ -485,11 +497,8 @@ fn declared_examples(
 }
 
 /// The pagination helper a `ConfigurePagination` transform declared for this operation.
-fn pagination(graph: &ApiGraph, op: &Operation) -> Option<PaginationDoc> {
-    let policy = graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)?;
+fn pagination(lookup: &SchemaLookup<'_>, op: &Operation) -> Option<PaginationDoc> {
+    let policy = lookup.pagination_policy(&op.id)?;
     let mode = match policy.mode {
         PaginationMode::Cursor => "cursor",
         PaginationMode::Page => "page",
@@ -525,12 +534,16 @@ pub(super) fn diagnostic_identity(op: &Operation) -> String {
 }
 
 /// What extraction could not state about this operation, matched by its `METHOD path` identity.
-fn diagnostics(published: &[&crate::graph::Diagnostic], op: &Operation) -> Vec<DiagnosticDoc> {
+fn diagnostics(
+    diagnostics_by_op: &HashMap<&str, Vec<&crate::graph::Diagnostic>>,
+    op: &Operation,
+) -> Vec<DiagnosticDoc> {
     let identity = diagnostic_identity(op);
-    published
-        .iter()
+    diagnostics_by_op
+        .get(identity.as_str())
+        .into_iter()
+        .flatten()
         .copied()
-        .filter(|diagnostic| diagnostic.operation.as_deref() == Some(identity.as_str()))
         .map(diagnostic_doc)
         .collect()
 }

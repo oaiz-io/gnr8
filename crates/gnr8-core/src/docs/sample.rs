@@ -6,13 +6,16 @@
 //! — the same renderer the contract tests use — so a page, a compile unit and a contract case can
 //! never spell a call three ways.
 
+use std::collections::BTreeMap;
+
 use crate::docs::identity::{go_sdk_import, ConsumerIdentity};
 use crate::gosdk::ERROR_TYPE as GO_ERROR_TYPE;
+use crate::graph::direction::SchemaDirections;
 use crate::graph::{ApiGraph, Operation, PaginationTermination};
 use crate::pysdk::ERROR_TYPE as PY_ERROR_TYPE;
 use crate::sdk::builtins::SiblingSdk;
 use crate::sdk::emit_common::{
-    error_response_bodies_of, media_family, CallInputs, CallSite, MediaFamily, Qualify,
+    media_family, CallInputs, CallSite, MediaFamily, Qualify, SchemaLookup,
 };
 use crate::tssdk::ERROR_TYPE as TS_ERROR_TYPE;
 use crate::verify::{
@@ -265,9 +268,10 @@ fn canned_reply(reply: &ReplyDoc) -> CannedReply {
 /// with a body but no media type.
 pub(crate) fn error_reply_doc(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
 ) -> Result<Option<ErrorReplyDoc>, CoreError> {
-    let Some(first) = error_response_bodies_of(op, graph)?.into_iter().next() else {
+    let Some(first) = lookup.error_response_bodies_of(op)?.into_iter().next() else {
         return Ok(None);
     };
     let status = first.status;
@@ -277,7 +281,7 @@ pub(crate) fn error_reply_doc(
             reason: format!("{refusal}"),
         }))
     };
-    let value = match crate::verify::error_body_sample(op, status, graph)? {
+    let value = match crate::verify::error_body_sample_with_lookup(op, status, graph, lookup)? {
         None => return Ok(None),
         Some(Err(refusal)) => return refused(refusal),
         Some(Ok((_, unmet))) if !unmet.is_empty() => {
@@ -305,14 +309,11 @@ pub(crate) fn error_reply_doc(
 /// field still decodes) or the items field emptied, as the pagination policy's termination rule
 /// says. `None` when the operation declares no pagination or its page prints no JSON object reply.
 pub(crate) fn terminating_reply(
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     reply: &ReplyDoc,
 ) -> Option<CannedReply> {
-    let policy = graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)?;
+    let policy = lookup.pagination_policy(&op.id)?;
     let ReplyDoc::Printed(wire) = reply else {
         return None;
     };
@@ -356,6 +357,8 @@ impl<'a> Rendered<'a> {
     /// renderer — the one the contract tests use.
     fn render(
         graph: &ApiGraph,
+        lookup: &SchemaLookup<'_>,
+        directions: &BTreeMap<&str, SchemaDirections>,
         op: &Operation,
         sample: &OperationSample,
         sdk: SiblingSdk<'a>,
@@ -370,7 +373,9 @@ impl<'a> Rendered<'a> {
         let base_url = json_string(CONTRACT_TEST_BASE_URL);
         let (site, client) = match sdk {
             SiblingSdk::Go(_) => {
-                let site = crate::gosdk::callsite::render_call(graph, op, &inputs, &qualify)?;
+                let site = crate::gosdk::callsite::render_call_with_lookup(
+                    graph, lookup, directions, op, &inputs, &qualify,
+                )?;
                 let qualifier = format!("{}.", identity.qualifier);
                 let options = crate::gosdk::callsite::credential_options(
                     &sample.auth,
@@ -384,8 +389,9 @@ impl<'a> Rendered<'a> {
                 (site, client)
             }
             SiblingSdk::Python(t) => {
-                let site = crate::pysdk::callsite::render_call(
+                let site = crate::pysdk::callsite::render_call_with_lookup(
                     graph,
+                    lookup,
                     op,
                     &inputs,
                     &qualify,
@@ -398,7 +404,9 @@ impl<'a> Rendered<'a> {
                 (site, client)
             }
             SiblingSdk::TypeScript(_) => {
-                let site = crate::tssdk::callsite::render_call(graph, op, &inputs, &qualify)?;
+                let site = crate::tssdk::callsite::render_call_with_lookup(
+                    graph, lookup, op, &inputs, &qualify,
+                )?;
                 let credentials = crate::tssdk::callsite::client_credentials(&sample.auth, false);
                 let client = format!(
                     "const client = new Client({{ baseUrl: {base_url}, fetch: fetchStub{credentials} }});"
@@ -494,8 +502,11 @@ impl<'a> Rendered<'a> {
 /// # Errors
 ///
 /// Returns the call-site renderer's error when a sampled value has no literal in the language.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sdk_samples(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
     op: &Operation,
     sample: &OperationSample,
     reply: &ReplyDoc,
@@ -503,7 +514,7 @@ pub(crate) fn sdk_samples(
     sdk: SiblingSdk<'_>,
     identity: &ConsumerIdentity,
 ) -> Result<SdkSamples, CoreError> {
-    let site = Rendered::render(graph, op, sample, sdk, identity)?;
+    let site = Rendered::render(graph, lookup, directions, op, sample, sdk, identity)?;
     let call = call_sample(&site, canned_reply(reply))?;
     let typed_error = match error_reply {
         Some(ErrorReplyDoc::Printed { model, reply }) => {
@@ -511,11 +522,11 @@ pub(crate) fn sdk_samples(
         }
         Some(ErrorReplyDoc::Refused { .. }) | None => None,
     };
-    let (from, iterates_from_first_page) = iteration_inputs(graph, op, sample);
-    let iterate = match terminating_reply(graph, op, reply) {
+    let (from, iterates_from_first_page) = iteration_inputs(lookup, op, sample);
+    let iterate = match terminating_reply(lookup, op, reply) {
         Some(terminating) => {
-            let site = Rendered::render(graph, op, &from, sdk, identity)?;
-            iterate_sample(graph, op, &site, terminating)?
+            let site = Rendered::render(graph, lookup, directions, op, &from, sdk, identity)?;
+            iterate_sample(lookup, directions, op, &site, terminating)?
         }
         None => None,
     };
@@ -534,15 +545,13 @@ pub(crate) fn sdk_samples(
 /// the first page: whether the iterator passes no cursor, whether the call had left an optional
 /// one out already or this left it out.
 fn iteration_inputs(
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     sample: &OperationSample,
 ) -> (OperationSample, bool) {
     let mut inputs = sample.clone();
-    let cursor = graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
+    let cursor = lookup
+        .pagination_policy(&op.id)
         .and_then(|policy| policy.cursor_param.as_deref());
     let Some(cursor) = cursor else {
         return (inputs, false);
@@ -642,7 +651,8 @@ fn typed_error_sample(
 /// The pagination iterator, called with the operation's own arguments: every item of every page.
 /// A harness answers with `reply`, the terminating reply, so the iteration sends one request.
 fn iterate_sample(
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
     op: &Operation,
     site: &Rendered<'_>,
     reply: CannedReply,
@@ -652,7 +662,9 @@ fn iterate_sample(
     Ok(Some(match site.sdk {
         SiblingSdk::Go(_) => {
             let qualifier = format!("{}.", site.identity.qualifier);
-            let Some(item) = crate::gosdk::callsite::iterate_item_type(graph, op, &qualifier)?
+            let Some(item) = crate::gosdk::callsite::iterate_item_type_with_lookup(
+                lookup, directions, op, &qualifier,
+            )?
             else {
                 return Ok(None);
             };
