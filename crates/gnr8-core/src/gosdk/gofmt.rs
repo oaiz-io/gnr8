@@ -19,7 +19,7 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::sdk::bundle::{safe_frame_name, SdkFile};
 use crate::store::{Namespace, Store};
@@ -50,6 +50,8 @@ pub(crate) struct Formatter {
     known: BTreeMap<[u8; 32], String>,
     /// Every answer this target used, from the record or from `gofmt` — what gets written back.
     used: BTreeMap<[u8; 32], String>,
+    /// Cumulative wall-clock time spent opening, formatting, and saving for this formatter.
+    elapsed: Duration,
 }
 
 impl Formatter {
@@ -59,6 +61,7 @@ impl Formatter {
     ///
     /// Returns [`CoreError::GoToolchainMissing`] when `gofmt` cannot be found or read.
     pub(crate) fn open(dir: Option<&Path>, store: Option<&Store>) -> Result<Self, CoreError> {
+        let start = Instant::now();
         let identity = FormatterIdentity::resolve("gofmt")?;
         let known = dir.map(|dir| Memo::load(dir, &identity).entries);
         Ok(Self {
@@ -67,6 +70,7 @@ impl Formatter {
             store: store.cloned(),
             known: known.unwrap_or_default(),
             used: BTreeMap::new(),
+            elapsed: start.elapsed(),
         })
     }
 
@@ -81,6 +85,13 @@ impl Formatter {
     ///
     /// Returns [`CoreError::GoFmt`] when `gofmt` rejects the emitted Go.
     pub(crate) fn format(&mut self, files: Vec<SdkFile>) -> Result<Vec<SdkFile>, CoreError> {
+        let start = Instant::now();
+        let result = self.format_inner(files);
+        self.elapsed += start.elapsed();
+        result
+    }
+
+    fn format_inner(&mut self, files: Vec<SdkFile>) -> Result<Vec<SdkFile>, CoreError> {
         let digests: Vec<[u8; 32]> = files
             .iter()
             .map(|file| *blake3::hash(file.contents.as_bytes()).as_bytes())
@@ -188,9 +199,17 @@ impl Formatter {
 
     /// Write back exactly the answers this target used.
     pub(crate) fn finish(self) {
+        let _ = self.finish_timed();
+    }
+
+    /// Write back exactly the answers this target used and return cumulative `gofmt` wall time.
+    pub(crate) fn finish_timed(mut self) -> Duration {
+        let start = Instant::now();
         if let Some(dir) = &self.dir {
             Memo::save(dir, &self.identity, &self.used);
         }
+        self.elapsed += start.elapsed();
+        self.elapsed
     }
 }
 

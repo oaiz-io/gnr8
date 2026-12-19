@@ -25,7 +25,10 @@ use gnr8::sdk::{
 
 use crate::analyze::facts::LiteralValue;
 use crate::analyze::helper::ExtractorIdentity;
-use crate::graph::exclusion::{target_view, unreached_schema_ids, Models};
+use crate::graph::direction::SchemaAdjacency;
+use crate::graph::exclusion::{
+    target_view_with_adjacency, unreached_schema_ids, validate_target_view, Models,
+};
 use crate::graph::{
     ApiGraph, DiagnosticCategory, Field, MediaExample, OperationDocsPolicy, OperationRuntimePolicy,
     PaginationMode, PaginationPolicy, Response, ResponseDocsPolicy, RuntimeHookKind, Schema,
@@ -232,30 +235,71 @@ impl<'a> SiblingSdk<'a> {
         }
     }
 
+    /// Whether this SDK target filters models (`!all_models`) or excludes operations.
+    #[must_use]
+    pub(crate) fn needs_schema_adjacency(&self) -> bool {
+        let all_models = match self {
+            Self::Go(t) => t.all_models,
+            Self::Python(t) => t.all_models,
+            Self::TypeScript(t) => t.all_models,
+        };
+        !all_models || !self.excluded_operations().is_empty()
+    }
+
     /// The graph this SDK reads: the operations it emits and the models they reach, together with
     /// the model roots it declares and, unless it opts out, the registered non-HTTP schemas, or
-    /// every model with `all_models`.
+    /// every model with `all_models`, reusing a precomputed [`SchemaAdjacency`] for `ir` when
+    /// available.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::Config`] when an exclusion matches no operation, a model root names no
     /// schema or several, or the declaration sets `all_models` beside a model root or
     /// `without_registered_schema_roots`.
-    pub(crate) fn view<'g>(
+    pub(crate) fn view_with_adjacency<'g>(
         &self,
         ir: &'g ApiGraph,
+        adj: Option<&SchemaAdjacency<'g>>,
     ) -> Result<std::borrow::Cow<'g, ApiGraph>, CoreError> {
-        target_view(ir, self.excluded_operations(), self.models()?, self.label())
+        target_view_with_adjacency(
+            ir,
+            self.excluded_operations(),
+            self.models()?,
+            self.label(),
+            adj,
+        )
+    }
+
+    /// Same as [`Self::view_with_adjacency`], validating exclusions and model roots without
+    /// building [`SchemaAdjacency`] or cloning the graph.
+    pub(crate) fn validate_view(&self, ir: &ApiGraph) -> Result<(), CoreError> {
+        validate_target_view(ir, self.excluded_operations(), self.models()?, self.label())
     }
 
     /// The schemas this SDK leaves out only because its operations and model roots do not reach
-    /// them: those `all_models` would emit and [`Self::view`] does not. Empty with `all_models`.
+    /// them: those `all_models` would emit and [`Self::view_with_adjacency`] does not. Empty with
+    /// `all_models`.
     ///
     /// # Errors
     ///
-    /// Returns the same configuration errors as [`Self::view`].
+    /// Returns the same configuration errors as [`Self::view_with_adjacency`].
     pub fn unreached_models(&self, ir: &ApiGraph) -> Result<Vec<String>, CoreError> {
-        unreached_schema_ids(ir, self.excluded_operations(), self.models()?, self.label())
+        self.unreached_models_with_adjacency(ir, None)
+    }
+
+    /// Same as [`Self::unreached_models`], reusing a precomputed [`SchemaAdjacency`] for `ir`.
+    pub(crate) fn unreached_models_with_adjacency<'g>(
+        &self,
+        ir: &'g ApiGraph,
+        adj: Option<&SchemaAdjacency<'g>>,
+    ) -> Result<Vec<String>, CoreError> {
+        unreached_schema_ids(
+            ir,
+            self.excluded_operations(),
+            self.models()?,
+            self.label(),
+            adj,
+        )
     }
 }
 
@@ -3451,6 +3495,94 @@ impl StaticFilesSources for StaticFiles {
     }
 }
 
+fn generate_gosdk(
+    target: &GoSdk,
+    ir: &ApiGraph,
+    out: &mut Artifacts,
+    cx: &Cx,
+    store: Option<&Store>,
+    gofmt_nanos: Option<&AtomicU64>,
+) -> Result<(), CoreError> {
+    if target.module.is_empty() {
+        return Err(CoreError::Config {
+            message: "GoSdk target has no module — call .module(\"example.com/acme/sdk\")"
+                .to_string(),
+        });
+    }
+    if target.dir.is_empty() {
+        return Err(CoreError::Config {
+            message: "GoSdk target has no output dir — call .to(\"sdk\")".to_string(),
+        });
+    }
+    if target.go_version.trim().is_empty() || target.go_version.chars().any(char::is_whitespace) {
+        return Err(CoreError::Config {
+            message: "GoSdk go_version must be a non-empty Go version without whitespace"
+                .to_string(),
+        });
+    }
+    if let Some(cli) = &target.cli {
+        validate_gosdk_cli(cli)?;
+    }
+    let projected = crate::graph::projection::for_generation(ir)?;
+    let ir = &*projected;
+    // Derive the package from the module path (the single source of truth) and generate via the
+    // existing deterministic SDK generator — never a re-implementation (AGENTS.md rules 2 & 3).
+    let package = sdk_package(&target.module)?;
+    let model = SdkModel::build(ir, &package, &ir.base_path, &target.layout)?;
+    // The SDK bundle, the contract test and the generated CLI are three `gofmt` runs of ONE
+    // generation. They share one formatter so the record this target writes back is everything
+    // the target used, not whichever of the three happened to finish last.
+    let mut formatter = crate::gosdk::Formatter::open(Some(&cache_dir(cx)), store)?;
+    let files = crate::gosdk::generate_files_with_layout(
+        ir,
+        &model.package,
+        &model.base_path,
+        &target.layout,
+        &mut formatter,
+    )?;
+    write_sdk_files(out, &target.dir, files)?;
+    if target.contract_tests {
+        // The suite is planned from the SAME projected graph the SDK was emitted from, so the
+        // assertions and the client can never describe two different contracts.
+        let plan = crate::verify::plan_contract_tests(ir)?;
+        if let Some(file) =
+            crate::gosdk::generate_contract_test(ir, &model.package, &plan, &mut formatter)?
+        {
+            out.create(
+                format!("{}/{}", target.dir.trim_end_matches('/'), file.name),
+                file.contents,
+            )?;
+        }
+    }
+    write_sdk_docs(out, SiblingSdk::Go(target), ir, &target.docs)?;
+    if let Some(cli) = &target.cli {
+        let cli_files =
+            crate::gosdk::generate_cli(ir, &target.module, &model.package, cli, &mut formatter)?;
+        for file in cli_files {
+            out.create(
+                format!("{}/{}", target.dir.trim_end_matches('/'), file.name),
+                file.contents,
+            )?;
+        }
+    }
+    let gofmt_elapsed = formatter.finish_timed();
+    if let Some(acc) = gofmt_nanos {
+        let nanos = u64::try_from(gofmt_elapsed.as_nanos()).unwrap_or(u64::MAX);
+        acc.fetch_add(nanos, Ordering::Relaxed);
+    }
+    if target.package_metadata {
+        out.create(
+            format!("{}/go.mod", target.dir.trim_end_matches('/')),
+            format!("module {}\n\ngo {}\n", target.module, target.go_version),
+        )?;
+        out.create(
+            format!("{}/PUBLISHING.md", target.dir.trim_end_matches('/')),
+            publishing_recipe("Go", &target.module, &target.package_info)?,
+        )?;
+    }
+    Ok(())
+}
+
 impl TargetExec for GoSdk {
     fn generate(
         &self,
@@ -3459,80 +3591,7 @@ impl TargetExec for GoSdk {
         cx: &Cx,
         store: Option<&Store>,
     ) -> Result<(), CoreError> {
-        if self.module.is_empty() {
-            return Err(CoreError::Config {
-                message: "GoSdk target has no module — call .module(\"example.com/acme/sdk\")"
-                    .to_string(),
-            });
-        }
-        if self.dir.is_empty() {
-            return Err(CoreError::Config {
-                message: "GoSdk target has no output dir — call .to(\"sdk\")".to_string(),
-            });
-        }
-        if self.go_version.trim().is_empty() || self.go_version.chars().any(char::is_whitespace) {
-            return Err(CoreError::Config {
-                message: "GoSdk go_version must be a non-empty Go version without whitespace"
-                    .to_string(),
-            });
-        }
-        if let Some(cli) = &self.cli {
-            validate_gosdk_cli(cli)?;
-        }
-        let projected = crate::graph::projection::for_generation(ir)?;
-        let ir = &*projected;
-        // Derive the package from the module path (the single source of truth) and generate via the
-        // existing deterministic SDK generator — never a re-implementation (AGENTS.md rules 2 & 3).
-        let package = sdk_package(&self.module)?;
-        let model = SdkModel::build(ir, &package, &ir.base_path, &self.layout)?;
-        // The SDK bundle, the contract test and the generated CLI are three `gofmt` runs of ONE
-        // generation. They share one formatter so the record this target writes back is everything
-        // the target used, not whichever of the three happened to finish last.
-        let mut formatter = crate::gosdk::Formatter::open(Some(&cache_dir(cx)), store)?;
-        let files = crate::gosdk::generate_files_with_layout(
-            ir,
-            &model.package,
-            &model.base_path,
-            &self.layout,
-            &mut formatter,
-        )?;
-        write_sdk_files(out, &self.dir, files)?;
-        if self.contract_tests {
-            // The suite is planned from the SAME projected graph the SDK was emitted from, so the
-            // assertions and the client can never describe two different contracts.
-            let plan = crate::verify::plan_contract_tests(ir)?;
-            if let Some(file) =
-                crate::gosdk::generate_contract_test(ir, &model.package, &plan, &mut formatter)?
-            {
-                out.create(
-                    format!("{}/{}", self.dir.trim_end_matches('/'), file.name),
-                    file.contents,
-                )?;
-            }
-        }
-        write_sdk_docs(out, SiblingSdk::Go(self), ir, &self.docs)?;
-        if let Some(cli) = &self.cli {
-            let cli_files =
-                crate::gosdk::generate_cli(ir, &self.module, &model.package, cli, &mut formatter)?;
-            for file in cli_files {
-                out.create(
-                    format!("{}/{}", self.dir.trim_end_matches('/'), file.name),
-                    file.contents,
-                )?;
-            }
-        }
-        formatter.finish();
-        if self.package_metadata {
-            out.create(
-                format!("{}/go.mod", self.dir.trim_end_matches('/')),
-                format!("module {}\n\ngo {}\n", self.module, self.go_version),
-            )?;
-            out.create(
-                format!("{}/PUBLISHING.md", self.dir.trim_end_matches('/')),
-                publishing_recipe("Go", &self.module, &self.package_info)?,
-            )?;
-        }
-        Ok(())
+        generate_gosdk(self, ir, out, cx, store, None)
     }
 
     /// The SDK output directory is the critical loop-safety anchor: the generated `*.go` files form a
@@ -4855,7 +4914,22 @@ pub fn generate_target(
     store: Option<&Store>,
     plan: &PlanTargets<'_>,
 ) -> Result<(), CoreError> {
-    let view = target_graph(spec, ir)?;
+    generate_target_with_adjacency(spec, ir, out, cx, store, plan, None, None)
+}
+
+/// Same as [`generate_target`], reusing a shared [`SchemaAdjacency`] and accumulating `gofmt` time.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_target_with_adjacency<'a>(
+    spec: &BuiltinTarget,
+    ir: &'a ApiGraph,
+    out: &mut Artifacts,
+    cx: &Cx,
+    store: Option<&Store>,
+    plan: &PlanTargets<'_>,
+    adj: Option<&SchemaAdjacency<'a>>,
+    gofmt_nanos: Option<&AtomicU64>,
+) -> Result<(), CoreError> {
+    let view = target_graph_with_adjacency(spec, ir, adj)?;
     let ir = &*view;
     match spec {
         BuiltinTarget::OpenApi31(t) => t.generate(ir, out, cx, store),
@@ -4867,7 +4941,7 @@ pub fn generate_target(
         }
         BuiltinTarget::GoSdk(t) => {
             crate::docs::patches::refuse_for_sdk_docs(SiblingSdk::Go(t), plan)?;
-            t.generate(ir, out, cx, store)
+            generate_gosdk(t, ir, out, cx, store, gofmt_nanos)
         }
         BuiltinTarget::PySdk(t) => {
             crate::docs::patches::refuse_for_sdk_docs(SiblingSdk::Python(t), plan)?;
@@ -4878,6 +4952,15 @@ pub fn generate_target(
             t.generate(ir, out, cx, store)
         }
         BuiltinTarget::RustModels(t) => t.generate(ir, out, cx, store),
+    }
+}
+
+/// Whether `spec` needs [`SchemaAdjacency`] to build its target view.
+#[must_use]
+pub(crate) fn target_needs_schema_adjacency(spec: &BuiltinTarget) -> bool {
+    match SiblingSdk::of(spec) {
+        Some(sdk) => sdk.needs_schema_adjacency(),
+        None => !excluded_operations(spec).is_empty(),
     }
 }
 
@@ -4895,7 +4978,7 @@ fn excluded_operations(spec: &BuiltinTarget) -> &[OperationSelector] {
 }
 
 /// The graph one declared target reads: the frozen graph without the operations it excludes, and,
-/// for an SDK, with only the models it emits ([`SiblingSdk::view`]). The other targets keep every
+/// for an SDK, with only the models it emits ([`SiblingSdk::view_with_adjacency`]). The other targets keep every
 /// model, because the OpenAPI document and the docs site publish the whole contract.
 ///
 /// Every output of a target — its files and each suite that verifies them — reads this one view, so
@@ -4905,13 +4988,20 @@ fn excluded_operations(spec: &BuiltinTarget) -> &[OperationSelector] {
 ///
 /// Returns [`CoreError::Config`] when an exclusion matches no operation, or an SDK's model
 /// declaration is invalid.
-pub(crate) fn target_graph<'a>(
+pub(crate) fn target_graph_with_adjacency<'a>(
     spec: &BuiltinTarget,
     ir: &'a ApiGraph,
+    adj: Option<&SchemaAdjacency<'a>>,
 ) -> Result<std::borrow::Cow<'a, ApiGraph>, CoreError> {
     match SiblingSdk::of(spec) {
-        Some(sdk) => sdk.view(ir),
-        None => target_view(ir, excluded_operations(spec), Models::All, spec.label()),
+        Some(sdk) => sdk.view_with_adjacency(ir, adj),
+        None => target_view_with_adjacency(
+            ir,
+            excluded_operations(spec),
+            Models::All,
+            spec.label(),
+            adj,
+        ),
     }
 }
 
@@ -4973,17 +5063,49 @@ pub fn target_contract_test_suites(
     spec: &BuiltinTarget,
     ir: &ApiGraph,
 ) -> Result<Vec<ContractTestSuite>, CoreError> {
-    let view = target_graph(spec, ir)?;
+    target_contract_test_suites_with_adjacency(spec, ir, None)
+}
+
+fn validate_target_graph(spec: &BuiltinTarget, ir: &ApiGraph) -> Result<(), CoreError> {
+    match SiblingSdk::of(spec) {
+        Some(sdk) => sdk.validate_view(ir),
+        None => validate_target_view(ir, excluded_operations(spec), Models::All, spec.label()),
+    }
+}
+
+/// Same as [`target_contract_test_suites`], reusing a precomputed [`SchemaAdjacency`] for `ir`
+/// when available and validating exclusions/model roots without cloning when contract tests are
+/// disabled.
+pub(crate) fn target_contract_test_suites_with_adjacency<'a>(
+    spec: &BuiltinTarget,
+    ir: &'a ApiGraph,
+    adj: Option<&SchemaAdjacency<'a>>,
+) -> Result<Vec<ContractTestSuite>, CoreError> {
+    let enabled = match spec {
+        BuiltinTarget::GoSdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
+        BuiltinTarget::PySdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
+        BuiltinTarget::TsSdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
+        BuiltinTarget::OpenApi31(_)
+        | BuiltinTarget::OpenApi31Json(_)
+        | BuiltinTarget::StaticFiles(_)
+        | BuiltinTarget::StaticDocs(_)
+        | BuiltinTarget::RustModels(_) => false,
+    };
+    if !enabled {
+        validate_target_graph(spec, ir)?;
+        return Ok(Vec::new());
+    }
+    let view = target_graph_with_adjacency(spec, ir, adj)?;
     let ir = &*view;
     match spec {
-        BuiltinTarget::OpenApi31(t) => t.contract_test_suites(ir),
-        BuiltinTarget::OpenApi31Json(t) => t.contract_test_suites(ir),
-        BuiltinTarget::StaticFiles(t) => t.contract_test_suites(ir),
-        BuiltinTarget::StaticDocs(_) => Ok(Vec::new()),
         BuiltinTarget::GoSdk(t) => t.contract_test_suites(ir),
         BuiltinTarget::PySdk(t) => t.contract_test_suites(ir),
         BuiltinTarget::TsSdk(t) => t.contract_test_suites(ir),
-        BuiltinTarget::RustModels(t) => t.contract_test_suites(ir),
+        BuiltinTarget::OpenApi31(_)
+        | BuiltinTarget::OpenApi31Json(_)
+        | BuiltinTarget::StaticFiles(_)
+        | BuiltinTarget::StaticDocs(_)
+        | BuiltinTarget::RustModels(_) => Ok(Vec::new()),
     }
 }
 
@@ -4994,6 +5116,16 @@ pub fn target_contract_test_suites(
 pub fn target_cli_help_suites(
     spec: &BuiltinTarget,
     ir: &ApiGraph,
+) -> Result<Vec<CliHelpSuite>, CoreError> {
+    target_cli_help_suites_with_adjacency(spec, ir, None)
+}
+
+/// Same as [`target_cli_help_suites`], reusing a precomputed [`SchemaAdjacency`] for `ir` when
+/// available.
+pub(crate) fn target_cli_help_suites_with_adjacency<'a>(
+    spec: &BuiltinTarget,
+    ir: &'a ApiGraph,
+    adj: Option<&SchemaAdjacency<'a>>,
 ) -> Result<Vec<CliHelpSuite>, CoreError> {
     let (dir, cli, target) = match spec {
         BuiltinTarget::GoSdk(t) => {
@@ -5032,7 +5164,7 @@ pub fn target_cli_help_suites(
         | BuiltinTarget::TsSdk(_)
         | BuiltinTarget::RustModels(_) => return Ok(Vec::new()),
     };
-    let view = target_graph(spec, ir)?;
+    let view = target_graph_with_adjacency(spec, ir, adj)?;
     let projected = crate::graph::projection::for_generation(&view)?;
     Ok(vec![CliHelpSuite {
         output_path: dir.trim_end_matches('/').to_string(),
@@ -5079,9 +5211,14 @@ pub fn sdk_docs_suites(
     plan: &PlanTargets<'_>,
 ) -> Result<Vec<crate::verify::DocsSnippetSuite>, CoreError> {
     // Each SDK samples its own view of the graph: the operations and models it emits.
+    let sdks: Vec<SiblingSdk<'_>> = plan.sdks().filter(SiblingSdk::emits_docs).collect();
+    let shared_adj = sdks
+        .iter()
+        .any(SiblingSdk::needs_schema_adjacency)
+        .then(|| SchemaAdjacency::build(ir));
     let mut suites = Vec::new();
-    for sdk in plan.sdks().filter(SiblingSdk::emits_docs) {
-        let view = sdk.view(ir)?;
+    for sdk in sdks {
+        let view = sdk.view_with_adjacency(ir, shared_adj.as_ref())?;
         suites.extend(sdk_docs_suites_over(&view, vec![sdk])?);
     }
     Ok(suites)
@@ -9508,6 +9645,38 @@ func (s Server) create(c *gin.Context) {
                 .map(|r| r.schema_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["pkg.Alpha", "pkg.Zebra"]
+        );
+    }
+
+    #[test]
+    fn disabled_contract_test_suites_still_validates_target_exclusions() {
+        let graph = ApiGraph::default();
+        let spec = BuiltinTarget::GoSdk(
+            GoSdk::new()
+                .to("sdks/go")
+                .module("example.com/sdk")
+                .without_contract_tests()
+                .exclude(OperationSelector::operation("nonexistentOp")),
+        );
+        let err = super::target_contract_test_suites(&spec, &graph)
+            .expect_err("disabled contract_tests must still reject invalid operation exclusions");
+        assert!(
+            err.to_string().contains("nonexistentOp"),
+            "unexpected error: {err}"
+        );
+
+        let bad_root = BuiltinTarget::GoSdk(
+            GoSdk::new()
+                .to("sdks/go")
+                .module("example.com/sdk")
+                .without_contract_tests()
+                .model_root("NoSuchSchema"),
+        );
+        let err = super::target_contract_test_suites(&bad_root, &graph)
+            .expect_err("disabled contract_tests must still reject invalid model roots");
+        assert!(
+            err.to_string().contains("NoSuchSchema"),
+            "unexpected error: {err}"
         );
     }
 }

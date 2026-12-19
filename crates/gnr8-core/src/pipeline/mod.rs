@@ -8,8 +8,12 @@
 //!
 //! Stage order is composition order. A pipeline with no custom stages never sends a work frame.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
 use gnr8::sdk::stage::PlanStage;
 
+use crate::graph::direction::SchemaAdjacency;
 use crate::graph::{ApiGraph, Diagnostic};
 use crate::sdk::{
     builtins, validate_artifact_paths, Artifact, Artifacts, BuiltinTarget, Cx, ReadinessTarget,
@@ -163,6 +167,66 @@ fn no_custom_span(kind: &str, indices: &[usize]) -> CoreError {
     no_custom_stage(kind, indices.first().copied().unwrap_or_default())
 }
 
+/// Optional post-emission planning work a pipeline caller may request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunOptions {
+    /// Plan contract-test and CLI help suites (`gnr8 verify`).
+    pub verification_suites: bool,
+    /// Compute the unreached-model summary for SDK targets (`gnr8 generate` when outputs change).
+    pub unreached_models: bool,
+}
+
+impl RunOptions {
+    /// Compute every optional summary and suite.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self {
+            verification_suites: true,
+            unreached_models: true,
+        }
+    }
+
+    /// Skip optional planning summaries that this command does not consume.
+    #[must_use]
+    pub const fn none() -> Self {
+        Self {
+            verification_suites: false,
+            unreached_models: false,
+        }
+    }
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self::all()
+    }
+}
+
+/// Per-phase wall-clock breakdown for one pipeline run (`-vv` diagnostics).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PipelineTimings {
+    /// Building/restoring, spawning, and completing the worker handshake.
+    pub worker: Duration,
+    /// Running the configured source extractor.
+    pub extract: Duration,
+    /// Running output-anchor exclusion, transforms, and post-transform diagnostic cleanup.
+    pub transforms: Duration,
+    /// Running directional generation projection (`projection::into_generation`).
+    pub projection: Duration,
+    /// Emitting targets, graph JSON rendering, and emission memo load/save.
+    pub emit: Duration,
+    /// Whether the built-in emission memo hit (`Some(true)`), missed (`Some(false)`), or was not keyed (`None`).
+    pub emission_memo_hit: Option<bool>,
+    /// Cumulative `gofmt` formatting time inside Go SDK emission.
+    pub gofmt: Duration,
+    /// Running built-in and custom post-processors.
+    pub posts: Duration,
+    /// Planning optional verification suites and unreached-model summaries.
+    pub verify_plan: Duration,
+    /// Shutting down and reaping the worker process.
+    pub worker_shutdown: Duration,
+}
+
 /// Everything one pipeline run produced.
 #[derive(Debug, Clone)]
 pub struct PipelineOutcome {
@@ -185,6 +249,8 @@ pub struct PipelineOutcome {
     /// The models each SDK target leaves out because nothing it emits reaches them, in plan order.
     /// A target that leaves none out is not listed.
     pub unreached_models: Vec<UnreachedModels>,
+    /// Per-phase timing breakdown for this pipeline run.
+    pub timings: PipelineTimings,
 }
 
 /// The models one SDK target leaves out because none of its operations or model roots reaches them.
@@ -236,6 +302,17 @@ pub fn unreached_models(
     plan: &StagePlan,
     ir: &ApiGraph,
 ) -> Result<Vec<UnreachedModels>, CoreError> {
+    let adj = plan_schema_adjacency(plan, ir, |spec| {
+        builtins::SiblingSdk::of(spec).is_some_and(|sdk| sdk.needs_schema_adjacency())
+    });
+    unreached_models_with_adjacency(plan, ir, adj.as_ref())
+}
+
+fn unreached_models_with_adjacency<'a>(
+    plan: &StagePlan,
+    ir: &'a ApiGraph,
+    adj: Option<&SchemaAdjacency<'a>>,
+) -> Result<Vec<UnreachedModels>, CoreError> {
     let mut unreached = Vec::new();
     for stage in &plan.targets {
         let PlanStage::Builtin(spec) = stage else {
@@ -244,7 +321,7 @@ pub fn unreached_models(
         let Some(sdk) = builtins::SiblingSdk::of(spec) else {
             continue;
         };
-        let mut schemas = sdk.unreached_models(ir)?;
+        let mut schemas = sdk.unreached_models_with_adjacency(ir, adj)?;
         if schemas.is_empty() {
             continue;
         }
@@ -267,12 +344,25 @@ pub fn contract_test_suites(
     plan: &StagePlan,
     ir: &ApiGraph,
 ) -> Result<Vec<ContractTestSuite>, CoreError> {
+    let adj = plan_schema_adjacency(plan, ir, |spec| {
+        target_has_contract_tests(spec) && builtins::target_needs_schema_adjacency(spec)
+    });
+    contract_test_suites_with_adjacency(plan, ir, adj.as_ref())
+}
+
+fn contract_test_suites_with_adjacency<'a>(
+    plan: &StagePlan,
+    ir: &'a ApiGraph,
+    adj: Option<&SchemaAdjacency<'a>>,
+) -> Result<Vec<ContractTestSuite>, CoreError> {
     let mut suites = Vec::new();
     for stage in &plan.targets {
         // A custom target is the user's own code; gnr8 has no emitter for its wire contract and does
         // not invent one.
         if let PlanStage::Builtin(spec) = stage {
-            suites.extend(builtins::target_contract_test_suites(spec, ir)?);
+            suites.extend(builtins::target_contract_test_suites_with_adjacency(
+                spec, ir, adj,
+            )?);
         }
     }
     Ok(suites)
@@ -286,13 +376,63 @@ pub fn cli_help_suites(
     plan: &StagePlan,
     ir: &ApiGraph,
 ) -> Result<Vec<crate::verify::CliHelpSuite>, CoreError> {
+    let adj = plan_schema_adjacency(plan, ir, |spec| {
+        target_has_cli_help(spec) && builtins::target_needs_schema_adjacency(spec)
+    });
+    cli_help_suites_with_adjacency(plan, ir, adj.as_ref())
+}
+
+fn cli_help_suites_with_adjacency<'a>(
+    plan: &StagePlan,
+    ir: &'a ApiGraph,
+    adj: Option<&SchemaAdjacency<'a>>,
+) -> Result<Vec<crate::verify::CliHelpSuite>, CoreError> {
     let mut suites = Vec::new();
     for stage in &plan.targets {
         if let PlanStage::Builtin(spec) = stage {
-            suites.extend(builtins::target_cli_help_suites(spec, ir)?);
+            suites.extend(builtins::target_cli_help_suites_with_adjacency(
+                spec, ir, adj,
+            )?);
         }
     }
     Ok(suites)
+}
+
+fn plan_schema_adjacency<'a>(
+    plan: &StagePlan,
+    ir: &'a ApiGraph,
+    predicate: impl Fn(&BuiltinTarget) -> bool,
+) -> Option<SchemaAdjacency<'a>> {
+    plan.targets
+        .iter()
+        .any(|stage| matches!(stage, PlanStage::Builtin(spec) if predicate(spec)))
+        .then(|| SchemaAdjacency::build(ir))
+}
+
+fn target_has_contract_tests(spec: &BuiltinTarget) -> bool {
+    match spec {
+        BuiltinTarget::GoSdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
+        BuiltinTarget::PySdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
+        BuiltinTarget::TsSdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
+        BuiltinTarget::OpenApi31(_)
+        | BuiltinTarget::OpenApi31Json(_)
+        | BuiltinTarget::StaticFiles(_)
+        | BuiltinTarget::StaticDocs(_)
+        | BuiltinTarget::RustModels(_) => false,
+    }
+}
+
+fn target_has_cli_help(spec: &BuiltinTarget) -> bool {
+    match spec {
+        BuiltinTarget::GoSdk(t) => t.cli.is_some(),
+        BuiltinTarget::PySdk(t) => t.cli.is_some(),
+        BuiltinTarget::OpenApi31(_)
+        | BuiltinTarget::OpenApi31Json(_)
+        | BuiltinTarget::StaticFiles(_)
+        | BuiltinTarget::StaticDocs(_)
+        | BuiltinTarget::TsSdk(_)
+        | BuiltinTarget::RustModels(_) => false,
+    }
 }
 
 /// Collect the docs code-sample suites a plan's `StaticDocs` targets declare.
@@ -397,6 +537,16 @@ pub fn build_ir(
     runner: &mut dyn StageRunner,
     store: Option<&Store>,
 ) -> Result<ApiGraph, CoreError> {
+    let (ir, _, _) = build_ir_timed(plan, cx, runner, store)?;
+    Ok(ir)
+}
+
+fn build_ir_timed(
+    plan: &StagePlan,
+    cx: &Cx,
+    runner: &mut dyn StageRunner,
+    store: Option<&Store>,
+) -> Result<(ApiGraph, Duration, Duration), CoreError> {
     let source = match plan.sources.as_slice() {
         [single] => single,
         [] => {
@@ -417,11 +567,14 @@ pub fn build_ir(
         }
     };
 
+    let extract_start = Instant::now();
     let mut ir = match source {
         PlanStage::Builtin(spec) => builtins::load_source(spec, cx, store)?,
         PlanStage::Custom { index, .. } => runner.load_source(*index)?,
     };
+    let extract_elapsed = extract_start.elapsed();
 
+    let transforms_start = Instant::now();
     // Loop safety: drop any operation/schema/diagnostic whose source lives under one of THIS
     // pipeline's own target outputs — or under the `.gnr8/` workspace dir — so a target never
     // re-ingests gnr8's own previously-generated output sitting in the analyzed tree.
@@ -441,7 +594,8 @@ pub fn build_ir(
     // responses reach the schema or the schema is gone.
     crate::graph::direction::retain_decoded_null_acceptance_diagnostics(&mut ir);
     resolve_security_diagnostics(&mut ir);
-    Ok(ir)
+    let transforms_elapsed = transforms_start.elapsed();
+    Ok((ir, extract_elapsed, transforms_elapsed))
 }
 
 fn resolve_security_diagnostics(ir: &mut ApiGraph) {
@@ -486,17 +640,70 @@ pub fn run(
     runner: &mut dyn StageRunner,
     store: Option<&Store>,
 ) -> Result<PipelineOutcome, CoreError> {
-    let ir = build_ir(plan, cx, runner, store)?;
+    run_with_options(plan, cx, runner, store, RunOptions::all())
+}
+
+fn plan_needs_post_emit_adjacency(plan: &StagePlan, options: RunOptions) -> bool {
+    (options.verification_suites
+        && plan.targets.iter().any(|stage| {
+            matches!(
+                stage,
+                PlanStage::Builtin(spec)
+                    if (target_has_contract_tests(spec) || target_has_cli_help(spec))
+                        && builtins::target_needs_schema_adjacency(spec)
+            )
+        }))
+        || (options.unreached_models
+            && plan.targets.iter().any(|stage| {
+                matches!(
+                    stage,
+                    PlanStage::Builtin(spec)
+                        if builtins::SiblingSdk::of(spec)
+                            .is_some_and(|sdk| sdk.needs_schema_adjacency())
+                )
+            }))
+}
+
+/// Run the whole plan, computing only the optional post-emission summaries `options` requests.
+///
+/// # Errors
+///
+/// Propagates any stage's typed failure, or [`CoreError::ArtifactOwnership`] when the finished
+/// artifact set contains a path this host cannot portably write.
+pub fn run_with_options(
+    plan: &StagePlan,
+    cx: &Cx,
+    runner: &mut dyn StageRunner,
+    store: Option<&Store>,
+    options: RunOptions,
+) -> Result<PipelineOutcome, CoreError> {
+    let mut timings = PipelineTimings::default();
+    let (ir, extract_elapsed, transforms_elapsed) = build_ir_timed(plan, cx, runner, store)?;
+    timings.extract = extract_elapsed;
+    timings.transforms = transforms_elapsed;
     let mut diagnostics: Vec<Diagnostic> = ir.diagnostics.clone();
     let source_files = distinct_source_files(&ir);
 
     // Projection belongs at the artifact boundary. The graph artifact is always emitted, including
     // for a pipeline with no configured targets, so it follows the same one deterministic path.
+    let projection_start = Instant::now();
     let mut generation_ir = crate::graph::projection::into_generation(ir)?;
+    timings.projection = projection_start.elapsed();
+
+    let emit_start = Instant::now();
     let mut files: Vec<Artifact> = Vec::new();
-    let rendered_graph = emit(plan, &mut generation_ir, &mut files, cx, runner, store)?;
+    let EmitResult {
+        rendered_graph,
+        memo_hit,
+        gofmt,
+    } = emit(plan, &mut generation_ir, &mut files, cx, runner, store)?;
+    timings.emit = emit_start.elapsed();
+    timings.emission_memo_hit = memo_hit;
+    timings.gofmt = gofmt;
+
     let mut artifacts = Artifacts::from_files(files);
 
+    let posts_start = Instant::now();
     for span in stage_spans(&plan.posts) {
         match span {
             StageSpan::Builtin(position, spec) => {
@@ -512,6 +719,7 @@ pub fn run(
             }
         }
     }
+    timings.posts = posts_start.elapsed();
 
     // Stages raise diagnostics on the set they were handed, so both sides report: built-in posts
     // ran against this accumulator in-process, and a custom post ran in the worker and sent its
@@ -521,9 +729,25 @@ pub fn run(
 
     // This internal artifact is intentionally created after post-processors. Formatters and banner
     // writers apply to user-configured target output; the versioned graph must remain exact JSON.
-    let contract_test_suites = contract_test_suites(plan, &generation_ir)?;
-    let cli_help_suites = cli_help_suites(plan, &generation_ir)?;
-    let unreached_models = unreached_models(plan, &generation_ir)?;
+    let verify_plan_start = Instant::now();
+    let shared_adj = plan_needs_post_emit_adjacency(plan, options)
+        .then(|| SchemaAdjacency::build(&generation_ir));
+    let contract_test_suites = if options.verification_suites {
+        contract_test_suites_with_adjacency(plan, &generation_ir, shared_adj.as_ref())?
+    } else {
+        Vec::new()
+    };
+    let cli_help_suites = if options.verification_suites {
+        cli_help_suites_with_adjacency(plan, &generation_ir, shared_adj.as_ref())?
+    } else {
+        Vec::new()
+    };
+    let unreached_models = if options.unreached_models {
+        unreached_models_with_adjacency(plan, &generation_ir, shared_adj.as_ref())?
+    } else {
+        Vec::new()
+    };
+    timings.verify_plan = verify_plan_start.elapsed();
 
     artifacts.begin_stage("gnr8:GraphArtifact");
     artifacts.create(crate::graph_artifact::GRAPH_ARTIFACT_PATH, rendered_graph?)?;
@@ -540,7 +764,14 @@ pub fn run(
         cli_help_suites,
         source_files,
         unreached_models,
+        timings,
     })
+}
+
+struct EmitResult {
+    rendered_graph: Result<String, CoreError>,
+    memo_hit: Option<bool>,
+    gofmt: Duration,
 }
 
 /// Fold a built-in target's finished files into the accumulated set, keeping it sorted by path.
@@ -559,6 +790,7 @@ pub fn run(
 /// # Errors
 ///
 /// Returns a target's own failure, or an ownership failure when two of them claim one path.
+#[allow(clippy::too_many_lines)]
 fn emit(
     plan: &StagePlan,
     generation_ir: &mut ApiGraph,
@@ -566,7 +798,7 @@ fn emit(
     cx: &Cx,
     runner: &mut dyn StageRunner,
     store: Option<&Store>,
-) -> Result<Result<String, CoreError>, CoreError> {
+) -> Result<EmitResult, CoreError> {
     // Every target, including a user-defined one, receives the same canonical directional graph.
     // `build_ir` and `inspect` intentionally retain the unsplit source facts; the projection
     // belongs at the artifact boundary.
@@ -596,9 +828,18 @@ fn emit(
     let emission_key = emission::key(generation_ir, &builtin_targets);
     let restored = emission_key
         .as_deref()
-        .and_then(|key| emission::load(cx, key, builtin_targets.len()));
+        .and_then(|key| emission::load(cx, key, builtin_targets.len(), store));
+    let memo_hit = emission_key.as_ref().map(|_| restored.is_some());
     let graph = &*generation_ir;
-    std::thread::scope(|scope| -> Result<Result<String, CoreError>, CoreError> {
+    let shared_adj = (restored.is_none()
+        && builtin_targets
+            .iter()
+            .any(|(_, spec)| builtins::target_needs_schema_adjacency(spec)))
+    .then(|| SchemaAdjacency::build(graph));
+    let adj_ref = shared_adj.as_ref();
+    let gofmt_nanos = AtomicU64::new(0);
+    let gofmt_ref = &gofmt_nanos;
+    std::thread::scope(|scope| -> Result<EmitResult, CoreError> {
         let mut emitted = match restored {
             Some(emission::Emission {
                 groups,
@@ -608,8 +849,14 @@ fn emit(
                 graph_artifact,
             },
             None => Emitted::Running {
-                rendering_graph: scope
-                    .spawn(move || crate::graph_artifact::GraphArtifact::json_for(graph)),
+                rendering_graph: std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, move || {
+                        crate::graph_artifact::GraphArtifact::json_for(graph)
+                    })
+                    .map_err(|err| CoreError::SdkGen {
+                        message: format!("failed to spawn graph artifact worker thread: {err}"),
+                    }),
                 started: crate::parallel::run_ahead(
                     scope,
                     builtin_targets
@@ -619,13 +866,15 @@ fn emit(
                             move || {
                                 let mut out = Artifacts::new();
                                 out.begin_stage(builtin_target_producer(position, spec));
-                                builtins::generate_target(
+                                builtins::generate_target_with_adjacency(
                                     spec,
                                     graph,
                                     &mut out,
                                     cx,
                                     store,
                                     &plan_targets,
+                                    adj_ref,
+                                    Some(gofmt_ref),
                                 )?;
                                 Ok(out.into_files())
                             }
@@ -653,9 +902,13 @@ fn emit(
         if let (Some(key), Some(recorder), Ok(graph_artifact)) =
             (emission_key.as_deref(), unrecorded, rendered.as_ref())
         {
-            emission::save(cx, key, recorder, graph_artifact);
+            emission::save(cx, key, recorder, graph_artifact, store);
         }
-        Ok(rendered)
+        Ok(EmitResult {
+            rendered_graph: rendered,
+            memo_hit,
+            gofmt: Duration::from_nanos(gofmt_nanos.load(Ordering::Relaxed)),
+        })
     })
 }
 
@@ -669,7 +922,8 @@ enum Emitted<'scope> {
     /// Running now: each group is taken back as its thread finishes, so a custom target's worker
     /// time overlaps the built-in renders that have not been placed yet.
     Running {
-        rendering_graph: std::thread::ScopedJoinHandle<'scope, Result<String, CoreError>>,
+        rendering_graph:
+            Result<std::thread::ScopedJoinHandle<'scope, Result<String, CoreError>>, CoreError>,
         started: crate::parallel::Started<'scope, Vec<Artifact>>,
         recorder: emission::Recorder,
     },
@@ -710,11 +964,14 @@ impl Emitted<'_> {
                 recorder,
                 ..
             } => {
-                let rendered = rendering_graph.join().unwrap_or_else(|_| {
-                    Err(CoreError::SdkGen {
-                        message: "a generation worker thread stopped unexpectedly".to_string(),
-                    })
-                });
+                let rendered = match rendering_graph {
+                    Ok(handle) => handle.join().unwrap_or_else(|_| {
+                        Err(CoreError::SdkGen {
+                            message: "a generation worker thread stopped unexpectedly".to_string(),
+                        })
+                    }),
+                    Err(err) => Err(err),
+                };
                 (rendered, Some(recorder))
             }
             Self::Recorded { graph_artifact, .. } => (Ok(graph_artifact), None),
@@ -779,11 +1036,33 @@ fn require_no_dropped_artifacts(
     sent: &[String],
     produced: &[Artifact],
 ) -> Result<(), CoreError> {
-    let kept: std::collections::BTreeSet<&str> = produced
-        .iter()
-        .map(|artifact| artifact.path.as_str())
-        .collect();
-    if let Some(dropped) = sent.iter().find(|path| !kept.contains(path.as_str())) {
+    let sent_sorted = sent.windows(2).all(|pair| pair[0] <= pair[1]);
+    let produced_sorted = produced.windows(2).all(|pair| pair[0].path <= pair[1].path);
+    let dropped = if sent_sorted && produced_sorted {
+        let mut produced_index = 0usize;
+        let mut missing = None;
+        for path in sent {
+            while produced_index < produced.len()
+                && produced[produced_index].path.as_str() < path.as_str()
+            {
+                produced_index += 1;
+            }
+            if produced_index >= produced.len()
+                || produced[produced_index].path.as_str() != path.as_str()
+            {
+                missing = Some(path);
+                break;
+            }
+        }
+        missing
+    } else {
+        let kept: std::collections::HashSet<&str> = produced
+            .iter()
+            .map(|artifact| artifact.path.as_str())
+            .collect();
+        sent.iter().find(|path| !kept.contains(path.as_str()))
+    };
+    if let Some(dropped) = dropped {
         let index = indices.first().copied().unwrap_or_default();
         return Err(CoreError::Protocol {
             message: format!(
@@ -1403,7 +1682,19 @@ mod tests {
         bytes[at..at + to.len()].copy_from_slice(to);
         std::fs::write(&record, &bytes).unwrap();
 
+        // A same-length corruption without a matching integrity digest is rejected and re-emitted.
+        let rejected = run(&plan, &cx, &mut RecordingRunner::default(), None).unwrap();
+        assert_eq!(rejected.timings.emission_memo_hit, Some(false));
+        assert!(
+            document_of(&rejected).starts_with("openapi: 3.1.0"),
+            "an unsealed same-length tamper must be rejected and re-emitted"
+        );
+
+        // With a matching integrity digest, the second run serves the recorded bytes directly.
+        crate::pipeline::emission::reseal_for_test(&mut bytes);
+        std::fs::write(&record, &bytes).unwrap();
         let restored = run(&plan, &cx, &mut RecordingRunner::default(), None).unwrap();
+        assert_eq!(restored.timings.emission_memo_hit, Some(true));
         assert!(
             document_of(&restored).starts_with("openapi: 9.9.9"),
             "the second run served the record, it did not emit again: {}",
@@ -1851,5 +2142,158 @@ mod tests {
             .plan();
         let err = super::docs_suites(&with_site, &graph).unwrap_err();
         assert!(err.to_string().contains("reserved"), "{err}");
+    }
+
+    struct StaticGraphRunner(ApiGraph);
+
+    impl StageRunner for StaticGraphRunner {
+        fn load_source(&mut self, _index: usize) -> Result<ApiGraph, CoreError> {
+            Ok(self.0.clone())
+        }
+        fn apply_transforms(
+            &mut self,
+            _indices: &[usize],
+            graph: ApiGraph,
+        ) -> Result<ApiGraph, CoreError> {
+            Ok(graph)
+        }
+        fn freeze_graph(&mut self, _graph: &mut ApiGraph) -> Result<(), CoreError> {
+            Ok(())
+        }
+        fn generate_targets(
+            &mut self,
+            _indices: &[usize],
+            artifacts: Vec<Artifact>,
+        ) -> Result<Vec<Artifact>, CoreError> {
+            Ok(artifacts)
+        }
+        fn run_posts(
+            &mut self,
+            _indices: &[usize],
+            artifacts: Vec<Artifact>,
+        ) -> Result<Vec<Artifact>, CoreError> {
+            Ok(artifacts)
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn run_with_options_gates_verification_suites_and_unreached_models() {
+        let root = unique_temp_dir("run-with-options");
+        std::fs::create_dir_all(root.join(crate::lifecycle::WORKSPACE_DIR).join("cache")).unwrap();
+        let cx = Cx::new(root.clone());
+
+        let graph: ApiGraph = serde_json::from_value(serde_json::json!({
+            "module": "example.com/app",
+            "base_path": "/v1",
+            "title": "App",
+            "diagnostics": [],
+            "security": [],
+            "operations": [
+                {
+                    "id": "getItem",
+                    "method": "GET",
+                    "path": "/items/{id}",
+                    "handler": "GetItem",
+                    "params": [
+                        {
+                            "name": "id",
+                            "location": "path",
+                            "required": true,
+                            "schema": {"type": "primitive", "of": {"prim": "string"}},
+                            "provenance": {"file": "a.go", "start_line": 1, "end_line": 1}
+                        }
+                    ],
+                    "request_body": null,
+                    "responses": [
+                        {
+                            "status": 200,
+                            "body": {"ref_id": "pkg.Item"},
+                            "body_kind": "json"
+                        }
+                    ],
+                    "provenance": {"file": "a.go", "start_line": 1, "end_line": 1}
+                }
+            ],
+            "schemas": [
+                {
+                    "id": "pkg.Item",
+                    "name": "Item",
+                    "body": {
+                        "type": "object",
+                        "of": [
+                            {
+                                "json_name": "id",
+                                "serializer_may_omit": false,
+                                "deserializer_accepts_absent": false,
+                                "deserializer_accepts_null": false,
+                                "serializer_may_emit_null": false,
+                                "validator_requires_presence": true,
+                                "validator_rejects_null": true,
+                                "schema": {"type": "primitive", "of": {"prim": "string"}}
+                            }
+                        ]
+                    },
+                    "provenance": {"file": "a.go", "start_line": 2, "end_line": 2}
+                },
+                {
+                    "id": "pkg.Orphan",
+                    "name": "Orphan",
+                    "body": {"type": "primitive", "of": {"prim": "string"}},
+                    "provenance": {"file": "a.go", "start_line": 3, "end_line": 3}
+                }
+            ]
+        }))
+        .unwrap();
+
+        let plan = Pipeline::new()
+            .source(Custom(CustomSource))
+            .target(decl::TsSdk::new().to("sdk/ts").module("@acme/sdk"))
+            .plan();
+
+        let make_runner = || StaticGraphRunner(graph.clone());
+
+        let full = super::run_with_options(
+            &plan,
+            &cx,
+            &mut make_runner(),
+            None,
+            super::RunOptions::all(),
+        )
+        .unwrap();
+        assert_eq!(full.contract_test_suites.len(), 1);
+        assert_eq!(full.unreached_models.len(), 1);
+        assert_eq!(full.unreached_models[0].schemas, vec!["pkg.Orphan"]);
+        assert_eq!(full.timings.emission_memo_hit, Some(false));
+
+        let none = super::run_with_options(
+            &plan,
+            &cx,
+            &mut make_runner(),
+            None,
+            super::RunOptions::none(),
+        )
+        .unwrap();
+        assert_eq!(none.contract_test_suites.len(), 0);
+        assert_eq!(none.cli_help_suites.len(), 0);
+        assert_eq!(none.unreached_models.len(), 0);
+        assert_eq!(none.timings.emission_memo_hit, Some(true));
+        assert_eq!(none.artifacts, full.artifacts);
+
+        let verify_only = super::run_with_options(
+            &plan,
+            &cx,
+            &mut make_runner(),
+            None,
+            super::RunOptions {
+                verification_suites: true,
+                unreached_models: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(verify_only.contract_test_suites.len(), 1);
+        assert_eq!(verify_only.unreached_models.len(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

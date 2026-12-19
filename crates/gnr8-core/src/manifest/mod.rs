@@ -310,6 +310,18 @@ impl Manifest {
         }
     }
 
+    /// Render the canonical pretty-printed JSON bytes for this manifest (current version,
+    /// path-sorted entries).
+    fn canonical_json(&self) -> Result<String, crate::CoreError> {
+        let normalized = Manifest {
+            version: MANIFEST_VERSION,
+            files: Self::normalized_files(self.files.clone()),
+        };
+        serde_json::to_string_pretty(&normalized).map_err(|err| crate::CoreError::Manifest {
+            message: format!("failed to serialize manifest: {err}"),
+        })
+    }
+
     /// Persist the manifest to `<gnr8_dir>/cache/manifest.json`, creating `cache/` if needed.
     ///
     /// Writes the current schema version and sorts `files` by path before serializing so the JSON
@@ -326,16 +338,7 @@ impl Manifest {
             message: format!("manifest path {} has no parent directory", path.display()),
         })?;
 
-        // Serialize a normalized view: current version + path-sorted entries (deterministic diff).
-        let normalized = Manifest {
-            version: MANIFEST_VERSION,
-            files: Self::normalized_files(self.files.clone()),
-        };
-        let json = serde_json::to_string_pretty(&normalized).map_err(|err| {
-            crate::CoreError::Manifest {
-                message: format!("failed to serialize manifest: {err}"),
-            }
-        })?;
+        let json = self.canonical_json()?;
 
         // A run that changed no output records the same ownership it recorded last time, and the
         // file on disk already holds those exact bytes — durably, because publishing them is what
@@ -389,16 +392,38 @@ impl Manifest {
 /// Returns [`crate::CoreError::Manifest`] only for a real read I/O error (NOT for an absent or
 /// corrupt file, both of which yield the empty default). Never panics.
 pub fn load(gnr8_dir: &Path) -> Result<Manifest, crate::CoreError> {
+    load_with_canonical_flag(gnr8_dir).map(|(manifest, _)| manifest)
+}
+
+/// Load the manifest and report whether `<gnr8_dir>/cache/manifest.json` already exists on disk in
+/// canonical current-version, strictly path-sorted form.
+pub(crate) fn load_with_canonical_flag(
+    gnr8_dir: &Path,
+) -> Result<(Manifest, bool), crate::CoreError> {
     let path = gnr8_dir.join(MANIFEST_REL);
     match std::fs::read(&path) {
         Ok(bytes) => {
             // Corrupt/unparseable cache ⇒ regenerate-from-scratch (empty default), never an error.
-            let manifest = serde_json::from_slice::<Manifest>(&bytes)
-                .unwrap_or_else(|_| Manifest::empty_current());
-            Ok(manifest.normalized())
+            match serde_json::from_slice::<Manifest>(&bytes) {
+                Ok(manifest) => {
+                    let normalized = manifest.normalized();
+                    let strictly_sorted = normalized
+                        .files
+                        .windows(2)
+                        .all(|pair| pair[0].path < pair[1].path);
+                    let canonical = strictly_sorted
+                        && normalized
+                            .canonical_json()
+                            .is_ok_and(|json| bytes == json.as_bytes());
+                    Ok((normalized, canonical))
+                }
+                Err(_) => Ok((Manifest::empty_current(), false)),
+            }
         }
         // Absent ⇒ graceful empty default (first run).
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Manifest::empty_current()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Ok((Manifest::empty_current(), false))
+        }
         // A real I/O error (permission denied, etc.) is a typed error, not a silent empty.
         Err(err) => Err(crate::CoreError::Manifest {
             message: format!("failed to read {}: {err}", path.display()),

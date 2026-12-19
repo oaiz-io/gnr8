@@ -44,7 +44,12 @@
 //! created, is full, or holds a corrupt entry is a *miss*: the caller derives the fact the one way it
 //! always could. Deleting the whole directory is always safe.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
+
+static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Overrides where the store lives, or turns sharing off.
 ///
@@ -81,6 +86,8 @@ pub enum Namespace {
     GoGinSource,
     /// `gofmt` answers for one emitted source set, keyed by the formatter and that set.
     GofmtMemo,
+    /// Built-in target emission memos, keyed by host, declarations, formatter, and projected graph.
+    EmissionMemo,
 }
 
 impl Namespace {
@@ -90,6 +97,14 @@ impl Namespace {
             Self::Worker => root.join("worker"),
             Self::GoGinSource => root.join("sources").join("go-gin"),
             Self::GofmtMemo => root.join("gofmt"),
+            Self::EmissionMemo => root.join("emission"),
+        }
+    }
+
+    const fn extension(self) -> &'static str {
+        match self {
+            Self::Worker | Self::GoGinSource | Self::GofmtMemo => "json",
+            Self::EmissionMemo => "memo",
         }
     }
 }
@@ -135,12 +150,72 @@ impl Store {
         std::fs::read(self.entry_path(namespace, key)?).ok()
     }
 
+    /// The bytes recorded for `key`, or `None` when absent, non-regular, or larger than `max_bytes`.
+    ///
+    /// Inspects `symlink_metadata` before opening (so symlinks and FIFOs are skipped) and reads
+    /// through `Read::take(max_bytes + 1)` so an oversized or concurrently growing file cannot
+    /// exhaust memory.
+    #[must_use]
+    pub fn read_bounded(&self, namespace: Namespace, key: &str, max_bytes: u64) -> Option<Vec<u8>> {
+        use std::io::Read;
+
+        let path = self.entry_path(namespace, key)?;
+        let link_meta = std::fs::symlink_metadata(&path).ok()?;
+        if link_meta.file_type().is_symlink() || !link_meta.is_file() || link_meta.len() > max_bytes
+        {
+            return None;
+        }
+        let file = std::fs::File::open(&path).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() || meta.len() > max_bytes {
+            return None;
+        }
+        let limit = max_bytes.saturating_add(1);
+        let mut bytes =
+            Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
+        file.take(limit).read_to_end(&mut bytes).ok()?;
+        if u64::try_from(bytes.len()).is_ok_and(|len| len <= max_bytes) {
+            Some(bytes)
+        } else {
+            None
+        }
+    }
+
     /// Record `bytes` for `key`, doing nothing at all if that is not possible.
     pub fn publish(&self, namespace: Namespace, key: &str, bytes: &[u8]) {
         let Some(path) = self.entry_path(namespace, key) else {
             return;
         };
         let _ = write_atomically(&path, bytes);
+    }
+
+    /// Record `bytes` for `key` when within `max_entry_bytes`, then prune oldest sibling entries
+    /// in `namespace` if entry count exceeds `max_entries` or total size exceeds `max_total_bytes`.
+    pub fn publish_bounded(
+        &self,
+        namespace: Namespace,
+        key: &str,
+        bytes: &[u8],
+        max_entry_bytes: u64,
+        max_entries: usize,
+        max_total_bytes: u64,
+    ) {
+        if !u64::try_from(bytes.len()).is_ok_and(|len| len <= max_entry_bytes) {
+            return;
+        }
+        let Some(path) = self.entry_path(namespace, key) else {
+            return;
+        };
+        if write_atomically(&path, bytes).is_err() {
+            return;
+        }
+        prune_namespace(
+            &namespace.dir(&self.root),
+            namespace,
+            &path,
+            max_entries,
+            max_total_bytes,
+        );
     }
 
     /// Delete the entry for `key`, which a caller does when it proved the entry is not usable.
@@ -180,9 +255,20 @@ impl Store {
         if create_dir_all_private(parent).is_err() {
             return;
         }
-        let temporary = temporary_beside(&path);
-        if std::fs::copy(source, &temporary).is_err() || std::fs::rename(&temporary, &path).is_err()
-        {
+        let Ok(mut src) = std::fs::File::open(source) else {
+            return;
+        };
+        let Ok(src_permissions) = src.metadata().map(|meta| meta.permissions()) else {
+            return;
+        };
+        let Ok((temporary, mut dst)) = create_unique_temporary(&path) else {
+            return;
+        };
+        let write_ok = std::io::copy(&mut src, &mut dst).is_ok()
+            && dst.flush().is_ok()
+            && dst.set_permissions(src_permissions).is_ok();
+        drop(dst);
+        if !write_ok || std::fs::rename(&temporary, &path).is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
     }
@@ -193,7 +279,7 @@ impl Store {
             namespace
                 .dir(&self.root)
                 .join(shard(key)?)
-                .join(format!("{key}.json")),
+                .join(format!("{key}.{}", namespace.extension())),
         )
     }
 }
@@ -213,8 +299,9 @@ fn shard(key: &str) -> Option<String> {
 
 /// Publish `bytes` at `path` so a reader sees either the whole file or no file.
 ///
-/// The temporary carries the writer's pid, so two processes publishing at once never collide, and
-/// the rename happens inside the destination directory, so it is a rename rather than a copy.
+/// The temporary carries both pid and a per-process monotonic sequence created with
+/// `create_new(true)`, so concurrent writers in the same or separate processes never collide, and
+/// the rename happens inside the destination directory.
 fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let Some(parent) = path.parent() else {
         return Err(std::io::Error::other(
@@ -222,11 +309,13 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         ));
     };
     create_dir_all_private(parent)?;
-    let temporary = temporary_beside(path);
-    if let Err(err) = std::fs::write(&temporary, bytes) {
+    let (temporary, mut file) = create_unique_temporary(path)?;
+    if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
+        drop(file);
         let _ = std::fs::remove_file(&temporary);
         return Err(err);
     }
+    drop(file);
     if let Err(err) = std::fs::rename(&temporary, path) {
         let _ = std::fs::remove_file(&temporary);
         return Err(err);
@@ -234,12 +323,110 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A temporary name beside `path`, unique to this process.
-fn temporary_beside(path: &Path) -> PathBuf {
+/// Create a unique temporary file beside `path` using `create_new(true)`.
+fn create_unique_temporary(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
     let name = path
         .file_name()
         .map_or_else(|| "entry".to_string(), |name| name.to_string_lossy().into());
-    path.with_file_name(format!(".{name}.{}.tmp", std::process::id()))
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temporary = path.with_file_name(format!(".{name}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "failed to allocate a unique temporary store path",
+    ))
+}
+
+/// Best-effort bounded retention for one store namespace: remove oldest entries (never `keep`)
+/// whenever entry count exceeds `max_entries` or total bytes exceeds `max_total_bytes`.
+///
+/// Traverses ONLY real non-symlinked 2-hex-char shard directories and considers ONLY real
+/// non-symlinked files matching `<valid_hex_key>.<namespace.extension()>` whose shard prefix
+/// matches the containing shard directory, so unrelated files or symlinked directories are never
+/// touched.
+fn prune_namespace(
+    dir: &Path,
+    namespace: Namespace,
+    keep: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+) {
+    let Ok(shards) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let suffix = format!(".{}", namespace.extension());
+    let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for shard_entry in shards.flatten() {
+        let shard_name = shard_entry.file_name();
+        let Some(shard_str) = shard_name.to_str() else {
+            continue;
+        };
+        if shard_str.len() != 2 || !shard_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let shard_path = shard_entry.path();
+        let Ok(shard_meta) = std::fs::symlink_metadata(&shard_path) else {
+            continue;
+        };
+        if shard_meta.file_type().is_symlink() || !shard_meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&shard_path) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            let file_name = file_entry.file_name();
+            let Some(file_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some(key) = file_str.strip_suffix(&suffix) else {
+                continue;
+            };
+            if shard(key).as_deref() != Some(shard_str) {
+                continue;
+            }
+            let path = file_entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(len);
+            entries.push((modified, len, path));
+        }
+    }
+    if entries.len() <= max_entries && total_bytes <= max_total_bytes {
+        return;
+    }
+    entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.2.cmp(&right.2)));
+    let mut remaining_count = entries.len();
+    for (_, len, path) in entries {
+        if remaining_count <= max_entries && total_bytes <= max_total_bytes {
+            break;
+        }
+        if path == keep {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            remaining_count = remaining_count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
 }
 
 /// Create `dir` and its parents, private to the invoking user.
@@ -555,6 +742,132 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700, "the store root must be user-private");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_blobs_preserve_executable_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_store("blob-perms");
+        let store = Store::at(root.join("store"));
+        let source = root.join("worker-bin");
+        std::fs::write(&source, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let hash = "cd".repeat(32);
+        store.publish_blob(&hash, &source);
+        let blob = store.blob_path(&hash).unwrap();
+        let mode = std::fs::metadata(&blob).unwrap().permissions().mode();
+        assert_ne!(
+            mode & 0o111,
+            0,
+            "published blob must preserve executable bits (got {:o})",
+            mode & 0o777
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn read_bounded_and_publish_bounded_enforce_size_and_retention_limits() {
+        let root = temp_store("bounded");
+        let store = Store::at(&root);
+
+        // Oversized publish is skipped silently; bounded read rejects entries above limit.
+        let k0 = format!("00{}", "a".repeat(62));
+        store.publish_bounded(Namespace::EmissionMemo, &k0, &[1u8; 64], 32, 4, 1024);
+        assert_eq!(store.read(Namespace::EmissionMemo, &k0), None);
+
+        store.publish(Namespace::EmissionMemo, &k0, &[2u8; 64]);
+        assert_eq!(store.read_bounded(Namespace::EmissionMemo, &k0, 32), None);
+        assert_eq!(
+            store
+                .read_bounded(Namespace::EmissionMemo, &k0, 64)
+                .map(|b| b.len()),
+            Some(64)
+        );
+        store.discard(Namespace::EmissionMemo, &k0);
+
+        // Retention prunes oldest entries when max_entries is exceeded while keeping the newest.
+        let keys: Vec<String> = (1..=4)
+            .map(|i| format!("{i:02x}{}", "b".repeat(62)))
+            .collect();
+        for key in &keys {
+            store.publish_bounded(Namespace::EmissionMemo, key, &[3u8; 16], 64, 2, 1024);
+        }
+        let surviving: Vec<&String> = keys
+            .iter()
+            .filter(|key| store.read(Namespace::EmissionMemo, key).is_some())
+            .collect();
+        assert_eq!(surviving.len(), 2, "must retain at most max_entries");
+        assert!(
+            store
+                .read(Namespace::EmissionMemo, keys.last().unwrap())
+                .is_some(),
+            "newest published entry must never be pruned"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prune_namespace_ignores_unrelated_files_and_symlinked_shard_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_store("prune-strict");
+        let store = Store::at(root.join("store"));
+        let external = root.join("external");
+        std::fs::create_dir_all(&external).unwrap();
+
+        let ns_dir = Namespace::EmissionMemo.dir(store.root());
+        let valid_shard = ns_dir.join("aa");
+        std::fs::create_dir_all(&valid_shard).unwrap();
+
+        // Unrelated files inside a valid shard dir and in a non-hex dir.
+        let unrelated_txt = valid_shard.join("notes.txt");
+        let wrong_prefix = valid_shard.join(format!("ff{}.memo", "1".repeat(62)));
+        let non_hex = valid_shard.join(format!("aa{}.memo", "z".repeat(62)));
+        std::fs::write(&unrelated_txt, b"keep-me").unwrap();
+        std::fs::write(&wrong_prefix, b"keep-me").unwrap();
+        std::fs::write(&non_hex, b"keep-me").unwrap();
+
+        let non_hex_dir = ns_dir.join("extra");
+        std::fs::create_dir_all(&non_hex_dir).unwrap();
+        let extra_file = non_hex_dir.join(format!("aa{}.memo", "2".repeat(62)));
+        std::fs::write(&extra_file, b"keep-me").unwrap();
+
+        // A symlinked 2-hex shard dir pointing outside the store, containing a file with a valid
+        // Store entry name.
+        let external_entry = external.join(format!("bb{}.memo", "3".repeat(62)));
+        std::fs::write(&external_entry, b"external-keep-me").unwrap();
+        symlink(&external, ns_dir.join("bb")).unwrap();
+
+        // Publish two real entries with max_entries = 1 to trigger pruning.
+        let k1 = format!("aa{}", "0".repeat(62));
+        let k2 = format!("aa{}", "9".repeat(62));
+        store.publish_bounded(Namespace::EmissionMemo, &k1, b"first", 64, 1, 1024);
+        store.publish_bounded(Namespace::EmissionMemo, &k2, b"second", 64, 1, 1024);
+
+        assert_eq!(store.read(Namespace::EmissionMemo, &k1), None);
+        assert_eq!(
+            store.read(Namespace::EmissionMemo, &k2).as_deref(),
+            Some(b"second".as_slice())
+        );
+        assert!(unrelated_txt.is_file(), "unrelated file must not be pruned");
+        assert!(
+            wrong_prefix.is_file(),
+            "file whose key prefix does not match its shard must not be pruned"
+        );
+        assert!(non_hex.is_file(), "non-hex filename must not be pruned");
+        assert!(
+            extra_file.is_file(),
+            "non-hex directory must not be traversed"
+        );
+        assert!(
+            external_entry.is_file(),
+            "symlinked shard directory must not be followed during pruning"
+        );
+
         let _ = std::fs::remove_dir_all(root);
     }
 }
