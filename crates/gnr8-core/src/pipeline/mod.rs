@@ -3114,5 +3114,19 @@ mod tests {
             1,
             "failed graph-only run must not leak diagnostics into subsequent retries"
         );
+
+        runner.allow_emit = true;
+        let full_err =
+            super::run_with_options(&failing_plan, &cx(), &mut runner, None, RunOptions::none())
+                .expect_err("invalid base path transform must fail in full run too");
+        assert!(full_err.to_string().contains("base path"), "{full_err}");
+        let full_retry =
+            super::run_with_options(&plan, &cx(), &mut runner, None, RunOptions::none())
+                .expect("retry after failed full run");
+        assert_eq!(
+            full_retry.diagnostics.len(),
+            1,
+            "failed full run must not leak diagnostics into subsequent retries"
+        );
     }
 }

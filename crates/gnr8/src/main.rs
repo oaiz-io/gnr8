@@ -95,9 +95,17 @@ struct ChangesRequest<'a> {
 
 static REPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectStream {
+    Stdout,
+    Stderr,
+    /// Another open fd alias (e.g. `/dev/fd/3`, `/proc/self/fd/3`) or special device/pipe/FIFO.
+    PathAppend,
+}
+
 enum ResolvedDestination {
-    /// Non-regular special file (pipe, FIFO, `/dev/null`, `/dev/full`, TTY) written directly.
-    Special(PathBuf),
+    /// Non-regular special file or fd alias written directly without temp-file replacement.
+    Direct { path: PathBuf, stream: DirectStream },
     /// Regular file (existing or to be created) published atomically via a sibling temp file.
     Regular(PathBuf),
 }
@@ -105,7 +113,14 @@ enum ResolvedDestination {
 impl ResolvedDestination {
     fn path(&self) -> &Path {
         match self {
-            Self::Special(path) | Self::Regular(path) => path,
+            Self::Direct { path, .. } | Self::Regular(path) => path,
+        }
+    }
+
+    fn stream(&self) -> Option<DirectStream> {
+        match self {
+            Self::Direct { stream, .. } => Some(*stream),
+            Self::Regular(_) => None,
         }
     }
 }
@@ -131,6 +146,100 @@ fn validate_report_path_syntax(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
+fn classify_fd_alias(path: &Path) -> Option<DirectStream> {
+    let raw = path.to_str()?;
+    match raw {
+        "/dev/stdout" => return Some(DirectStream::Stdout),
+        "/dev/stderr" => return Some(DirectStream::Stderr),
+        "/dev/stdin" => return Some(DirectStream::PathAppend),
+        _ => {}
+    }
+    let fd_str = raw
+        .strip_prefix("/dev/fd/")
+        .or_else(|| raw.strip_prefix("/proc/self/fd/"))
+        .or_else(|| raw.strip_prefix("/proc/thread-self/fd/"))
+        .or_else(|| {
+            let rest = raw.strip_prefix("/proc/")?;
+            let (pid, tail) = rest.split_once("/fd/")?;
+            (pid == std::process::id().to_string()).then_some(tail)
+        })?;
+    if fd_str.is_empty() || !fd_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match fd_str {
+        "1" => Some(DirectStream::Stdout),
+        "2" => Some(DirectStream::Stderr),
+        _ => Some(DirectStream::PathAppend),
+    }
+}
+
+fn detect_fd_alias_in_chain(
+    abs: &Path,
+    original: &Path,
+    expansions: &mut usize,
+) -> Result<Option<DirectStream>> {
+    const MAX_SYMLINK_EXPANSIONS: usize = 40;
+    if let Some(stream) = classify_fd_alias(abs) {
+        return Ok(Some(stream));
+    }
+    let components: Vec<Component<'_>> = abs.components().collect();
+    let mut prefix = PathBuf::new();
+    for (idx, &component) in components.iter().enumerate() {
+        let is_last = idx + 1 == components.len();
+        match component {
+            Component::Prefix(p) => prefix.push(p.as_os_str()),
+            Component::RootDir => prefix.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&prefix) {
+                    prefix = canon;
+                }
+                prefix.pop();
+            }
+            Component::Normal(part) => {
+                prefix.push(part);
+                if is_last {
+                    if let Some(stream) = classify_fd_alias(&prefix) {
+                        return Ok(Some(stream));
+                    }
+                }
+                if std::fs::symlink_metadata(&prefix)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
+                {
+                    *expansions += 1;
+                    if *expansions > MAX_SYMLINK_EXPANSIONS {
+                        bail!(
+                            "too many levels of symbolic links while resolving report output {}",
+                            original.display()
+                        );
+                    }
+                    let target = std::fs::read_link(&prefix).with_context(|| {
+                        format!("failed to read symbolic link {}", prefix.display())
+                    })?;
+                    let mut expanded = if target.is_absolute() {
+                        target
+                    } else {
+                        prefix
+                            .parent()
+                            .map_or_else(|| target.clone(), |parent| parent.join(&target))
+                    };
+                    if is_last {
+                        if let Some(stream) = classify_fd_alias(&expanded) {
+                            return Ok(Some(stream));
+                        }
+                        return detect_fd_alias_in_chain(&expanded, original, expansions);
+                    }
+                    for rest in &components[idx + 1..] {
+                        expanded.push(rest.as_os_str());
+                    }
+                    return detect_fd_alias_in_chain(&expanded, original, expansions);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn resolve_report_destination(path: &Path, label: &str, cwd: &Path) -> Result<ResolvedDestination> {
     validate_report_path_syntax(path, label)?;
     let abs = if path.is_absolute() {
@@ -138,44 +247,79 @@ fn resolve_report_destination(path: &Path, label: &str, cwd: &Path) -> Result<Re
     } else {
         cwd.join(path)
     };
-    // Classify existing special files (including pipe-backed `/dev/stdout`, `/dev/stderr`,
-    // `/dev/fd/N`, and `>(cmd)` whose `/proc/<pid>/fd/N` target is a kernel pseudo-symlink
-    // `pipe:[N]`) via `stat` before textual symlink expansion.
-    if let Ok(meta) = std::fs::metadata(&abs) {
-        if meta.is_dir() {
-            bail!("{label} path {} is a directory", path.display());
+    let mut alias_expansions = 0usize;
+    match std::fs::metadata(&abs) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                bail!("{label} path {} is a directory", path.display());
+            }
+            if let Some(stream) = detect_fd_alias_in_chain(&abs, path, &mut alias_expansions)? {
+                return Ok(ResolvedDestination::Direct { path: abs, stream });
+            }
+            if !meta.file_type().is_file() {
+                return Ok(ResolvedDestination::Direct {
+                    path: abs,
+                    stream: DirectStream::PathAppend,
+                });
+            }
+            let canon = std::fs::canonicalize(&abs)
+                .with_context(|| format!("failed to resolve {label} path {}", path.display()))?;
+            Ok(ResolvedDestination::Regular(canon))
         }
-        if !meta.file_type().is_file() {
-            return Ok(ResolvedDestination::Special(abs));
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+            Err(err).with_context(|| format!("failed to inspect {label} path {}", path.display()))
+        }
+        Err(_) => {
+            if detect_fd_alias_in_chain(&abs, path, &mut alias_expansions)?.is_some() {
+                bail!(
+                    "failed to inspect {label} path {}: file descriptor is not open",
+                    path.display()
+                );
+            }
+            let mut expansions = 0usize;
+            let resolved =
+                resolve_path_preserving_symlinks(&abs, path, label, &mut expansions, true)?;
+            match std::fs::metadata(&resolved) {
+                Ok(meta) => {
+                    if meta.is_dir() {
+                        bail!("{label} path {} is a directory", path.display());
+                    }
+                    if !meta.file_type().is_file() {
+                        return Ok(ResolvedDestination::Direct {
+                            path: resolved,
+                            stream: DirectStream::PathAppend,
+                        });
+                    }
+                    Ok(ResolvedDestination::Regular(resolved))
+                }
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err)
+                    .with_context(|| format!("failed to inspect {label} path {}", path.display())),
+                Err(_) => Ok(ResolvedDestination::Regular(resolved)),
+            }
         }
     }
-    let mut expansions = 0usize;
-    let resolved = resolve_path_preserving_symlinks(&abs, path, &mut expansions)?;
-    if let Ok(meta) = std::fs::metadata(&resolved) {
-        if meta.is_dir() {
-            bail!("{label} path {} is a directory", path.display());
-        }
-        if !meta.file_type().is_file() {
-            return Ok(ResolvedDestination::Special(resolved));
-        }
-    }
-    Ok(ResolvedDestination::Regular(resolved))
 }
 
 fn resolve_path_preserving_symlinks(
     abs: &Path,
     original: &Path,
+    label: &str,
     expansions: &mut usize,
+    is_final_path: bool,
 ) -> Result<PathBuf> {
     const MAX_SYMLINK_EXPANSIONS: usize = 40;
+    let components: Vec<Component<'_>> = abs.components().collect();
     let mut resolved = PathBuf::new();
-    for component in abs.components() {
+    for (idx, &component) in components.iter().enumerate() {
+        let is_last = is_final_path && idx + 1 == components.len();
         match component {
             Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
             Component::RootDir => resolved.push(component.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                let meta = std::fs::metadata(&resolved).with_context(|| {
+                // `stat(resolved/.)` verifies existence, directory type, AND directory search
+                // permission (`+x`) in one check.
+                let meta = std::fs::metadata(resolved.join(".")).with_context(|| {
                     format!(
                         "cannot traverse parent directory {} while resolving report output {}",
                         resolved.display(),
@@ -211,6 +355,9 @@ fn resolve_path_preserving_symlinks(
                     let target = std::fs::read_link(&resolved).with_context(|| {
                         format!("failed to read symbolic link {}", resolved.display())
                     })?;
+                    if is_last {
+                        validate_report_path_syntax(&target, label)?;
+                    }
                     let expanded = if target.is_absolute() {
                         target
                     } else {
@@ -218,7 +365,9 @@ fn resolve_path_preserving_symlinks(
                             .parent()
                             .map_or_else(|| target.clone(), |parent| parent.join(&target))
                     };
-                    resolved = resolve_path_preserving_symlinks(&expanded, original, expansions)?;
+                    resolved = resolve_path_preserving_symlinks(
+                        &expanded, original, label, expansions, is_last,
+                    )?;
                 }
             }
         }
@@ -244,13 +393,21 @@ fn paths_refer_to_same_existing_file(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn check_distinct_resolved_paths(
+fn check_distinct_resolved_destinations(
     md_raw: &Path,
-    md_resolved: &Path,
+    md_dest: &ResolvedDestination,
     js_raw: &Path,
-    js_resolved: &Path,
+    js_dest: &ResolvedDestination,
 ) -> Result<()> {
-    if md_resolved == js_resolved || paths_refer_to_same_existing_file(md_resolved, js_resolved) {
+    let same_stream = matches!(
+        (md_dest.stream(), js_dest.stream()),
+        (Some(DirectStream::Stdout), Some(DirectStream::Stdout))
+            | (Some(DirectStream::Stderr), Some(DirectStream::Stderr))
+    );
+    if same_stream
+        || md_dest.path() == js_dest.path()
+        || paths_refer_to_same_existing_file(md_dest.path(), js_dest.path())
+    {
         bail!(
             "--markdown-output ({}) and --json-output ({}) resolve to the same file; pass \
              distinct paths",
@@ -278,7 +435,7 @@ fn check_distinct_report_outputs(
         json_output,
         js_resolved.as_ref(),
     ) {
-        check_distinct_resolved_paths(md_raw, md_res.path(), js_raw, js_res.path())?;
+        check_distinct_resolved_destinations(md_raw, md_res, js_raw, js_res)?;
     }
     Ok(())
 }
@@ -289,7 +446,7 @@ enum StagedTarget {
         existed: bool,
         committed: bool,
     },
-    Direct,
+    Direct(DirectStream),
 }
 
 struct StagedReport<'a> {
@@ -336,16 +493,36 @@ impl Drop for PublishedBackup {
     }
 }
 
+fn path_collides_with_forbidden(candidate: &Path, forbidden: &[PathBuf]) -> bool {
+    let cand_parent = candidate.parent();
+    let cand_name = candidate.file_name().and_then(|n| n.to_str());
+    forbidden.iter().any(|reserved| {
+        reserved == candidate
+            || (cand_parent.is_some()
+                && reserved.parent() == cand_parent
+                && cand_name.is_some_and(|cn| {
+                    reserved
+                        .file_name()
+                        .and_then(|rn| rn.to_str())
+                        .is_some_and(|rn| rn.eq_ignore_ascii_case(cn))
+                }))
+    })
+}
+
 fn create_staged_temp_file(
     parent: &Path,
     label: &str,
     contents: &str,
     existing_perms: Option<&std::fs::Permissions>,
+    forbidden: &[PathBuf],
 ) -> Result<PathBuf> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = REPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".gnr8-report-tmp-{pid}-{seq}"));
+        if path_collides_with_forbidden(&candidate, forbidden) {
+            continue;
+        }
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -396,7 +573,7 @@ fn create_staged_temp_file(
     )
 }
 
-fn create_backup_link(existing: &Path, label: &str) -> Result<PathBuf> {
+fn create_backup_link(existing: &Path, label: &str, forbidden: &[PathBuf]) -> Result<PathBuf> {
     let parent = existing.parent().ok_or_else(|| {
         anyhow::anyhow!(
             "{label} path {} has no parent directory",
@@ -407,6 +584,9 @@ fn create_backup_link(existing: &Path, label: &str) -> Result<PathBuf> {
     for _ in 0..64 {
         let seq = REPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = parent.join(format!(".gnr8-report-bak-{pid}-{seq}"));
+        if path_collides_with_forbidden(&candidate, forbidden) {
+            continue;
+        }
         match std::fs::hard_link(existing, &candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -424,6 +604,37 @@ fn create_backup_link(existing: &Path, label: &str) -> Result<PathBuf> {
         "failed to allocate a unique rollback backup for {label} in {}",
         parent.display()
     )
+}
+
+fn write_direct_report(
+    path: &Path,
+    stream: DirectStream,
+    label: &str,
+    contents: &str,
+) -> Result<()> {
+    match stream {
+        DirectStream::Stdout => {
+            let mut out = std::io::stdout().lock();
+            out.write_all(contents.as_bytes())
+                .and_then(|()| out.flush())
+                .with_context(|| format!("failed to write {label} to {}", path.display()))
+        }
+        DirectStream::Stderr => {
+            let mut err = std::io::stderr().lock();
+            err.write_all(contents.as_bytes())
+                .and_then(|()| err.flush())
+                .with_context(|| format!("failed to write {label} to {}", path.display()))
+        }
+        DirectStream::PathAppend => {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .with_context(|| format!("failed to open {label} at {}", path.display()))?;
+            file.write_all(contents.as_bytes())
+                .and_then(|()| file.flush())
+                .with_context(|| format!("failed to write {label} to {}", path.display()))
+        }
+    }
 }
 
 fn directory_is_case_insensitive(staged_tmp: &Path) -> bool {
@@ -444,11 +655,11 @@ fn verify_staged_report_pair(staged: &[StagedReport<'_>], cwd: &Path) -> Result<
     };
     let first_resolved = resolve_report_destination(first.raw_path, first.label, cwd)?;
     let second_resolved = resolve_report_destination(second.raw_path, second.label, cwd)?;
-    check_distinct_resolved_paths(
+    check_distinct_resolved_destinations(
         first.raw_path,
-        first_resolved.path(),
+        &first_resolved,
         second.raw_path,
-        second_resolved.path(),
+        &second_resolved,
     )?;
     // Detect case-only collisions between two not-yet-existing siblings on case-insensitive
     // filesystems using the already-staged temp file before publishing either report.
@@ -489,15 +700,19 @@ fn stage_one_report<'a>(
     raw_path: &'a Path,
     label: &'a str,
     contents: &'a str,
-    cwd: &Path,
+    dest: ResolvedDestination,
+    forbidden: &[PathBuf],
 ) -> Result<StagedReport<'a>> {
-    match resolve_report_destination(raw_path, label, cwd)? {
-        ResolvedDestination::Special(final_path) => Ok(StagedReport {
+    match dest {
+        ResolvedDestination::Direct {
+            path: final_path,
+            stream,
+        } => Ok(StagedReport {
             raw_path,
             final_path,
             label,
             contents,
-            target: StagedTarget::Direct,
+            target: StagedTarget::Direct(stream),
         }),
         ResolvedDestination::Regular(final_path) => {
             let existing_perms = if let Ok(meta) = std::fs::metadata(&final_path) {
@@ -531,8 +746,13 @@ fn stage_one_report<'a>(
                     parent.display()
                 )
             })?;
-            let tmp_path =
-                create_staged_temp_file(parent, label, contents, existing_perms.as_ref())?;
+            let tmp_path = create_staged_temp_file(
+                parent,
+                label,
+                contents,
+                existing_perms.as_ref(),
+                forbidden,
+            )?;
             Ok(StagedReport {
                 raw_path,
                 final_path,
@@ -548,30 +768,40 @@ fn stage_one_report<'a>(
     }
 }
 
-/// Stage regular report files before replacing any destination, write special destinations first,
-/// and roll back earlier renames if a later rename fails so a write error never truncates an
-/// existing report or leaves a sibling regular report behind.
+/// Stage regular report files before replacing any destination, write special/fd destinations
+/// first without truncation, and roll back earlier renames if a later rename fails so a write
+/// error never truncates an existing report or leaves a sibling regular report behind.
 fn write_report_files(reports: &[(&Path, &str, &str)], cwd: &Path) -> Result<()> {
     if reports.is_empty() {
         return Ok(());
     }
-    let mut staged: Vec<StagedReport<'_>> = Vec::with_capacity(reports.len());
+    let mut resolved_reports: Vec<(&Path, &str, &str, ResolvedDestination)> =
+        Vec::with_capacity(reports.len());
     for &(raw_path, label, contents) in reports {
-        staged.push(stage_one_report(raw_path, label, contents, cwd)?);
+        let dest = resolve_report_destination(raw_path, label, cwd)?;
+        resolved_reports.push((raw_path, label, contents, dest));
+    }
+    if let [first, second] = resolved_reports.as_slice() {
+        check_distinct_resolved_destinations(first.0, &first.3, second.0, &second.3)?;
+    }
+    let forbidden: Vec<PathBuf> = resolved_reports
+        .iter()
+        .map(|(_, _, _, dest)| dest.path().to_path_buf())
+        .collect();
+
+    let mut staged: Vec<StagedReport<'_>> = Vec::with_capacity(resolved_reports.len());
+    for (raw_path, label, contents, dest) in resolved_reports {
+        staged.push(stage_one_report(
+            raw_path, label, contents, dest, &forbidden,
+        )?);
     }
     verify_staged_report_pair(&staged, cwd)?;
 
-    // Write special destinations (pipes, `/dev/null`, `/dev/full`) before renaming any regular
-    // file so a failing device write never mutates a sibling regular report.
+    // Write special/fd destinations (pipes, `/dev/stdout`, `/dev/stderr`, `/dev/null`, `/dev/full`)
+    // before renaming any regular file so a failing write never mutates a sibling regular report.
     for entry in &staged {
-        if matches!(entry.target, StagedTarget::Direct) {
-            std::fs::write(&entry.final_path, entry.contents).with_context(|| {
-                format!(
-                    "failed to write {} to {}",
-                    entry.label,
-                    entry.raw_path.display()
-                )
-            })?;
+        if let StagedTarget::Direct(stream) = entry.target {
+            write_direct_report(&entry.final_path, stream, entry.label, entry.contents)?;
         }
     }
 
@@ -593,7 +823,7 @@ fn write_report_files(reports: &[(&Path, &str, &str)], cwd: &Path) -> Result<()>
             continue;
         };
         let backup_path = if needs_rollback_guard && *existed {
-            match create_backup_link(&entry.final_path, entry.label) {
+            match create_backup_link(&entry.final_path, entry.label, &forbidden) {
                 Ok(bak) => Some(bak),
                 Err(err) => {
                     for prior in published.drain(..).rev() {
@@ -3287,10 +3517,95 @@ ModuleNotFoundError: No module named 'pydantic'"
             )
             .expect_err("branching symlink loop must fail fast with a bounded expansion budget");
             assert!(
-                cycle_err
-                    .to_string()
+                format!("{cycle_err:#}")
+                    .to_lowercase()
                     .contains("too many levels of symbolic links"),
-                "{cycle_err}"
+                "{cycle_err:#}"
+            );
+
+            // Symlink whose target ends with `/.` pointing at a regular file must fail without
+            // overwriting the file.
+            let precious = root.join("precious.txt");
+            std::fs::write(&precious, "keep me").unwrap();
+            std::os::unix::fs::symlink(Path::new("precious.txt/."), root.join("dot-link.md"))
+                .unwrap();
+            let dot_link_err = super::write_report_files(
+                &[(root.join("dot-link.md").as_path(), "--markdown-output", "x")],
+                &root,
+            )
+            .expect_err("symlink targeting file/. must be rejected");
+            assert!(
+                !dot_link_err.to_string().is_empty(),
+                "expected traversal error: {dot_link_err:#}"
+            );
+            assert_eq!(std::fs::read_to_string(&precious).unwrap(), "keep me");
+
+            // Dangling symlink whose target ends with `/.` must also be rejected.
+            std::os::unix::fs::symlink(Path::new("not-there/."), root.join("dangling-dot.md"))
+                .unwrap();
+            let dangling_dot_err = check_distinct_report_outputs(
+                Some(Path::new("dangling-dot.md")),
+                Some(Path::new("report.json")),
+                &root,
+            )
+            .expect_err("dangling symlink targeting missing/. must be rejected");
+            assert!(
+                dangling_dot_err
+                    .to_string()
+                    .contains("must name a file, not a directory"),
+                "{dangling_dot_err:#}"
+            );
+
+            // Traversing through a chmod-000 directory with `..` must fail with EACCES and must
+            // never overwrite an existing file.
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let locked = root.join("locked");
+                std::fs::create_dir_all(&locked).unwrap();
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+                let locked_err = super::write_report_files(
+                    &[(
+                        Path::new("locked/../precious.txt"),
+                        "--markdown-output",
+                        "overwrite",
+                    )],
+                    &root,
+                );
+                std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+                assert!(
+                    locked_err.is_err(),
+                    "traversing chmod-000 dir via .. must fail"
+                );
+                assert_eq!(std::fs::read_to_string(&precious).unwrap(), "keep me");
+            }
+
+            // A 41-link symlink chain exceeds kernel MAXSYMLINKS (40) and must fail with ELOOP
+            // rather than resolving through textual expansion.
+            let chain_dir = root.join("chain");
+            std::fs::create_dir_all(&chain_dir).unwrap();
+            std::fs::write(chain_dir.join("target.md"), "untouched").unwrap();
+            std::os::unix::fs::symlink(Path::new("target.md"), chain_dir.join("l40")).unwrap();
+            for i in (0..40).rev() {
+                std::os::unix::fs::symlink(
+                    Path::new(&format!("l{}", i + 1)),
+                    chain_dir.join(format!("l{i}")),
+                )
+                .unwrap();
+            }
+            let chain_err = super::write_report_files(
+                &[(chain_dir.join("l0").as_path(), "--markdown-output", "boom")],
+                &root,
+            )
+            .expect_err("41-link chain must be rejected");
+            assert!(
+                format!("{chain_err:#}")
+                    .to_lowercase()
+                    .contains("too many levels of symbolic links"),
+                "{chain_err:#}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(chain_dir.join("target.md")).unwrap(),
+                "untouched"
             );
         }
 
@@ -3325,24 +3640,53 @@ ModuleNotFoundError: No module named 'pydantic'"
             "previous markdown"
         );
 
-        // 2. Rename failure on second report (ENAMETOOLONG) rolls back the first report cleanly.
+        // 2. Overlong filename (ENAMETOOLONG) fails during destination inspection before touching
+        //    the sibling report.
         let overlong = root.join("z".repeat(256));
-        let rename_err = super::write_report_files(
+        let overlong_err = super::write_report_files(
             &[
                 (existing_md.as_path(), "--markdown-output", "new markdown"),
                 (overlong.as_path(), "--json-output", "{}"),
             ],
             &root,
         )
-        .expect_err("overlong filename must fail and roll back prior rename");
+        .expect_err("overlong filename must fail before modifying prior report");
         assert!(
-            rename_err.to_string().contains("failed to publish"),
-            "{rename_err}"
+            overlong_err.to_string().contains("failed to inspect"),
+            "{overlong_err:#}"
         );
         assert_eq!(
             std::fs::read_to_string(&existing_md).unwrap(),
             "previous markdown"
         );
+
+        // 2b. PublishedBackup rollback restores atomically-replaced files and removes newly
+        //     published ones.
+        {
+            let bak = super::create_backup_link(&existing_md, "--markdown-output", &[]).unwrap();
+            let replacement = root.join("replacement.tmp");
+            std::fs::write(&replacement, "overwritten").unwrap();
+            std::fs::rename(&replacement, &existing_md).unwrap();
+            let guard = super::PublishedBackup {
+                final_path: existing_md.clone(),
+                backup_path: Some(bak.clone()),
+            };
+            guard.rollback();
+            assert_eq!(
+                std::fs::read_to_string(&existing_md).unwrap(),
+                "previous markdown"
+            );
+            assert!(!bak.exists());
+
+            let fresh = root.join("newly-published.md");
+            std::fs::write(&fresh, "transient").unwrap();
+            let fresh_guard = super::PublishedBackup {
+                final_path: fresh.clone(),
+                backup_path: None,
+            };
+            fresh_guard.rollback();
+            assert!(!fresh.exists());
+        }
 
         // 3. Failing special device (/dev/full) runs before renaming regular siblings.
         #[cfg(target_os = "linux")]
@@ -3418,10 +3762,13 @@ ModuleNotFoundError: No module named 'pydantic'"
             std::fs::set_permissions(&readonly_md, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
 
-        // 5. Pipe-backed /proc/self/fd/N destinations work directly without staging.
+        // 5. Pipe-backed, regular-file-backed, and unlinked-file-backed /proc/self/fd/N
+        // destinations write directly without temp-file replacement, preserving prior bytes & inode.
         #[cfg(target_os = "linux")]
         {
+            use std::io::{Read, Seek, SeekFrom};
             use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
             use std::process::{Command, Stdio};
             let mut child = Command::new("cat")
                 .stdin(Stdio::piped())
@@ -3439,6 +3786,85 @@ ModuleNotFoundError: No module named 'pydantic'"
             let output = child.wait_with_output().expect("wait for cat");
             assert!(output.status.success());
             assert_eq!(output.stdout, b"via pipe\n");
+
+            // Regular-file-backed fd alias must append to the existing inode, never replace it.
+            let backed_log = root.join("backed.log");
+            std::fs::write(&backed_log, "prior line\n").unwrap();
+            let prior_ino = std::fs::metadata(&backed_log).unwrap().ino();
+            let log_fd = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&backed_log)
+                .unwrap();
+            let fd_alias = PathBuf::from(format!("/proc/self/fd/{}", log_fd.as_raw_fd()));
+            // Also verify detection through a custom symlink pointing at the fd alias.
+            let custom_fd_link = root.join("custom-fd-link");
+            std::os::unix::fs::symlink(&fd_alias, &custom_fd_link).unwrap();
+            super::write_report_files(
+                &[(custom_fd_link.as_path(), "--markdown-output", "md body\n")],
+                &root,
+            )
+            .expect("regular-file-backed fd alias must append cleanly");
+            drop(log_fd);
+            assert_eq!(std::fs::metadata(&backed_log).unwrap().ino(), prior_ino);
+            assert_eq!(
+                std::fs::read_to_string(&backed_log).unwrap(),
+                "prior line\nmd body\n"
+            );
+
+            // Unlinked temp-file-backed fd alias must write to the open inode without creating a
+            // stray `#... (deleted)` file in the directory.
+            let unlinked_dir = root.join("unlinked-check");
+            std::fs::create_dir_all(&unlinked_dir).unwrap();
+            let unlinked_path = unlinked_dir.join("ephemeral.log");
+            let mut unlinked_fd = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&unlinked_path)
+                .unwrap();
+            std::fs::remove_file(&unlinked_path).unwrap();
+            let unlinked_alias =
+                PathBuf::from(format!("/proc/self/fd/{}", unlinked_fd.as_raw_fd()));
+            super::write_report_files(
+                &[(
+                    unlinked_alias.as_path(),
+                    "--markdown-output",
+                    "unlinked body\n",
+                )],
+                &unlinked_dir,
+            )
+            .expect("unlinked regular-file fd alias must write cleanly");
+            unlinked_fd.seek(SeekFrom::Start(0)).unwrap();
+            let mut read_back = String::new();
+            unlinked_fd.read_to_string(&mut read_back).unwrap();
+            assert_eq!(read_back, "unlinked body\n");
+            assert_eq!(
+                std::fs::read_dir(&unlinked_dir).unwrap().count(),
+                0,
+                "unlinked fd write must not create any stray `(deleted)` file"
+            );
+        }
+
+        // 6. Requesting the exact next internal staging/backup filenames as output destinations
+        // must never collide with internal staging or rollback files.
+        {
+            let collision_dir = root.join("internal-name-collision");
+            std::fs::create_dir_all(&collision_dir).unwrap();
+            let pid = std::process::id();
+            let next_seq = super::REPORT_TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+            let target_a = collision_dir.join(format!(".gnr8-report-tmp-{pid}-{next_seq}"));
+            let target_b = collision_dir.join(format!(".gnr8-report-bak-{pid}-{}", next_seq + 2));
+            std::fs::write(&target_a, "old-a").unwrap();
+            super::write_report_files(
+                &[
+                    (target_a.as_path(), "--markdown-output", "new-a"),
+                    (target_b.as_path(), "--json-output", "new-b"),
+                ],
+                &collision_dir,
+            )
+            .expect("outputs matching internal tmp/bak names must not collide");
+            assert_eq!(std::fs::read_to_string(&target_a).unwrap(), "new-a");
+            assert_eq!(std::fs::read_to_string(&target_b).unwrap(), "new-b");
         }
 
         assert!(

@@ -130,7 +130,7 @@ for name, dest in [
     Path(dest).write_text(textwrap.dedent(step.split('      run: |\n')[1]))
 PYTHON
 
-mkdir -p "$tmp/bin-dir" "$tmp/proj-dir"
+mkdir -p "$tmp/bin-dir" "$tmp/decoy-cdpath/bin-dir" "$tmp/proj-dir"
 cat > "$tmp/bin-dir/fake-gnr8" <<'SH'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "--version" ]]; then
@@ -143,21 +143,33 @@ fi
 exit 2
 SH
 chmod +x "$tmp/bin-dir/fake-gnr8"
+# Relative path without leading `./` must ignore a decoy CDPATH entry.
 : > "$tmp/bin-out"
 (
   cd "$tmp"
-  CDPATH="$tmp" INPUT_BINARY="./bin-dir/fake-gnr8" INSTALL_METHOD=release RELEASE_BIN="$tmp/unused" \
-    GITHUB_OUTPUT="$tmp/bin-out" bash "$tmp/resolve-bin-step" >/dev/null
+  CDPATH="$tmp/decoy-cdpath" INPUT_BINARY="bin-dir/fake-gnr8" INSTALL_METHOD=release \
+    RELEASE_BIN="$tmp/unused" GITHUB_OUTPUT="$tmp/bin-out" bash "$tmp/resolve-bin-step" >/dev/null
 )
 resolved_bin="$(sed -n 's/^path=//p' "$tmp/bin-out")"
-[[ "$resolved_bin" == /* && -x "$resolved_bin" ]]
-GNR8_BIN="$resolved_bin" WORKING_DIRECTORIES="$tmp/proj-dir" EXTRA_ARGS="" \
-  INPUT_BINARY="./bin-dir/fake-gnr8" INSTALL_METHOD=release FAKE_CHECK_EXIT=0 \
+[[ "$resolved_bin" == "$tmp/bin-dir/fake-gnr8" && -x "$resolved_bin" ]]
+
+# Bare binary name resolved through a relative PATH entry must also normalize to an absolute path.
+: > "$tmp/bin-out-bare"
+(
+  cd "$tmp"
+  CDPATH="$tmp/decoy-cdpath" PATH="bin-dir:$PATH" INPUT_BINARY="fake-gnr8" INSTALL_METHOD=release \
+    RELEASE_BIN="$tmp/unused" GITHUB_OUTPUT="$tmp/bin-out-bare" bash "$tmp/resolve-bin-step" >/dev/null
+)
+resolved_bare="$(sed -n 's/^path=//p' "$tmp/bin-out-bare")"
+[[ "$resolved_bare" == "$tmp/bin-dir/fake-gnr8" && -x "$resolved_bare" ]]
+
+GNR8_BIN="$resolved_bare" WORKING_DIRECTORIES="$tmp/proj-dir" EXTRA_ARGS="" \
+  INPUT_BINARY="fake-gnr8" INSTALL_METHOD=release FAKE_CHECK_EXIT=0 \
   bash "$tmp/check-step" >/dev/null
 check_drift_status=0
-GNR8_BIN="$resolved_bin" WORKING_DIRECTORIES="$tmp/proj-dir" EXTRA_ARGS="" \
-  INPUT_BINARY="./bin-dir/fake-gnr8" INSTALL_METHOD=release FAKE_CHECK_EXIT=1 \
+GNR8_BIN="$resolved_bare" WORKING_DIRECTORIES="$tmp/proj-dir" EXTRA_ARGS="" \
+  INPUT_BINARY="fake-gnr8" INSTALL_METHOD=release FAKE_CHECK_EXIT=1 \
   bash "$tmp/check-step" >/dev/null || check_drift_status=$?
 test "$check_drift_status" -eq 1
 
-echo 'action annotation tests: OK (9 cases)'
+echo 'action annotation tests: OK (10 cases)'

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run one API change report per project while preserving exit 1 for optional final enforcement.
 set -euo pipefail
+unset CDPATH
 
 : "${GNR8_BIN:?GNR8_BIN is required}"
 : "${BASE_REF:?BASE_REF is required}"
@@ -45,7 +46,7 @@ report() {
   local destination="$1"
   shift
   local status=0
-  (cd "$dir" && "$GNR8_BIN" "$@") > "$destination" 2> "$stderr" || status=$?
+  (cd -- "$dir" && "$GNR8_BIN" "$@") > "$destination" 2> "$stderr" || status=$?
   if [[ -s "$stderr" ]]; then
     cat "$stderr" >&2
   fi
@@ -60,30 +61,34 @@ if [[ ! -d "$RUNNER_TEMP" ]]; then
   echo "gnr8 action: RUNNER_TEMP '$RUNNER_TEMP' does not exist" >&2
   exit 2
 fi
-RUNNER_TEMP="$(CDPATH="" cd -- "$RUNNER_TEMP" && pwd)"
+RUNNER_TEMP="$(cd -- "$RUNNER_TEMP" && pwd)"
 
-if [[ "$GNR8_BIN" == */* ]]; then
-  if [[ "$GNR8_BIN" != /* ]]; then
-    gnr8_bin_dir="${GNR8_BIN%/*}"
-    gnr8_bin_name="${GNR8_BIN##*/}"
-    if [[ -z "$gnr8_bin_dir" ]]; then
-      gnr8_bin_dir="."
-    fi
-    if ! gnr8_bin_dir="$(CDPATH="" cd -- "$gnr8_bin_dir" && pwd)"; then
-      echo "gnr8 action: GNR8_BIN directory is inaccessible for '$GNR8_BIN'" >&2
-      exit 2
-    fi
-    GNR8_BIN="$gnr8_bin_dir/$gnr8_bin_name"
-  fi
-else
-  resolved_gnr8="$(command -v "$GNR8_BIN" || true)"
+if [[ "$GNR8_BIN" != */* ]]; then
+  resolved_gnr8="$(type -P "$GNR8_BIN" || true)"
   if [[ -z "$resolved_gnr8" ]]; then
     echo "gnr8 action: GNR8_BIN '$GNR8_BIN' was not found on PATH" >&2
     exit 2
   fi
   GNR8_BIN="$resolved_gnr8"
 fi
-if [[ ! -x "$GNR8_BIN" ]]; then
+if [[ "$GNR8_BIN" != /* ]]; then
+  if [[ "$GNR8_BIN" == */* ]]; then
+    gnr8_bin_dir="${GNR8_BIN%/*}"
+    gnr8_bin_name="${GNR8_BIN##*/}"
+    if [[ -z "$gnr8_bin_dir" ]]; then
+      gnr8_bin_dir="."
+    fi
+  else
+    gnr8_bin_dir="."
+    gnr8_bin_name="$GNR8_BIN"
+  fi
+  if ! gnr8_bin_dir="$(cd -- "$gnr8_bin_dir" && pwd)"; then
+    echo "gnr8 action: GNR8_BIN directory is inaccessible for '$GNR8_BIN'" >&2
+    exit 2
+  fi
+  GNR8_BIN="$gnr8_bin_dir/$gnr8_bin_name"
+fi
+if [[ ! -f "$GNR8_BIN" || ! -x "$GNR8_BIN" ]]; then
   echo "gnr8 action: GNR8_BIN '$GNR8_BIN' is not executable" >&2
   exit 2
 fi
@@ -169,7 +174,7 @@ gating_count=0
 metadata_complete=true
 index=0
 for dir in "${dirs[@]}"; do
-  if ! (cd "$dir" && git rev-parse --verify --quiet --end-of-options "${BASE_REF}^{commit}" >/dev/null); then
+  if ! (cd -- "$dir" && git rev-parse --verify --quiet --end-of-options "${BASE_REF}^{commit}" >/dev/null); then
     echo "gnr8 action: base ref '$BASE_REF' is unavailable from '$dir'; checkout with fetch-depth: 0 and ensure the ref exists" >&2
     exit 2
   fi

@@ -327,6 +327,7 @@ runs:
         RELEASE_BIN: ${{ runner.temp }}/gnr8-bin/gnr8
       run: |
         set -euo pipefail
+        unset CDPATH
         if [[ -n "$INPUT_BINARY" ]]; then
           bin="$INPUT_BINARY"
         elif [[ "$INSTALL_METHOD" == "source" ]]; then
@@ -336,33 +337,38 @@ runs:
         fi
 
         if [[ "$INSTALL_METHOD" == "path" && -z "$INPUT_BINARY" ]]; then
-          if ! bin="$(command -v gnr8)"; then
+          if ! bin="$(type -P gnr8)"; then
             echo "gnr8 action: install-method path requires an executable gnr8 on PATH" >&2
             exit 2
           fi
         fi
 
-        if [[ "$bin" == */* ]]; then
-          if [[ "$bin" != /* ]]; then
-            bin_dir="${bin%/*}"
-            bin_name="${bin##*/}"
-            if [[ -z "$bin_dir" ]]; then
-              bin_dir="."
-            fi
-            if ! bin_dir="$(CDPATH="" cd -- "$bin_dir" && pwd)"; then
-              echo "gnr8 action: binary directory is inaccessible: $bin" >&2
-              exit 2
-            fi
-            bin="$bin_dir/$bin_name"
-          fi
-        else
-          if ! bin="$(command -v "$bin")"; then
+        if [[ "$bin" != */* ]]; then
+          if ! bin="$(type -P "$bin")"; then
             echo "gnr8 action: binary not found on PATH: $bin" >&2
             exit 2
           fi
         fi
 
-        if [[ ! -x "$bin" ]]; then
+        if [[ "$bin" != /* ]]; then
+          if [[ "$bin" == */* ]]; then
+            bin_dir="${bin%/*}"
+            bin_name="${bin##*/}"
+            if [[ -z "$bin_dir" ]]; then
+              bin_dir="."
+            fi
+          else
+            bin_dir="."
+            bin_name="$bin"
+          fi
+          if ! bin_dir="$(cd -- "$bin_dir" && pwd)"; then
+            echo "gnr8 action: binary directory is inaccessible: $bin" >&2
+            exit 2
+          fi
+          bin="$bin_dir/$bin_name"
+        fi
+
+        if [[ ! -f "$bin" || ! -x "$bin" ]]; then
           echo "gnr8 action: binary is not executable: $bin" >&2
           exit 2
         fi
@@ -430,6 +436,7 @@ runs:
         INSTALL_METHOD: ${{ inputs.install-method }}
       run: |
         set -euo pipefail
+        unset CDPATH
         if [[ -z "$INPUT_BINARY" && "$INSTALL_METHOD" == "source" ]]; then
           export GNR8_RESOURCE_DIR="$GITHUB_ACTION_PATH"
         fi
@@ -446,7 +453,7 @@ runs:
           check_status=0
           # EXTRA_ARGS is intentionally shell-split so callers can pass flags like "--json -v".
           # shellcheck disable=SC2086
-          (CDPATH="" cd -- "$dir" && "$GNR8_BIN" check $EXTRA_ARGS) || check_status=$?
+          (cd -- "$dir" && "$GNR8_BIN" check $EXTRA_ARGS) || check_status=$?
           echo "::endgroup::"
           if [[ "$check_status" -ne 0 ]]; then
             exit "$check_status"

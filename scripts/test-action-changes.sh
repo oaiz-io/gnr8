@@ -448,9 +448,21 @@ grep -Fx 'gating=true' "$older_output" >/dev/null
 grep -Fx 'breaking-count=1' "$older_output" >/dev/null
 grep -F 'BREAKING  DELETE /books/{id}  operation removed' "$older_summary" >/dev/null
 
-# Relative GNR8_BIN and relative RUNNER_TEMP must resolve before cd'ing into working directories.
+# Relative GNR8_BIN, bare GNR8_BIN via relative PATH, relative RUNNER_TEMP, and CDPATH decoys
+# must all resolve against the real working directory without polluting JSON output.
 rel_work="$tmp/rel-run"
-mkdir -p "$rel_work/rt"
+mkdir -p "$rel_work/rt" "$tmp/decoy-cdpath/examples/bookstore" "$tmp/rel-bin"
+(
+  cd "$tmp/decoy-cdpath/examples/bookstore"
+  git init -q
+  git config user.email test@example.com
+  git config user.name test
+  touch README.md
+  git add README.md
+  git commit -qm decoy
+)
+cp "$fake" "$tmp/rel-bin/fake-gnr8-rel"
+chmod +x "$tmp/rel-bin/fake-gnr8-rel"
 rel_out="$tmp/output-rel"
 rel_sum="$tmp/summary-rel"
 rel_log="$tmp/args-rel"
@@ -458,14 +470,43 @@ rel_log="$tmp/args-rel"
 : > "$rel_sum"
 : > "$rel_log"
 (
-  cd "$tmp"
-  GNR8_BIN="./gnr8" BASE_REF=HEAD \
-    WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="rel-run/rt" \
+  cd "$repo_root"
+  CDPATH="$tmp/decoy-cdpath" FAIL_PROJECT="$tmp/decoy-cdpath/examples/bookstore" \
+    GNR8_BIN="$fake" BASE_REF=HEAD \
+    WORKING_DIRECTORIES="examples/bookstore" RUNNER_TEMP="$rel_work/rt" \
     GITHUB_OUTPUT="$rel_out" GITHUB_STEP_SUMMARY="$rel_sum" \
     GITHUB_JOB=test FAKE_LOG="$rel_log" "$runner" > "$tmp/rel-stdout"
 )
 test "$(wc -l < "$rel_log")" -eq 1
 grep -Fx 'gating=true' "$rel_out" >/dev/null
+grep -Fx 'gating-count=1' "$rel_out" >/dev/null
+rel_report_root="$(sed -n 's/^report-root=//p' "$rel_out")"
+python3 - "$rel_report_root/001/report.json" <<'PYTHON'
+import json, sys
+data = json.loads(open(sys.argv[1]).read())
+assert data["summary"]["gating"] == 1
+PYTHON
+
+# Relative GNR8_BIN (`./gnr8`) and bare GNR8_BIN resolved through a relative PATH entry must both
+# normalize to absolute paths before cd'ing into working directories.
+for mode in "./gnr8" "fake-gnr8-rel"; do
+  safe_mode="${mode//\//_}"
+  rel_path_out="$tmp/output-rel-$safe_mode"
+  rel_path_sum="$tmp/summary-rel-$safe_mode"
+  rel_path_log="$tmp/args-rel-$safe_mode"
+  : > "$rel_path_out"
+  : > "$rel_path_sum"
+  : > "$rel_path_log"
+  (
+    cd "$tmp"
+    CDPATH="$tmp/decoy-cdpath" PATH="rel-bin:$PATH" GNR8_BIN="$mode" BASE_REF=HEAD \
+      WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="rel-run/rt" \
+      GITHUB_OUTPUT="$rel_path_out" GITHUB_STEP_SUMMARY="$rel_path_sum" \
+      GITHUB_JOB=test FAKE_LOG="$rel_path_log" "$runner" > "$tmp/rel-path-stdout"
+  )
+  test "$(wc -l < "$rel_path_log")" -eq 1
+  grep -Fx 'gating=true' "$rel_path_out" >/dev/null
+done
 
 # Empty report outputs must fail with exit 2 rather than succeeding silently in advisory mode.
 fake_empty="$tmp/gnr8-empty"
@@ -488,4 +529,4 @@ GNR8_BIN="$fake_empty" BASE_REF=HEAD FAIL_ON_BREAKING=false \
 test "$empty_status" -eq 2
 grep -F 'produced an empty JSON report' "$tmp/empty-stderr" >/dev/null
 
-echo "action changes tests: OK (17 cases)"
+echo "action changes tests: OK (18 cases)"
