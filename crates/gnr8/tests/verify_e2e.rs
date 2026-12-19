@@ -133,12 +133,19 @@ fn toolchains_available() -> bool {
     probe("go", "version") && probe("gofmt", "-h") && probe("cargo", "--version")
 }
 
-fn shared_store() -> std::path::PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join("verify-e2e-store")
+fn shared_store() -> &'static Path {
+    static STORE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("verify-e2e-store");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create per-run verify-e2e store");
+        dir
+    })
 }
 
-/// Run `gnr8 <args...>` in `root`, sharing through a per-binary store inside `CARGO_TARGET_TMPDIR`
-/// so tests stay hermetic while reusing warm worker and `gofmt` cache entries.
+/// Run `gnr8 <args...>` in `root`, sharing through a fresh per-process store inside
+/// `CARGO_TARGET_TMPDIR` (wiped once at binary startup) so runs stay hermetic across edits while
+/// reusing `gofmt`, emission, and matching cache entries within one test run.
 fn run_gnr8_status(root: &Path, args: &[&str]) -> (i32, String, String) {
     let output = Command::new(GNR8_BIN)
         .args(args)

@@ -56,6 +56,30 @@ report() {
   return "$status"
 }
 
+if [[ ! -d "$RUNNER_TEMP" ]]; then
+  echo "gnr8 action: RUNNER_TEMP '$RUNNER_TEMP' does not exist" >&2
+  exit 2
+fi
+RUNNER_TEMP="$(cd "$RUNNER_TEMP" && pwd)"
+
+if [[ "$GNR8_BIN" == */* ]]; then
+  if [[ "$GNR8_BIN" != /* ]]; then
+    gnr8_bin_dir="$(cd "$(dirname "$GNR8_BIN")" && pwd)"
+    GNR8_BIN="$gnr8_bin_dir/$(basename "$GNR8_BIN")"
+  fi
+else
+  resolved_gnr8="$(command -v "$GNR8_BIN" || true)"
+  if [[ -z "$resolved_gnr8" ]]; then
+    echo "gnr8 action: GNR8_BIN '$GNR8_BIN' was not found on PATH" >&2
+    exit 2
+  fi
+  GNR8_BIN="$resolved_gnr8"
+fi
+if [[ ! -x "$GNR8_BIN" ]]; then
+  echo "gnr8 action: GNR8_BIN '$GNR8_BIN' is not executable" >&2
+  exit 2
+fi
+
 report_root="$(mktemp -d "$RUNNER_TEMP/gnr8-api-changes.XXXXXXXX")"
 # Intermediates live outside report_root, which is uploaded verbatim as the run's artifact.
 work_root="$(mktemp -d "$RUNNER_TEMP/gnr8-api-changes-work.XXXXXXXX")"
@@ -117,8 +141,16 @@ if [[ "$annotate" == true ]] && ! command -v python3 >/dev/null 2>&1; then
 fi
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Probe once whether this CLI release supports `--markdown-output`. Remove the two-invocation
+# branch once the composite Action drops support for pre-0.27 `version: lock` binaries.
 supports_markdown_output=false
-if changes_help="$("$GNR8_BIN" changes --help 2>/dev/null)" && [[ "$changes_help" == *"--markdown-output"* ]]; then
+if ! changes_help="$("$GNR8_BIN" changes --help 2>&1)"; then
+  echo "gnr8 action: failed to inspect '$GNR8_BIN changes --help':" >&2
+  printf '%s\n' "$changes_help" >&2
+  exit 2
+fi
+md_opt_re='(^|[[:space:],])--markdown-output([[:space:]=]|$)'
+if [[ "$changes_help" =~ $md_opt_re ]]; then
   supports_markdown_output=true
 fi
 
@@ -148,10 +180,6 @@ for dir in "${dirs[@]}"; do
     # rendered from the same report with a single gate exit code and no second pipeline run.
     status=0
     report "$json" --json "${change_args[@]}" --markdown-output "$body" || status=$?
-    if [[ ! -f "$body" ]]; then
-      echo "gnr8 action: '$dir' did not write Markdown report to '$body'" >&2
-      exit 2
-    fi
     if [[ "$status" -eq 1 ]]; then
       gating=true
     fi
@@ -169,6 +197,14 @@ for dir in "${dirs[@]}"; do
     if [[ "$json_status" -eq 1 ]]; then
       gating=true
     fi
+  fi
+  if [[ ! -s "$json" ]]; then
+    echo "gnr8 action: '$dir' produced an empty JSON report at '$json'" >&2
+    exit 2
+  fi
+  if [[ ! -s "$body" ]]; then
+    echo "gnr8 action: '$dir' produced an empty Markdown report at '$body'" >&2
+    exit 2
   fi
 
   project_breaking="$(sed -n 's/^[[:space:]]*"breaking": \([0-9][0-9]*\),$/\1/p' "$json")"

@@ -59,8 +59,14 @@ fn example(name: &str) -> PathBuf {
     root
 }
 
-fn shared_store() -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join("committed-outputs-store")
+fn shared_store() -> &'static Path {
+    static STORE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("committed-outputs-store");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create per-run committed-outputs store");
+        dir
+    })
 }
 
 fn generate(root: &Path) {

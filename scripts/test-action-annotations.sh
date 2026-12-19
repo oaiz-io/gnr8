@@ -54,7 +54,9 @@ export WORKING_DIRECTORIES="$repo_root/examples/bookstore"
 export FAIL_ON_BREAKING=true
 ANNOTATE_API_CHANGES=false bash "$tmp/validate-step"
 ANNOTATE_API_CHANGES=true bash "$tmp/validate-step"
-SKIP_CHECK=true ANNOTATE_API_CHANGES=false bash "$tmp/validate-step"
+SKIP_CHECK=true REPORT_API_CHANGES=true ANNOTATE_API_CHANGES=false bash "$tmp/validate-step"
+if SKIP_CHECK=true REPORT_API_CHANGES=false ANNOTATE_API_CHANGES=false bash "$tmp/validate-step" 2> "$tmp/error"; then exit 1; fi
+grep -F 'skip-check cannot be true when report-api-changes is false' "$tmp/error" >/dev/null
 if SKIP_CHECK=yes ANNOTATE_API_CHANGES=false bash "$tmp/validate-step" 2> "$tmp/error"; then exit 1; fi
 grep -F 'skip-check must be "true" or "false"' "$tmp/error" >/dev/null
 if ANNOTATE_API_CHANGES=yes bash "$tmp/validate-step" 2> "$tmp/error"; then exit 1; fi

@@ -163,18 +163,24 @@ func main() {
     .expect("write main.go");
 }
 
-/// Run `gnr8 <args...>` with `current_dir = root`, returning (success, stdout, stderr).
-///
-fn shared_store() -> std::path::PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join("generate-e2e-store")
+fn shared_store() -> &'static Path {
+    static STORE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("generate-e2e-store");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create per-run generate-e2e store");
+        dir
+    })
 }
 
-/// Every invocation shares through a per-binary store inside `CARGO_TARGET_TMPDIR`. The
-/// machine-global store is on by default, and a test that used the developer's own would both read
-/// answers it did not produce and leave answers behind; rooting it here keeps the run hermetic
-/// while reusing warm worker builds across test cases.
+/// Run `gnr8 <args...>` with `current_dir = root`, returning (success, stdout, stderr).
+///
+/// Every invocation shares through a fresh per-process store inside `CARGO_TARGET_TMPDIR` (wiped
+/// once when this test binary starts). That keeps runs hermetic across edits and prevents
+/// unbounded growth while reusing `gofmt`, emission, and matching worker/source entries within one
+/// test run.
 fn run_gnr8(root: &Path, args: &[&str]) -> (bool, String, String) {
-    run_gnr8_sharing_through(root, args, &shared_store())
+    run_gnr8_sharing_through(root, args, shared_store())
 }
 
 fn gnr8_output(root: &Path, args: &[&str]) -> std::process::Output {
@@ -274,7 +280,7 @@ fn assert_a_second_checkout_generates_the_same_bytes(root: &Path) {
     let _ = std::fs::remove_dir_all(&second);
     copy_checkout(root, &second);
 
-    let (ok, out, err) = run_gnr8_sharing_through(&second, &["generate", "-v"], &store);
+    let (ok, out, err) = run_gnr8_sharing_through(&second, &["generate", "-v"], store);
     assert!(
         ok,
         "a second checkout must generate.\nstdout:\n{out}\nstderr:\n{err}"

@@ -26,9 +26,10 @@ must move the minor version.
 
 - **Single-pass Action change reporting and CI/test cache reuse.** `scripts/run-action-changes.sh`
   renders JSON and Markdown in one `gnr8 changes --json --markdown-output` invocation when supported
-  by the installed CLI; CI workflows add shared Rust and explicit `go.sum` cache keys; CLI e2e test
-  binaries share per-binary `CARGO_TARGET_TMPDIR` stores; and `make gates` removes duplicate
-  integration-test invocations already covered by `cargo test -p gnr8-engine`.
+  by the installed CLI; CI workflows add explicit `go.sum` cache-dependency paths and release
+  dry-run Rust caching; CLI e2e test binaries share fresh per-process `CARGO_TARGET_TMPDIR` stores;
+  and `make gates` removes duplicate integration-test invocations already covered by
+  `cargo test -p gnr8-engine`.
 - **Warm host/worker IPC and `Artifacts` allocation reductions.** `WorkerSession` buffers worker
   stdio pipes, streams fresh artifact bodies without cloning text, tracks read-only built-in
   transform spans on terminal one-shot sessions, and preserves reusable session state across

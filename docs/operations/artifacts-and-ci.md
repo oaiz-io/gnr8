@@ -378,9 +378,10 @@ or branch-owned allow list. The issue-ready threat model, payload, and acceptanc
 [Protected-change attestations](protected-change-attestations.md); it is deliberately not implemented
 until the repository has an external authorization and signing boundary.
 
-Both reports are rendered by one `gnr8 changes` invocation — `--json` on stdout and
-`--markdown-output` to a file — so the published Markdown is the CLI's own output rather than a
-second rendering of the JSON or a second pipeline run.
+Both reports are rendered by `gnr8 changes` itself — in one invocation (`--json` on stdout and
+`--markdown-output` to a file) when supported by the installed CLI, or via separate `--json` and
+`--markdown` invocations on earlier releases — so the published Markdown is always the CLI's own
+output rather than a second rendering of the JSON.
 
 Each invocation owns one comment using
 `<!-- gnr8-api-changes:gnr8-api-changes-<job>-<8-hex-digest> -->`, where the digest is the first eight

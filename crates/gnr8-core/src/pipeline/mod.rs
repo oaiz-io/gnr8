@@ -1052,7 +1052,8 @@ fn run_graph_only_inner(
         build_ir_timed(plan, cx, runner, store, terminal_session, !terminal_session)?;
     timings.extract = extract_elapsed;
     timings.transforms = transforms_elapsed;
-    let diagnostics = ir.diagnostics.clone();
+    let mut diagnostics = ir.diagnostics.clone();
+    diagnostics.extend(runner.take_stage_diagnostics());
     let source_files = distinct_source_files(&ir);
 
     let projection_start = Instant::now();
@@ -2843,62 +2844,176 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn run_graph_only_matches_full_projected_graph_without_calling_targets_or_posts() {
+        use super::RunOptions;
+        use gnr8::facts::{FieldFact, FieldMeta, Prim, Type};
+        use gnr8::graph::{
+            Diagnostic, DiagnosticCategory, Operation, Response, Schema, SchemaRef, SourceSpan,
+        };
         use gnr8::sdk::stage::PlanStage;
         use std::time::Duration;
 
-        struct GraphOnlyRunner {
+        struct ReusedRunner {
             source_graph: ApiGraph,
+            allow_emit: bool,
             frozen_or_emitted: bool,
+            queued_diagnostics: Vec<Diagnostic>,
         }
 
-        impl StageRunner for GraphOnlyRunner {
+        impl StageRunner for ReusedRunner {
             fn load_source(&mut self, _index: usize) -> Result<ApiGraph, CoreError> {
+                self.queued_diagnostics.push(Diagnostic {
+                    code: "source.note".to_string(),
+                    severity: "WARN".to_string(),
+                    category: DiagnosticCategory::Schema,
+                    message: "stage warning from source".to_string(),
+                    file: "routes.go".to_string(),
+                    line: 1,
+                    span: SourceSpan {
+                        file: "routes.go".to_string(),
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    operation: None,
+                    schema: None,
+                    subject: None,
+                });
                 Ok(self.source_graph.clone())
             }
 
             fn apply_transforms(
                 &mut self,
                 _indices: &[usize],
-                graph: ApiGraph,
+                mut graph: ApiGraph,
             ) -> Result<ApiGraph, CoreError> {
+                if let Some(op) = graph.operations.first_mut() {
+                    op.summary = Some("Custom transformed.".to_string());
+                }
                 Ok(graph)
             }
 
             fn freeze_graph(&mut self, _graph: &mut ApiGraph) -> Result<(), CoreError> {
                 self.frozen_or_emitted = true;
-                Err(CoreError::Protocol {
-                    message: "graph-only run must not freeze_graph".to_string(),
-                })
+                if self.allow_emit {
+                    Ok(())
+                } else {
+                    Err(CoreError::Protocol {
+                        message: "graph-only run must not freeze_graph".to_string(),
+                    })
+                }
             }
 
             fn generate_targets(
                 &mut self,
                 _indices: &[usize],
-                _artifacts: Vec<Artifact>,
+                artifacts: Vec<Artifact>,
             ) -> Result<Vec<Artifact>, CoreError> {
                 self.frozen_or_emitted = true;
-                Err(CoreError::Protocol {
-                    message: "graph-only run must not generate_targets".to_string(),
-                })
+                if self.allow_emit {
+                    Ok(artifacts)
+                } else {
+                    Err(CoreError::Protocol {
+                        message: "graph-only run must not generate_targets".to_string(),
+                    })
+                }
             }
 
             fn run_posts(
                 &mut self,
                 _indices: &[usize],
-                _artifacts: Vec<Artifact>,
+                artifacts: Vec<Artifact>,
             ) -> Result<Vec<Artifact>, CoreError> {
                 self.frozen_or_emitted = true;
-                Err(CoreError::Protocol {
-                    message: "graph-only run must not run_posts".to_string(),
-                })
+                if self.allow_emit {
+                    Ok(artifacts)
+                } else {
+                    Err(CoreError::Protocol {
+                        message: "graph-only run must not run_posts".to_string(),
+                    })
+                }
+            }
+
+            fn take_stage_diagnostics(&mut self) -> Vec<Diagnostic> {
+                std::mem::take(&mut self.queued_diagnostics)
             }
         }
+
+        // Build a populated graph whose schema is used in both request and response with
+        // direction-asymmetric field flags so `projection::into_generation` performs real splits.
+        let source_graph = ApiGraph {
+            operations: vec![Operation {
+                id: "createItem".to_string(),
+                method: "POST".to_string(),
+                path: "/items".to_string(),
+                handler: "CreateItem".to_string(),
+                summary: None,
+                description: None,
+                group: None,
+                middleware: Vec::new(),
+                params: Vec::new(),
+                request_body: Some(SchemaRef {
+                    ref_id: "dto.Item".to_string(),
+                    provenance: None,
+                }),
+                request_body_required: true,
+                request_body_content_type: Some("application/json".to_string()),
+                request_body_variants: Vec::new(),
+                responses: vec![Response {
+                    status: 200,
+                    body: Some(SchemaRef {
+                        ref_id: "dto.Item".to_string(),
+                        provenance: None,
+                    }),
+                    body_kind: "json".to_string(),
+                    content_type: Some("application/json".to_string()),
+                    content_types: vec!["application/json".to_string()],
+                    headers: Vec::new(),
+                }],
+                security: Vec::new(),
+                security_overrides_global: false,
+                provenance: SourceSpan {
+                    file: "routes.go".to_string(),
+                    start_line: 1,
+                    end_line: 2,
+                },
+            }],
+            schemas: vec![Schema {
+                id: "dto.Item".to_string(),
+                name: "Item".to_string(),
+                body: Type::Object(vec![FieldFact {
+                    json_name: "id".to_string(),
+                    serializer_may_omit: true,
+                    deserializer_accepts_absent: false,
+                    deserializer_accepts_null: false,
+                    serializer_may_emit_null: false,
+                    validator_requires_presence: true,
+                    validator_rejects_null: true,
+                    schema: Type::Primitive(Prim::String),
+                    description: None,
+                    example: None,
+                    meta: FieldMeta::default(),
+                }]),
+                enum_source_order: Vec::new(),
+                provenance: SourceSpan {
+                    file: "dto.go".to_string(),
+                    start_line: 1,
+                    end_line: 2,
+                },
+            }],
+            ..ApiGraph::default()
+        };
 
         let mut plan = StagePlan::default();
         plan.sources.push(PlanStage::Custom {
             index: 0,
             label: "FakeSource".to_string(),
+            output_anchors: Vec::new(),
+            readiness_targets: Vec::new(),
+        });
+        plan.transforms.push(PlanStage::Custom {
+            index: 0,
+            label: "CustomSummary".to_string(),
             output_anchors: Vec::new(),
             readiness_targets: Vec::new(),
         });
@@ -2908,27 +3023,46 @@ mod tests {
             )));
         plan.targets.push(PlanStage::Custom {
             index: 0,
-            label: "FailingTarget".to_string(),
+            label: "CustomTarget".to_string(),
             output_anchors: Vec::new(),
             readiness_targets: Vec::new(),
         });
         plan.posts.push(PlanStage::Custom {
             index: 0,
-            label: "FailingPost".to_string(),
+            label: "CustomPost".to_string(),
             output_anchors: Vec::new(),
             readiness_targets: Vec::new(),
         });
 
-        let mut runner = GraphOnlyRunner {
-            source_graph: ApiGraph::default(),
+        let mut runner = ReusedRunner {
+            source_graph,
+            allow_emit: true,
             frozen_or_emitted: false,
+            queued_diagnostics: Vec::new(),
         };
-        let outcome = super::run_graph_only(&plan, &cx(), &mut runner, None)
+
+        // Consecutive full -> graph-only -> full runs on one reused runner must produce identical
+        // projected graphs and drain stage diagnostics cleanly (1, 1, 1 — never 1, 0, 2).
+        let full1 = super::run_with_options(&plan, &cx(), &mut runner, None, RunOptions::none())
+            .expect("first full run");
+        assert_eq!(full1.diagnostics.len(), 1);
+        assert!(full1.graph.schemas.len() >= 2, "expected directional split");
+
+        runner.allow_emit = false;
+        runner.frozen_or_emitted = false;
+        let graph_only = super::run_graph_only(&plan, &cx(), &mut runner, None)
             .expect("graph-only run succeeds without invoking targets or posts");
         assert!(!runner.frozen_or_emitted);
-        assert_eq!(outcome.graph.title, "Projected");
-        assert_eq!(outcome.timings.emit, Duration::ZERO);
-        assert_eq!(outcome.timings.posts, Duration::ZERO);
-        assert_eq!(outcome.timings.emission_memo_hit, None);
+        assert_eq!(graph_only.graph, full1.graph);
+        assert_eq!(graph_only.diagnostics, full1.diagnostics);
+        assert_eq!(graph_only.timings.emit, Duration::ZERO);
+        assert_eq!(graph_only.timings.posts, Duration::ZERO);
+        assert_eq!(graph_only.timings.emission_memo_hit, None);
+
+        runner.allow_emit = true;
+        let full2 = super::run_with_options(&plan, &cx(), &mut runner, None, RunOptions::none())
+            .expect("second full run after graph-only");
+        assert_eq!(full2.graph, full1.graph);
+        assert_eq!(full2.diagnostics.len(), 1);
     }
 }

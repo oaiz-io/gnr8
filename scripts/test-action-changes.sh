@@ -379,13 +379,14 @@ assert "inputs.fail-on-breaking == 'true'" in gate_step.split('\n      shell:', 
 assert 'exit 1' in gate_step
 PYTHON
 
-# Earlier CLI binaries that do not expose `--markdown-output` in `changes --help` must still run
-# cleanly via two invocations (`--json` and `--markdown`) without ever receiving `--markdown-output`.
+# Earlier CLI binaries that do not expose `--markdown-output` in `changes --help` (including ones
+# exposing a similar prefix such as `--markdown-output-format`) must still run cleanly via two
+# invocations (`--json` and `--markdown`) without ever receiving `--markdown-output`.
 fake_two_step="$tmp/gnr8-older"
 cat > "$fake_two_step" <<'SH'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "changes" && "${2:-}" == "--help" ]]; then
-  printf 'Usage: gnr8 changes [OPTIONS] --base <REF>\n  --markdown\n'
+  printf 'Usage: gnr8 changes [OPTIONS] --base <REF>\n  --markdown\n  --markdown-output-format <FMT>\n'
   exit 0
 fi
 printf '%q ' "$@" >> "$FAKE_LOG"
@@ -447,4 +448,44 @@ grep -Fx 'gating=true' "$older_output" >/dev/null
 grep -Fx 'breaking-count=1' "$older_output" >/dev/null
 grep -F 'BREAKING  DELETE /books/{id}  operation removed' "$older_summary" >/dev/null
 
-echo "action changes tests: OK (15 cases)"
+# Relative GNR8_BIN and relative RUNNER_TEMP must resolve before cd'ing into working directories.
+rel_work="$tmp/rel-run"
+mkdir -p "$rel_work/rt"
+rel_out="$tmp/output-rel"
+rel_sum="$tmp/summary-rel"
+rel_log="$tmp/args-rel"
+: > "$rel_out"
+: > "$rel_sum"
+: > "$rel_log"
+(
+  cd "$tmp"
+  GNR8_BIN="./gnr8" BASE_REF=HEAD \
+    WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="rel-run/rt" \
+    GITHUB_OUTPUT="$rel_out" GITHUB_STEP_SUMMARY="$rel_sum" \
+    GITHUB_JOB=test FAKE_LOG="$rel_log" "$runner" > "$tmp/rel-stdout"
+)
+test "$(wc -l < "$rel_log")" -eq 1
+grep -Fx 'gating=true' "$rel_out" >/dev/null
+
+# Empty report outputs must fail with exit 2 rather than succeeding silently in advisory mode.
+fake_empty="$tmp/gnr8-empty"
+cat > "$fake_empty" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "changes" && "${2:-}" == "--help" ]]; then
+  printf 'Usage: gnr8 changes [OPTIONS] --base <REF>\n  --markdown\n'
+  exit 0
+fi
+exit 1
+SH
+chmod +x "$fake_empty"
+: > "$tmp/empty-out"
+: > "$tmp/empty-sum"
+empty_status=0
+GNR8_BIN="$fake_empty" BASE_REF=HEAD FAIL_ON_BREAKING=false \
+  WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="$tmp" \
+  GITHUB_OUTPUT="$tmp/empty-out" GITHUB_STEP_SUMMARY="$tmp/empty-sum" \
+  GITHUB_JOB=test "$runner" > "$tmp/empty-stdout" 2> "$tmp/empty-stderr" || empty_status=$?
+test "$empty_status" -eq 2
+grep -F 'produced an empty JSON report' "$tmp/empty-stderr" >/dev/null
+
+echo "action changes tests: OK (17 cases)"

@@ -170,6 +170,11 @@ runs:
           exit 2
         fi
 
+        if [[ "$SKIP_CHECK" == "true" && "$REPORT_API_CHANGES" != "true" ]]; then
+          echo "gnr8 action: skip-check cannot be true when report-api-changes is false (nothing would run)" >&2
+          exit 2
+        fi
+
         if [[ -z "$INPUT_BINARY" ]]; then
           case "$INSTALL_METHOD" in
             release | source | path) ;;

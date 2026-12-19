@@ -93,17 +93,38 @@ struct ChangesRequest<'a> {
     graph_only: bool,
 }
 
-fn resolve_report_target_path(path: &Path, cwd: &Path) -> PathBuf {
+static REPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn validate_report_path_syntax(path: &Path, label: &str) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        bail!("{label} path must not be empty");
+    }
+    let raw = path.to_string_lossy();
+    if raw.ends_with('/') || (cfg!(windows) && raw.ends_with('\\')) {
+        bail!(
+            "{label} path {} must name a file, not a directory",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+fn resolve_report_target_path(path: &Path, cwd: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
         cwd.join(path)
     };
-    resolve_path_preserving_symlinks(&abs, 0)
+    let mut expansions = 0usize;
+    resolve_path_preserving_symlinks(&abs, path, &mut expansions)
 }
 
-fn resolve_path_preserving_symlinks(abs: &Path, depth: u8) -> PathBuf {
-    const MAX_SYMLINK_DEPTH: u8 = 40;
+fn resolve_path_preserving_symlinks(
+    abs: &Path,
+    original: &Path,
+    expansions: &mut usize,
+) -> Result<PathBuf> {
+    const MAX_SYMLINK_EXPANSIONS: usize = 40;
     let mut resolved = PathBuf::new();
     for component in abs.components() {
         match component {
@@ -114,31 +135,45 @@ fn resolve_path_preserving_symlinks(abs: &Path, depth: u8) -> PathBuf {
                 if let Ok(canon) = std::fs::canonicalize(&resolved) {
                     resolved = canon;
                 }
+                if std::fs::metadata(&resolved).is_ok_and(|meta| !meta.is_dir()) {
+                    bail!(
+                        "{} is not a directory while resolving report output {}",
+                        resolved.display(),
+                        original.display()
+                    );
+                }
                 resolved.pop();
             }
             Component::Normal(part) => {
                 resolved.push(part);
                 if let Ok(canon) = std::fs::canonicalize(&resolved) {
                     resolved = canon;
-                } else if depth < MAX_SYMLINK_DEPTH
-                    && std::fs::symlink_metadata(&resolved)
-                        .is_ok_and(|meta| meta.file_type().is_symlink())
+                } else if std::fs::symlink_metadata(&resolved)
+                    .is_ok_and(|meta| meta.file_type().is_symlink())
                 {
-                    if let Ok(target) = std::fs::read_link(&resolved) {
-                        let expanded = if target.is_absolute() {
-                            target
-                        } else {
-                            resolved
-                                .parent()
-                                .map_or_else(|| target.clone(), |parent| parent.join(&target))
-                        };
-                        resolved = resolve_path_preserving_symlinks(&expanded, depth + 1);
+                    *expansions += 1;
+                    if *expansions > MAX_SYMLINK_EXPANSIONS {
+                        bail!(
+                            "too many levels of symbolic links while resolving report output {}",
+                            original.display()
+                        );
                     }
+                    let target = std::fs::read_link(&resolved).with_context(|| {
+                        format!("failed to read symbolic link {}", resolved.display())
+                    })?;
+                    let expanded = if target.is_absolute() {
+                        target
+                    } else {
+                        resolved
+                            .parent()
+                            .map_or_else(|| target.clone(), |parent| parent.join(&target))
+                    };
+                    resolved = resolve_path_preserving_symlinks(&expanded, original, expansions)?;
                 }
             }
         }
     }
-    resolved
+    Ok(resolved)
 }
 
 fn paths_refer_to_same_existing_file(left: &Path, right: &Path) -> bool {
@@ -159,63 +194,257 @@ fn paths_refer_to_same_existing_file(left: &Path, right: &Path) -> bool {
     }
 }
 
+fn check_distinct_resolved_paths(
+    md_raw: &Path,
+    md_resolved: &Path,
+    js_raw: &Path,
+    js_resolved: &Path,
+) -> Result<()> {
+    if md_resolved == js_resolved || paths_refer_to_same_existing_file(md_resolved, js_resolved) {
+        bail!(
+            "--markdown-output ({}) and --json-output ({}) resolve to the same file; pass \
+             distinct paths",
+            md_raw.display(),
+            js_raw.display()
+        );
+    }
+    Ok(())
+}
+
 fn check_distinct_report_outputs(
     markdown_output: Option<&Path>,
     json_output: Option<&Path>,
     cwd: &Path,
 ) -> Result<()> {
-    if let Some(path) = markdown_output {
-        if path.as_os_str().is_empty() {
-            bail!("--markdown-output path must not be empty");
+    let md_resolved = markdown_output
+        .map(|path| {
+            validate_report_path_syntax(path, "--markdown-output")?;
+            resolve_report_target_path(path, cwd)
+        })
+        .transpose()?;
+    let js_resolved = json_output
+        .map(|path| {
+            validate_report_path_syntax(path, "--json-output")?;
+            resolve_report_target_path(path, cwd)
+        })
+        .transpose()?;
+    if let (Some(md_raw), Some(md_res), Some(js_raw), Some(js_res)) = (
+        markdown_output,
+        md_resolved.as_deref(),
+        json_output,
+        js_resolved.as_deref(),
+    ) {
+        check_distinct_resolved_paths(md_raw, md_res, js_raw, js_res)?;
+    }
+    Ok(())
+}
+
+enum StagedTarget {
+    Temp { tmp_path: PathBuf, committed: bool },
+    Direct,
+}
+
+struct StagedReport<'a> {
+    raw_path: &'a Path,
+    final_path: PathBuf,
+    label: &'a str,
+    contents: &'a str,
+    target: StagedTarget,
+}
+
+impl Drop for StagedReport<'_> {
+    fn drop(&mut self) {
+        if let StagedTarget::Temp {
+            tmp_path,
+            committed: false,
+        } = &self.target
+        {
+            let _ = std::fs::remove_file(tmp_path);
         }
     }
-    if let Some(path) = json_output {
-        if path.as_os_str().is_empty() {
-            bail!("--json-output path must not be empty");
+}
+
+fn create_staged_temp_file(parent: &Path, label: &str, contents: &str) -> Result<PathBuf> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = REPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".gnr8-report-tmp-{pid}-{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let write_res = file
+                    .write_all(contents.as_bytes())
+                    .and_then(|()| file.flush());
+                drop(file);
+                if let Err(err) = write_res {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(err).with_context(|| {
+                        format!("failed to stage {label} at {}", candidate.display())
+                    });
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to create staging file for {label} in {}",
+                        parent.display()
+                    )
+                });
+            }
         }
     }
-    if let (Some(md), Some(js)) = (markdown_output, json_output) {
-        let md_abs = if md.is_absolute() {
-            md.to_path_buf()
-        } else {
-            cwd.join(md)
-        };
-        let js_abs = if js.is_absolute() {
-            js.to_path_buf()
-        } else {
-            cwd.join(js)
-        };
-        if resolve_report_target_path(md, cwd) == resolve_report_target_path(js, cwd)
-            || paths_refer_to_same_existing_file(&md_abs, &js_abs)
+    bail!(
+        "failed to allocate a unique staging file for {label} in {}",
+        parent.display()
+    )
+}
+
+fn directory_is_case_insensitive(staged_tmp: &Path) -> bool {
+    let Some(name) = staged_tmp.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let upper = name.to_ascii_uppercase();
+    if upper == name {
+        return false;
+    }
+    let probe = staged_tmp.with_file_name(upper);
+    std::fs::symlink_metadata(probe).is_ok()
+}
+
+fn verify_staged_report_pair(staged: &[StagedReport<'_>], cwd: &Path) -> Result<()> {
+    let [first, second] = staged else {
+        return Ok(());
+    };
+    let first_resolved = resolve_report_target_path(first.raw_path, cwd)?;
+    let second_resolved = resolve_report_target_path(second.raw_path, cwd)?;
+    check_distinct_resolved_paths(
+        first.raw_path,
+        &first_resolved,
+        second.raw_path,
+        &second_resolved,
+    )?;
+    // Detect case-only collisions between two not-yet-existing siblings on case-insensitive
+    // filesystems using the already-staged temp file before publishing either report.
+    if let (
+        StagedTarget::Temp { tmp_path, .. },
+        StagedTarget::Temp { .. },
+        Some(parent_a),
+        Some(parent_b),
+        Some(name_a),
+        Some(name_b),
+    ) = (
+        &first.target,
+        &second.target,
+        first_resolved.parent(),
+        second_resolved.parent(),
+        first_resolved.file_name().and_then(|n| n.to_str()),
+        second_resolved.file_name().and_then(|n| n.to_str()),
+    ) {
+        if parent_a == parent_b
+            && name_a != name_b
+            && name_a.to_lowercase() == name_b.to_lowercase()
+            && directory_is_case_insensitive(tmp_path)
         {
             bail!(
-                "--markdown-output ({}) and --json-output ({}) resolve to the same file; pass \
-                 distinct paths",
-                md.display(),
-                js.display()
+                "{} ({}) and {} ({}) resolve to the same file on a case-insensitive filesystem; \
+                 pass distinct paths",
+                first.label,
+                first.raw_path.display(),
+                second.label,
+                second.raw_path.display()
             );
         }
     }
     Ok(())
 }
 
-fn write_report_file(path: &Path, label: &str, contents: &str) -> Result<()> {
-    if path.as_os_str().is_empty() {
-        bail!("{label} path must not be empty");
+/// Stage all requested report files before replacing any destination so a failure writing one
+/// report (such as disk full, file-size limits, or an unwritable directory) never truncates an
+/// existing report or leaves a sibling report behind.
+fn write_report_files(reports: &[(&Path, &str, &str)], cwd: &Path) -> Result<()> {
+    if reports.is_empty() {
+        return Ok(());
     }
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        std::fs::create_dir_all(parent).with_context(|| {
-            format!(
-                "failed to create parent directory {} for {label}",
-                parent.display()
-            )
-        })?;
+    let mut staged: Vec<StagedReport<'_>> = Vec::with_capacity(reports.len());
+    for &(raw_path, label, contents) in reports {
+        validate_report_path_syntax(raw_path, label)?;
+        let final_path = resolve_report_target_path(raw_path, cwd)?;
+        let existing_meta = std::fs::metadata(&final_path).ok();
+        if existing_meta
+            .as_ref()
+            .is_some_and(std::fs::Metadata::is_dir)
+        {
+            bail!("{label} path {} is a directory", raw_path.display());
+        }
+        let is_special = existing_meta
+            .as_ref()
+            .is_some_and(|meta| !meta.file_type().is_file());
+        let target = if is_special {
+            StagedTarget::Direct
+        } else {
+            let parent = final_path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{label} path {} has no parent directory",
+                        raw_path.display()
+                    )
+                })?;
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create parent directory {} for {label}",
+                    parent.display()
+                )
+            })?;
+            let tmp_path = create_staged_temp_file(parent, label, contents)?;
+            StagedTarget::Temp {
+                tmp_path,
+                committed: false,
+            }
+        };
+        staged.push(StagedReport {
+            raw_path,
+            final_path,
+            label,
+            contents,
+            target,
+        });
     }
-    std::fs::write(path, contents)
-        .with_context(|| format!("failed to write {label} to {}", path.display()))?;
+
+    verify_staged_report_pair(&staged, cwd)?;
+
+    for entry in &mut staged {
+        match &mut entry.target {
+            StagedTarget::Temp {
+                tmp_path,
+                committed,
+            } => {
+                std::fs::rename(&*tmp_path, &entry.final_path).with_context(|| {
+                    format!(
+                        "failed to publish {} to {}",
+                        entry.label,
+                        entry.raw_path.display()
+                    )
+                })?;
+                *committed = true;
+            }
+            StagedTarget::Direct => {
+                std::fs::write(&entry.final_path, entry.contents).with_context(|| {
+                    format!(
+                        "failed to write {} to {}",
+                        entry.label,
+                        entry.raw_path.display()
+                    )
+                })?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -281,12 +510,14 @@ fn run_changes(request: &ChangesRequest<'_>, policy: WorkerPolicy, output: Outpu
     } else {
         None
     };
+    let mut report_files: Vec<(&Path, &str, &str)> = Vec::new();
     if let (Some(path), Some(text)) = (request.markdown_output, markdown_text.as_deref()) {
-        write_report_file(path, "--markdown-output", text)?;
+        report_files.push((path, "--markdown-output", text));
     }
     if let (Some(path), Some(text)) = (request.json_output, json_text.as_deref()) {
-        write_report_file(path, "--json-output", text)?;
+        report_files.push((path, "--json-output", text));
     }
+    write_report_files(&report_files, &cwd)?;
 
     print_diagnostics(output, &diagnostics);
     match format {
@@ -2742,6 +2973,7 @@ ModuleNotFoundError: No module named 'pydantic'"
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn distinct_report_outputs_rejects_identical_or_aliased_paths() {
         use super::check_distinct_report_outputs;
         use std::path::Path;
@@ -2839,7 +3071,75 @@ ModuleNotFoundError: No module named 'pydantic'"
                 hardlinked.to_string().contains("resolve to the same file"),
                 "{hardlinked}"
             );
+
+            let hardlinked_via_missing_parent = check_distinct_report_outputs(
+                Some(Path::new("missing/../hard-a.out")),
+                Some(Path::new("hard-b.out")),
+                &root,
+            )
+            .expect_err("hard link reached through nonexistent parent/.. must be rejected");
+            assert!(
+                hardlinked_via_missing_parent
+                    .to_string()
+                    .contains("resolve to the same file"),
+                "{hardlinked_via_missing_parent}"
+            );
+
+            std::os::unix::fs::symlink(Path::new("cycle/../cycle"), root.join("cycle")).unwrap();
+            let cycle_err = check_distinct_report_outputs(
+                Some(Path::new("cycle")),
+                Some(Path::new("report.json")),
+                &root,
+            )
+            .expect_err("branching symlink loop must fail fast with a bounded expansion budget");
+            assert!(
+                cycle_err
+                    .to_string()
+                    .contains("too many levels of symbolic links"),
+                "{cycle_err}"
+            );
         }
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn write_report_files_stages_atomically_and_preserves_existing_on_failure() {
+        let root = temp_root("changes-output-atomic");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Atomic two-file staging: if the second destination fails (here an existing directory),
+        // neither report is published and any pre-existing first file stays intact.
+        let existing_md = root.join("existing.md");
+        std::fs::write(&existing_md, "previous markdown").unwrap();
+        let dir_as_json = root.join("json-dir");
+        std::fs::create_dir_all(&dir_as_json).unwrap();
+        let stage_err = super::write_report_files(
+            &[
+                (existing_md.as_path(), "--markdown-output", "new markdown"),
+                (dir_as_json.as_path(), "--json-output", "{}"),
+            ],
+            &root,
+        )
+        .expect_err("directory destination must fail before publishing sibling report");
+        assert!(
+            stage_err.to_string().contains("is a directory"),
+            "{stage_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&existing_md).unwrap(),
+            "previous markdown"
+        );
+        assert!(
+            std::fs::read_dir(&root)
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| !e
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".gnr8-report-tmp-")),
+            "failed staging must leave no leftover temp files"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

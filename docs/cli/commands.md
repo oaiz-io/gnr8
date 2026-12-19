@@ -39,7 +39,7 @@ diagnostics.
 | `watch` | Regenerate after source changes | yes |
 | `check` | Detect generated drift without writing | no |
 | `verify` | Run generated SDK contract tests, Go/Python CLI help checks and docs code samples | no |
-| `changes` | Classify API changes against a committed graph artifact | no |
+| `changes` | Classify API changes against a committed graph artifact | no (optional `--markdown-output` / `--json-output` files) |
 | `inspect` | Explain extracted routes, schemas, or graph | no |
 | `doctor` | Diagnose workspace, output, and pipeline health | no |
 
@@ -288,8 +288,9 @@ single pipeline run, pass `--markdown-output <path>` and/or `--json-output <path
 stdout format (the two file paths must resolve to distinct destinations). Pass `--graph-only` to
 compare the projected, validated graph directly without running targets or post-processors (target
 and post-processor failures and post-processor diagnostics are skipped in that mode). The GitHub
-Action publishes the CLI's own Markdown output via `--markdown-output` rather than running a second
-pass or re-rendering JSON.
+Action publishes the CLI's own Markdown output via `--markdown-output` in one invocation when
+supported by the installed CLI (earlier releases run `--json` and `--markdown` separately) rather
+than re-rendering JSON.
 
 JSON contains the requested and resolved base revision, sorted exempt-tag policy, summary counts,
 sorted exact operation policy, and deterministically sorted changes with stable dotted codes,

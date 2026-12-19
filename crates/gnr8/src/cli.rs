@@ -111,11 +111,11 @@ pub(crate) enum Commands {
         #[arg(long)]
         markdown: bool,
 
-        /// Write the Markdown report to a file in addition to stdout.
+        /// Write the Markdown report to a file (combinable with any stdout format).
         #[arg(long)]
         markdown_output: Option<std::path::PathBuf>,
 
-        /// Write the JSON report to a file in addition to stdout.
+        /// Write the JSON report to a file (combinable with any stdout format).
         #[arg(long)]
         json_output: Option<std::path::PathBuf>,
 

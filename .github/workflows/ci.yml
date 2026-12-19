@@ -166,7 +166,6 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "workspace"
           key: tests-${{ matrix.name || matrix.package }}
 
       - name: Test package

@@ -62,8 +62,14 @@ fn project() -> PathBuf {
     root
 }
 
-fn shared_store() -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-models-e2e-store")
+fn shared_store() -> &'static Path {
+    static STORE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-models-e2e-store");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create per-run rust-models-e2e store");
+        dir
+    })
 }
 
 fn gnr8(root: &Path, args: &[&str]) -> Output {
