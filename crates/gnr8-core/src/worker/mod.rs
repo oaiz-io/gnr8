@@ -20,19 +20,19 @@
 
 pub mod build;
 
-use std::io::{BufReader, Read};
+use std::io::{BufReader, BufWriter, Read};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gnr8::protocol::{
-    capability_digest, read_frame, sdk_version, write_frame, Frame, GraphPatch, HeldGraph,
-    HostMessage, Patched, WorkerMessage, PROTOCOL_VERSION,
+    capability_digest, read_frame, sdk_version, write_frame, write_frame_with_bodies, Frame,
+    GraphPatch, HeldGraph, HostMessage, Patched, WorkerMessage, PROTOCOL_VERSION,
 };
 
-use crate::graph::{ApiGraph, Diagnostic};
-use crate::pipeline::StageRunner;
+use crate::graph::{ApiGraph, Diagnostic, Operation, Schema};
+use crate::pipeline::{GraphRetainMask, SessionRunner, StageRunner};
 use crate::sdk::{Artifact, Cx, StagePlan};
 use crate::store::Store;
 use crate::CoreError;
@@ -162,10 +162,122 @@ impl Watchdog {
     }
 }
 
+/// Size of the host's buffered stdin/stdout pipe wrappers.
+const PIPE_IO_BUF_BYTES: usize = 256 * 1024;
+
+/// How the host tracks one large graph vector held by the worker between graph crossings.
+#[derive(Debug, Clone)]
+enum HeldVector<T> {
+    /// Full copy retained because host built-ins may mutate this vector before the next crossing.
+    Exact(Vec<T>),
+    /// Vector is untouched by intervening host built-ins; only its length is tracked.
+    Unchanged(usize),
+}
+
+impl<T> Default for HeldVector<T> {
+    fn default() -> Self {
+        Self::Exact(Vec::new())
+    }
+}
+
+#[derive(Debug, Default)]
+struct HeldGraphState {
+    operations: HeldVector<Operation>,
+    schemas: HeldVector<Schema>,
+    diagnostics: HeldVector<Diagnostic>,
+}
+
+impl HeldGraphState {
+    fn from_graph(graph: &ApiGraph, retain: GraphRetainMask) -> Self {
+        Self {
+            operations: if retain.operations {
+                HeldVector::Exact(graph.operations.clone())
+            } else {
+                HeldVector::Unchanged(graph.operations.len())
+            },
+            schemas: if retain.schemas {
+                HeldVector::Exact(graph.schemas.clone())
+            } else {
+                HeldVector::Unchanged(graph.schemas.len())
+            },
+            diagnostics: if retain.diagnostics {
+                HeldVector::Exact(graph.diagnostics.clone())
+            } else {
+                HeldVector::Unchanged(graph.diagnostics.len())
+            },
+        }
+    }
+
+    fn into_held_graph(self) -> Result<HeldGraph, CoreError> {
+        fn take_exact<T>(field: &str, vec: HeldVector<T>) -> Result<Vec<T>, CoreError> {
+            match vec {
+                HeldVector::Exact(items) => Ok(items),
+                HeldVector::Unchanged(_) => Err(CoreError::Protocol {
+                    message: format!(
+                        "cannot resolve worker graph diff for `{field}` after a terminal one-shot \
+                         stage released the held graph"
+                    ),
+                }),
+            }
+        }
+        Ok(HeldGraph {
+            operations: take_exact("operations", self.operations)?,
+            schemas: take_exact("schemas", self.schemas)?,
+            diagnostics: take_exact("diagnostics", self.diagnostics)?,
+        })
+    }
+
+    fn patch_graph(&self, next: &mut ApiGraph) -> Result<GraphPatch, CoreError> {
+        let operations =
+            patch_held_vector(&next.operations, &self.operations, |op| op.id.as_str())?;
+        let schemas = patch_held_vector(&next.schemas, &self.schemas, |s| s.id.as_str())?;
+        let diagnostics =
+            patch_held_vector(&next.diagnostics, &self.diagnostics, |d| d.message.as_str())?;
+        let lifted_operations = std::mem::take(&mut next.operations);
+        let lifted_schemas = std::mem::take(&mut next.schemas);
+        let lifted_diagnostics = std::mem::take(&mut next.diagnostics);
+        let metadata = next.clone();
+        next.operations = lifted_operations;
+        next.schemas = lifted_schemas;
+        next.diagnostics = lifted_diagnostics;
+        Ok(GraphPatch {
+            metadata,
+            operations,
+            schemas,
+            diagnostics,
+        })
+    }
+}
+
+fn patch_held_vector<T: Clone + PartialEq, F>(
+    next: &[T],
+    held: &HeldVector<T>,
+    identity: F,
+) -> Result<Patched<T>, CoreError>
+where
+    F: for<'element> Fn(&'element T) -> &'element str,
+{
+    match held {
+        HeldVector::Exact(held) => Ok(Patched::of(next, held, identity)),
+        HeldVector::Unchanged(expected_len) => {
+            if next.len() != *expected_len {
+                return Err(CoreError::Protocol {
+                    message: format!(
+                        "graph vector length changed ({expected_len} -> {}) across a read-only \
+                         built-in span",
+                        next.len()
+                    ),
+                });
+            }
+            Ok(Patched::unchanged(*expected_len))
+        }
+    }
+}
+
 /// A running worker process and the plan it reported.
 pub struct WorkerSession {
     child: Arc<Mutex<Child>>,
-    stdin: Option<ChildStdin>,
+    stdin: Option<BufWriter<ChildStdin>>,
     stdout: Option<BufReader<ChildStdout>>,
     stderr: Arc<Mutex<StderrBuffer>>,
     stderr_thread: Option<std::thread::JoinHandle<()>>,
@@ -174,9 +286,11 @@ pub struct WorkerSession {
     finished: bool,
     origin: WorkerOrigin,
     /// The graph vectors the worker holds — what every graph patch is measured against.
-    held_graph: HeldGraph,
+    held_graph: HeldGraphState,
     /// The artifact set the worker holds — what every artifact patch is measured against.
     held_artifacts: Vec<Artifact>,
+    /// True once the final artifact stage intentionally dropped `held_artifacts` to avoid cloning it.
+    held_artifacts_released: bool,
     /// Diagnostics the worker's stages raised, accumulated until the pipeline collects them.
     stage_diagnostics: Vec<Diagnostic>,
 }
@@ -254,16 +368,17 @@ impl WorkerSession {
 
         let mut session = Self {
             child,
-            stdin: Some(stdin),
-            stdout: Some(BufReader::new(stdout)),
+            stdin: Some(BufWriter::with_capacity(PIPE_IO_BUF_BYTES, stdin)),
+            stdout: Some(BufReader::with_capacity(PIPE_IO_BUF_BYTES, stdout)),
             stderr,
             stderr_thread: Some(stderr_thread),
             watchdog,
             plan: StagePlan::default(),
             finished: false,
             origin: WorkerOrigin::Reused,
-            held_graph: HeldGraph::default(),
+            held_graph: HeldGraphState::default(),
             held_artifacts: Vec::new(),
+            held_artifacts_released: false,
             stage_diagnostics: Vec::new(),
         };
         session.plan = session.handshake(&workspace.project_root)?;
@@ -430,19 +545,22 @@ impl WorkerSession {
 
     /// Send a request whose answer is a graph, and rebuild that graph from what the worker changed.
     ///
-    /// The reply is measured against the graph the worker holds, which is the one this session last
-    /// recorded, so resolving it here is what keeps the two sides naming the same vectors.
-    fn expect_graph(&mut self, request: HostMessage) -> Result<ApiGraph, CoreError> {
+    /// `in_flight` holds the exact vectors the worker is resolving against (moved from the sent
+    /// graph with zero cloning). After resolving the reply, only the vectors named in `retain` are
+    /// cloned into `self.held_graph`; untouched vectors record only their length.
+    fn expect_graph(
+        &mut self,
+        request: HostMessage,
+        in_flight: HeldGraph,
+        retain: GraphRetainMask,
+    ) -> Result<ApiGraph, CoreError> {
         self.send(request)?;
         match self.receive()? {
             WorkerMessage::Graph { graph } => {
-                // What this side held is what the reply is measured against, and it is replaced by
-                // what the reply rebuilds — so it is handed over rather than lent, and every
-                // unchanged element moves across instead of being copied out of it.
                 let graph = graph
-                    .resolve_taking(std::mem::take(&mut self.held_graph))
+                    .resolve_taking(in_flight)
                     .map_err(|err| Self::protocol_error(err.to_string()))?;
-                self.held_graph = HeldGraph::of(&graph);
+                self.held_graph = HeldGraphState::from_graph(&graph, retain);
                 Ok(graph)
             }
             WorkerMessage::Failed { message } => Err(self.worker_error(&message)),
@@ -463,14 +581,34 @@ impl WorkerSession {
         &mut self,
         artifacts: Vec<Artifact>,
         make_request: impl FnOnce(Patched<Artifact>) -> HostMessage,
+        retain_held: bool,
     ) -> Result<Vec<Artifact>, CoreError> {
-        let patch = Patched::of(&artifacts, &self.held_artifacts, |artifact| {
-            artifact.path.as_str()
-        });
+        if self.held_artifacts_released {
+            return Err(Self::protocol_error(
+                "the .gnr8 worker session received an artifact stage after the final artifact stage"
+                    .to_string(),
+            ));
+        }
+        let (header_patch, fresh_indices) =
+            patch_artifacts_without_text(&artifacts, &self.held_artifacts);
         // The worker holds what this frame describes the moment it is written, so record it before
-        // the reply is read: the reply's changes are merged into exactly this set.
+        // the reply is read: the reply's changes are merged into exactly this set, and the bodies
+        // are borrowed directly from `self.held_artifacts` without cloning their text.
         self.held_artifacts = artifacts;
-        self.send(make_request(patch))?;
+        let request = make_request(header_patch);
+        let bodies: Vec<&str> = fresh_indices
+            .iter()
+            .map(|&idx| self.held_artifacts[idx].text.as_str())
+            .collect();
+        let send_result = {
+            let stdin = self.stdin.as_mut().ok_or_else(|| CoreError::WorkerRun {
+                message: "the .gnr8 worker session is already closed".to_string(),
+            })?;
+            write_frame_with_bodies(stdin, &request, &bodies)
+        };
+        if let Err(err) = send_result {
+            return Err(self.transport_error(&err.to_string()));
+        }
         match self.receive()? {
             WorkerMessage::ArtifactChanges {
                 changed,
@@ -479,7 +617,11 @@ impl WorkerSession {
                 self.stage_diagnostics.extend(diagnostics);
                 let merged =
                     merge_artifact_changes(std::mem::take(&mut self.held_artifacts), changed);
-                self.held_artifacts.clone_from(&merged);
+                if retain_held {
+                    self.held_artifacts.clone_from(&merged);
+                } else {
+                    self.held_artifacts_released = true;
+                }
                 Ok(merged)
             }
             WorkerMessage::Failed { message } => Err(self.worker_error(&message)),
@@ -489,6 +631,76 @@ impl WorkerSession {
             ))),
         }
     }
+}
+
+enum HeldArtifactPositions {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+/// Build a header-only `Patched<Artifact>` (with empty `text` on `fresh` entries) alongside the
+/// indices of fresh elements in `next`, so `write_frame_with_bodies` can borrow each fresh
+/// artifact's text directly without cloning megabytes of generated source.
+fn patch_artifacts_without_text(
+    next: &[Artifact],
+    held: &[Artifact],
+) -> (Patched<Artifact>, Vec<usize>) {
+    let strip_text = |artifact: &Artifact| Artifact {
+        path: artifact.path.clone(),
+        text: String::new(),
+        producer: artifact.producer.clone(),
+        ownership: artifact.ownership,
+        rewrite_chain: artifact.rewrite_chain.clone(),
+    };
+    if held.is_empty() {
+        let slots = vec![None; next.len()];
+        let fresh = next.iter().map(strip_text).collect();
+        let fresh_indices = (0..next.len()).collect();
+        return (Patched { slots, fresh }, fresh_indices);
+    }
+    let mut positions: Option<std::collections::HashMap<&str, HeldArtifactPositions>> = None;
+    let mut slots = Vec::with_capacity(next.len());
+    let mut fresh = Vec::new();
+    let mut fresh_indices = Vec::new();
+    for (index, artifact) in next.iter().enumerate() {
+        if held.get(index).is_some_and(|peer| peer == artifact) {
+            slots.push(Some(index));
+            continue;
+        }
+        let index_map = positions.get_or_insert_with(|| {
+            let mut map: std::collections::HashMap<&str, HeldArtifactPositions> =
+                std::collections::HashMap::with_capacity(held.len());
+            for (pos, h) in held.iter().enumerate() {
+                map.entry(h.path.as_str())
+                    .and_modify(|existing| match existing {
+                        HeldArtifactPositions::One(first) => {
+                            *existing = HeldArtifactPositions::Many(vec![*first, pos]);
+                        }
+                        HeldArtifactPositions::Many(list) => list.push(pos),
+                    })
+                    .or_insert(HeldArtifactPositions::One(pos));
+            }
+            map
+        });
+        let reused = index_map
+            .get(artifact.path.as_str())
+            .and_then(|entry| match entry {
+                HeldArtifactPositions::One(pos) => held
+                    .get(*pos)
+                    .is_some_and(|peer| peer == artifact)
+                    .then_some(*pos),
+                HeldArtifactPositions::Many(candidates) => candidates
+                    .iter()
+                    .copied()
+                    .find(|&pos| held.get(pos).is_some_and(|peer| peer == artifact)),
+            });
+        if reused.is_none() {
+            fresh.push(strip_text(artifact));
+            fresh_indices.push(index);
+        }
+        slots.push(reused);
+    }
+    (Patched { slots, fresh }, fresh_indices)
 }
 
 /// Fold the worker's changes into the artifact set the host sent, keeping it sorted by path.
@@ -526,31 +738,28 @@ impl Drop for WorkerSession {
 
 impl StageRunner for WorkerSession {
     fn load_source(&mut self, index: usize) -> Result<ApiGraph, CoreError> {
-        self.expect_graph(HostMessage::LoadSource { index })
+        let in_flight = std::mem::take(&mut self.held_graph).into_held_graph()?;
+        self.expect_graph(
+            HostMessage::LoadSource { index },
+            in_flight,
+            GraphRetainMask::ALL,
+        )
     }
 
     fn apply_transforms(
         &mut self,
         indices: &[usize],
-        mut graph: ApiGraph,
+        graph: ApiGraph,
     ) -> Result<ApiGraph, CoreError> {
-        let patch = GraphPatch::of(&mut graph, &self.held_graph);
-        // The worker holds this graph the moment the frame is written, and the caller is done with
-        // it, so its vectors are moved into the record rather than copied into one.
-        self.held_graph = HeldGraph::taken_from(graph);
-        self.expect_graph(HostMessage::ApplyTransforms {
-            indices: indices.to_vec(),
-            graph: patch,
-        })
+        SessionRunner::apply_transforms_retaining(self, indices, graph, GraphRetainMask::ALL)
     }
 
     fn freeze_graph(&mut self, graph: &mut ApiGraph) -> Result<(), CoreError> {
-        let patch = GraphPatch::of(graph, &self.held_graph);
+        let patch = self.held_graph.patch_graph(graph)?;
         // The frozen graph ends the transform phase: no further graph crosses, so both sides drop
         // what they held on this same frame instead of keeping a copy alive for a frame that never
-        // comes. Dropping it in step is what keeps a later patch — were one ever added — measured
-        // against a vector both sides agree on.
-        self.held_graph = HeldGraph::default();
+        // comes.
+        self.held_graph = HeldGraphState::default();
         self.send(HostMessage::FreezeGraph { graph: patch })?;
         match self.receive()? {
             WorkerMessage::Done => Ok(()),
@@ -568,10 +777,11 @@ impl StageRunner for WorkerSession {
         artifacts: Vec<Artifact>,
     ) -> Result<Vec<Artifact>, CoreError> {
         let indices = indices.to_vec();
-        self.expect_artifacts(artifacts, |artifacts| HostMessage::GenerateTargets {
-            indices,
+        self.expect_artifacts(
             artifacts,
-        })
+            |artifacts| HostMessage::GenerateTargets { indices, artifacts },
+            true,
+        )
     }
 
     fn run_posts(
@@ -580,14 +790,64 @@ impl StageRunner for WorkerSession {
         artifacts: Vec<Artifact>,
     ) -> Result<Vec<Artifact>, CoreError> {
         let indices = indices.to_vec();
-        self.expect_artifacts(artifacts, |artifacts| HostMessage::RunPosts {
-            indices,
+        self.expect_artifacts(
             artifacts,
-        })
+            |artifacts| HostMessage::RunPosts { indices, artifacts },
+            true,
+        )
     }
 
     fn take_stage_diagnostics(&mut self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.stage_diagnostics)
+    }
+}
+
+impl SessionRunner for WorkerSession {
+    fn apply_transforms_retaining(
+        &mut self,
+        indices: &[usize],
+        mut graph: ApiGraph,
+        retain: GraphRetainMask,
+    ) -> Result<ApiGraph, CoreError> {
+        let patch = self.held_graph.patch_graph(&mut graph)?;
+        self.held_graph = HeldGraphState::default();
+        // The worker holds this graph the moment the frame is written, and the caller is done with
+        // it, so its vectors are moved into `in_flight` rather than copied.
+        let in_flight = HeldGraph::taken_from(graph);
+        self.expect_graph(
+            HostMessage::ApplyTransforms {
+                indices: indices.to_vec(),
+                graph: patch,
+            },
+            in_flight,
+            retain,
+        )
+    }
+
+    fn generate_final_targets(
+        &mut self,
+        indices: &[usize],
+        artifacts: Vec<Artifact>,
+    ) -> Result<Vec<Artifact>, CoreError> {
+        let indices = indices.to_vec();
+        self.expect_artifacts(
+            artifacts,
+            |artifacts| HostMessage::GenerateTargets { indices, artifacts },
+            false,
+        )
+    }
+
+    fn run_final_posts(
+        &mut self,
+        indices: &[usize],
+        artifacts: Vec<Artifact>,
+    ) -> Result<Vec<Artifact>, CoreError> {
+        let indices = indices.to_vec();
+        self.expect_artifacts(
+            artifacts,
+            |artifacts| HostMessage::RunPosts { indices, artifacts },
+            false,
+        )
     }
 }
 
@@ -693,7 +953,8 @@ pub fn run_pipeline_with_options(
     let plan = session.plan().clone();
     let worker_origin = session.worker_origin();
     let cx = Cx::new(project_root.to_path_buf());
-    let mut outcome = crate::pipeline::run_with_options(&plan, &cx, &mut session, store, options)?;
+    let mut outcome =
+        crate::pipeline::run_with_options_terminal(&plan, &cx, &mut session, store, options)?;
     let shutdown_start = Instant::now();
     session.shutdown()?;
     outcome.timings.worker = worker_elapsed;
@@ -718,7 +979,7 @@ pub fn inspect_pipeline(
     let mut session = WorkerSession::start(project_root, policy, store)?;
     let plan = session.plan().clone();
     let cx = Cx::new(project_root.to_path_buf());
-    let graph = crate::pipeline::build_ir(&plan, &cx, &mut session, store)?;
+    let graph = crate::pipeline::build_ir_terminal(&plan, &cx, &mut session, store)?;
     session.shutdown()?;
     Ok(graph)
 }
@@ -779,5 +1040,268 @@ mod tests {
         let rendered = buffer.render();
         assert!(rendered.starts_with(&"x".repeat(16)));
         assert!(rendered.contains(&STDERR_CAPTURE_BYTES.to_string()));
+    }
+
+    #[test]
+    fn held_graph_state_unchanged_emits_zero_fresh_and_guards_length() {
+        use super::{GraphRetainMask, HeldGraphState};
+        use crate::graph::{ApiGraph, Schema, SourceSpan};
+
+        let mut graph = ApiGraph {
+            schemas: vec![Schema {
+                id: "pkg.Item".to_string(),
+                name: "Item".to_string(),
+                body: gnr8::facts::Type::Primitive(gnr8::facts::Prim::String),
+                enum_source_order: Vec::new(),
+                provenance: SourceSpan {
+                    file: "item.go".to_string(),
+                    start_line: 1,
+                    end_line: 2,
+                },
+            }],
+            ..ApiGraph::default()
+        };
+        let state = HeldGraphState::from_graph(&graph, GraphRetainMask::NONE);
+        let patch = state.patch_graph(&mut graph).unwrap();
+        assert_eq!(patch.schemas.slots, vec![Some(0)]);
+        assert!(
+            patch.schemas.fresh.is_empty(),
+            "unchanged schemas must carry no fresh elements"
+        );
+
+        graph.schemas.clear();
+        let err = state
+            .patch_graph(&mut graph)
+            .expect_err("length mismatch across read-only span must error");
+        assert!(err.to_string().contains("length changed"), "{err}");
+    }
+
+    #[test]
+    fn patch_artifacts_without_text_matches_owned_patched_of() {
+        use super::patch_artifacts_without_text;
+        use gnr8::protocol::Patched;
+
+        let held = vec![
+            artifact("a.txt", "alpha"),
+            artifact("b.txt", "beta-1"),
+            artifact("b.txt", "beta-2"),
+            artifact("c.txt", "gamma"),
+        ];
+        let next = vec![
+            artifact("a.txt", "alpha"),
+            artifact("b.txt", "beta-2"),
+            artifact("b.txt", "beta-edited"),
+            artifact("d.txt", "delta"),
+        ];
+
+        let expected = Patched::of(&next, &held, |a| a.path.as_str());
+        let (mut stripped, fresh_indices) = patch_artifacts_without_text(&next, &held);
+        assert_eq!(stripped.slots, expected.slots);
+        assert_eq!(fresh_indices.len(), expected.fresh.len());
+        for (entry, &idx) in stripped.fresh.iter_mut().zip(&fresh_indices) {
+            assert_eq!(entry.text, "");
+            entry.text = next[idx].text.clone();
+        }
+        assert_eq!(stripped.fresh, expected.fresh);
+        assert_eq!(stripped.resolve(&held).unwrap(), next);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn public_load_source_twice_and_build_ir_followed_by_mutation_and_freeze_graph_succeed() {
+        use super::{WorkerPolicy, WorkerSession};
+        use crate::pipeline::{build_ir, StageRunner};
+        use crate::sdk::Cx;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let sdk_dir = std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../gnr8-sdk"))
+            .expect("resolve gnr8-sdk path");
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-worker-reuse-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(root.join(".gnr8/src")).unwrap();
+        std::fs::write(
+            root.join(".gnr8/Cargo.toml"),
+            format!(
+                "[package]\nname = \"worker-reuse-test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngnr8 = {{ path = \"{}\" }}\n\n[workspace]\n",
+                sdk_dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".gnr8/src/main.rs"),
+            r#"use gnr8::facts::{Prim, Type};
+use gnr8::graph::{ApiGraph, Operation, Schema, SourceSpan};
+use gnr8::sdk::prelude::*;
+
+struct FixedSource;
+impl Source for FixedSource {
+    fn load(&self, _cx: &Cx) -> Result<ApiGraph, Error> {
+        Ok(ApiGraph {
+            operations: vec![Operation {
+                id: "getItem".to_string(),
+                method: "GET".to_string(),
+                path: "/items".to_string(),
+                handler: "GetItem".to_string(),
+                summary: Some("initial summary".to_string()),
+                description: None,
+                group: None,
+                middleware: Vec::new(),
+                params: Vec::new(),
+                request_body: None,
+                request_body_required: true,
+                request_body_content_type: None,
+                request_body_variants: Vec::new(),
+                responses: Vec::new(),
+                security: Vec::new(),
+                security_overrides_global: false,
+                provenance: SourceSpan {
+                    file: "routes.go".to_string(),
+                    start_line: 1,
+                    end_line: 2,
+                },
+            }],
+            schemas: vec![Schema {
+                id: "pkg.Item".to_string(),
+                name: "Item".to_string(),
+                body: Type::Primitive(Prim::String),
+                enum_source_order: Vec::new(),
+                provenance: SourceSpan {
+                    file: "item.go".to_string(),
+                    start_line: 1,
+                    end_line: 2,
+                },
+            }],
+            ..ApiGraph::default()
+        })
+    }
+}
+
+struct TagSummary;
+impl Transform for TagSummary {
+    fn apply(&self, ir: &mut ApiGraph, _cx: &Cx) -> Result<(), Error> {
+        for op in &mut ir.operations {
+            op.summary = Some("after custom transform".to_string());
+        }
+        Ok(())
+    }
+}
+
+struct DumpFrozen;
+impl Target for DumpFrozen {
+    fn generate(&self, ir: &ApiGraph, out: &mut Artifacts, _cx: &Cx) -> Result<(), Error> {
+        let summary = ir.operations[0].summary.as_deref().unwrap_or("");
+        let schema_name = ir.schemas[0].name.as_str();
+        out.create("frozen.txt", format!("{summary}|{schema_name}"))?;
+        Ok(())
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    gnr8::worker::run(
+        Pipeline::new()
+            .source(Custom(FixedSource))
+            .transform(Custom(TagSummary))
+            .target(Custom(DumpFrozen)),
+    )
+}
+"#,
+        )
+        .unwrap();
+
+        let mut session = WorkerSession::start(&root, WorkerPolicy::default(), None)
+            .expect("start reusable worker session");
+        let plan = session.plan().clone();
+        let cx = Cx::new(root.clone());
+
+        // (a) Calling public `load_source` twice with an unchanged nonempty custom source must
+        // keep host and worker held graphs aligned and return identical graphs.
+        let loaded1 = session.load_source(0).expect("first load_source");
+        let loaded2 = session
+            .load_source(0)
+            .expect("second load_source on unchanged nonempty source must succeed");
+        assert_eq!(loaded1, loaded2);
+        assert_eq!(loaded1.operations.len(), 1);
+        assert_eq!(loaded1.schemas.len(), 1);
+
+        // (b) Calling public `build_ir` (even when no custom target exists in the plan we pass!)
+        // must retain exact `HeldGraph` state so a subsequent host mutation + manual `freeze_graph`
+        // transmits the actual mutated graph to the worker instead of silently eliding it.
+        let mut build_ir_plan = plan.clone();
+        build_ir_plan.targets.clear();
+        let mut ir = build_ir(&build_ir_plan, &cx, &mut session, None).expect("public build_ir");
+        assert_eq!(
+            ir.operations[0].summary.as_deref(),
+            Some("after custom transform")
+        );
+        ir.operations[0].summary = Some("mutated after build_ir".to_string());
+        ir.schemas[0].name = "MutatedItem".to_string();
+
+        session
+            .freeze_graph(&mut ir)
+            .expect("manual freeze_graph after build_ir + mutation");
+        let artifacts = session
+            .generate_targets(&[0], Vec::new())
+            .expect("custom target reads frozen mutated graph");
+        let dumped = artifacts
+            .iter()
+            .find(|a| a.path == "frozen.txt")
+            .expect("frozen.txt emitted");
+        assert_eq!(
+            dumped.text, "mutated after build_ir|MutatedItem",
+            "worker must observe host-side mutations applied after public build_ir"
+        );
+
+        // (c) Calling public `build_ir` with an intervening built-in transform between two custom
+        // spans that fails must NEVER leave `WorkerSession` in partial length-only state: the
+        // session stays exact so subsequent `load_source` and `apply_transforms` calls succeed.
+        let mut failing_plan = plan.clone();
+        failing_plan.targets.clear();
+        failing_plan.transforms = vec![
+            gnr8::sdk::stage::PlanStage::Custom {
+                index: 0,
+                label: "TagSummary".to_string(),
+                output_anchors: Vec::new(),
+                readiness_targets: Vec::new(),
+            },
+            gnr8::sdk::stage::PlanStage::Builtin(gnr8::sdk::BuiltinTransform::SetBasePath(
+                gnr8::sdk::prelude::SetBasePath::new("relative-missing-leading-slash"),
+            )),
+            gnr8::sdk::stage::PlanStage::Custom {
+                index: 0,
+                label: "TagSummary".to_string(),
+                output_anchors: Vec::new(),
+                readiness_targets: Vec::new(),
+            },
+        ];
+        let err = build_ir(&failing_plan, &cx, &mut session, None)
+            .expect_err("intervening SetBasePath with invalid path must fail");
+        assert!(err.to_string().contains("base path"), "{err}");
+        // Reusing the session immediately after the mid-pipeline built-in failure must succeed
+        // (both `load_source` and `apply_transforms` with a mutated graph).
+        let reloaded = session
+            .load_source(0)
+            .expect("load_source after failed public build_ir must succeed with exact held state");
+        assert_eq!(
+            reloaded.operations[0].summary.as_deref(),
+            Some("initial summary")
+        );
+        let mut after_err = reloaded;
+        after_err.schemas[0].name = "PostFailureItem".to_string();
+        let transformed = session
+            .apply_transforms(&[0], after_err)
+            .expect("apply_transforms after failed public build_ir must succeed");
+        assert_eq!(transformed.schemas[0].name, "PostFailureItem");
+        assert_eq!(
+            transformed.operations[0].summary.as_deref(),
+            Some("after custom transform")
+        );
+
+        session.shutdown().expect("shutdown worker session");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

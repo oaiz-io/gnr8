@@ -25,6 +25,45 @@ use crate::CoreError;
 
 mod emission;
 
+/// Which large graph vectors may be mutated on the host before the next worker graph crossing.
+///
+/// A runner that retains copies of the worker's held vectors to diff future requests only needs to
+/// clone a vector when a subsequent host stage can mutate it; vectors that stay untouched cross as
+/// `Patched::unchanged(len)` with zero clones and zero element-wise comparisons.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GraphRetainMask {
+    /// Whether `graph.operations` may be mutated before the next crossing.
+    pub(crate) operations: bool,
+    /// Whether `graph.schemas` may be mutated before the next crossing.
+    pub(crate) schemas: bool,
+    /// Whether `graph.diagnostics` may be mutated before the next crossing.
+    pub(crate) diagnostics: bool,
+}
+
+impl GraphRetainMask {
+    /// Retain none of the three large vectors (no later graph crossing or all intervening stages
+    /// leave them untouched).
+    pub(crate) const NONE: Self = Self {
+        operations: false,
+        schemas: false,
+        diagnostics: false,
+    };
+    /// Retain all three large vectors.
+    pub(crate) const ALL: Self = Self {
+        operations: true,
+        schemas: true,
+        diagnostics: true,
+    };
+
+    const fn union(self, other: Self) -> Self {
+        Self {
+            operations: self.operations || other.operations,
+            schemas: self.schemas || other.schemas,
+            diagnostics: self.diagnostics || other.diagnostics,
+        }
+    }
+}
+
 /// The worker-side half of a pipeline run: whatever executes the user's own stages.
 pub trait StageRunner {
     /// Run the custom source at `index`.
@@ -86,6 +125,80 @@ pub trait StageRunner {
         Vec::new()
     }
 }
+
+/// Crate-internal extension of [`StageRunner`] for one-shot owned sessions that immediately shut
+/// down after the pipeline finishes.
+///
+/// Public callers that retain a reusable [`StageRunner`] never reach these methods, so they always
+/// keep exact host-side snapshots even when an intervening built-in transform errors.
+pub(crate) trait SessionRunner: StageRunner {
+    fn apply_transforms_retaining(
+        &mut self,
+        indices: &[usize],
+        graph: ApiGraph,
+        _retain: GraphRetainMask,
+    ) -> Result<ApiGraph, CoreError> {
+        self.apply_transforms(indices, graph)
+    }
+
+    fn generate_final_targets(
+        &mut self,
+        indices: &[usize],
+        artifacts: Vec<Artifact>,
+    ) -> Result<Vec<Artifact>, CoreError> {
+        self.generate_targets(indices, artifacts)
+    }
+
+    fn run_final_posts(
+        &mut self,
+        indices: &[usize],
+        artifacts: Vec<Artifact>,
+    ) -> Result<Vec<Artifact>, CoreError> {
+        self.run_posts(indices, artifacts)
+    }
+}
+
+struct PublicRunner<'a>(&'a mut dyn StageRunner);
+
+impl StageRunner for PublicRunner<'_> {
+    fn load_source(&mut self, index: usize) -> Result<ApiGraph, CoreError> {
+        self.0.load_source(index)
+    }
+
+    fn apply_transforms(
+        &mut self,
+        indices: &[usize],
+        graph: ApiGraph,
+    ) -> Result<ApiGraph, CoreError> {
+        self.0.apply_transforms(indices, graph)
+    }
+
+    fn freeze_graph(&mut self, graph: &mut ApiGraph) -> Result<(), CoreError> {
+        self.0.freeze_graph(graph)
+    }
+
+    fn generate_targets(
+        &mut self,
+        indices: &[usize],
+        artifacts: Vec<Artifact>,
+    ) -> Result<Vec<Artifact>, CoreError> {
+        self.0.generate_targets(indices, artifacts)
+    }
+
+    fn run_posts(
+        &mut self,
+        indices: &[usize],
+        artifacts: Vec<Artifact>,
+    ) -> Result<Vec<Artifact>, CoreError> {
+        self.0.run_posts(indices, artifacts)
+    }
+
+    fn take_stage_diagnostics(&mut self) -> Vec<Diagnostic> {
+        self.0.take_stage_diagnostics()
+    }
+}
+
+impl SessionRunner for PublicRunner<'_> {}
 
 /// One contiguous span of a plan's stages that runs in one place.
 ///
@@ -528,15 +641,89 @@ pub fn build_ir(
     runner: &mut dyn StageRunner,
     store: Option<&Store>,
 ) -> Result<ApiGraph, CoreError> {
-    let (ir, _, _) = build_ir_timed(plan, cx, runner, store)?;
+    let mut public_runner = PublicRunner(runner);
+    let (ir, _, _) = build_ir_timed(plan, cx, &mut public_runner, store, false, true)?;
     Ok(ir)
+}
+
+pub(crate) fn build_ir_terminal(
+    plan: &StagePlan,
+    cx: &Cx,
+    runner: &mut dyn SessionRunner,
+    store: Option<&Store>,
+) -> Result<ApiGraph, CoreError> {
+    let (ir, _, _) = build_ir_timed(plan, cx, runner, store, true, false)?;
+    Ok(ir)
+}
+
+/// Exhaustive mutation footprint of one built-in transform over the three large `HeldGraph`
+/// vectors (`operations`, `schemas`, `diagnostics`).
+///
+/// No wildcard arm: adding a new [`BuiltinTransform`] variant forces an explicit classification.
+fn builtin_transform_mutation_mask(spec: &gnr8::sdk::BuiltinTransform) -> GraphRetainMask {
+    use gnr8::sdk::BuiltinTransform;
+
+    match spec {
+        BuiltinTransform::SetBasePath(_)
+        | BuiltinTransform::SetTitle(_)
+        | BuiltinTransform::OpenApiMetadata(_)
+        | BuiltinTransform::DiagnosticPolicy(_)
+        | BuiltinTransform::RequireOperationDocs(_)
+        | BuiltinTransform::ConfigureSdkRuntime(_)
+        | BuiltinTransform::MarkIdempotent(_)
+        | BuiltinTransform::ConfigurePagination(_) => GraphRetainMask::NONE,
+        BuiltinTransform::GroupOperations(t) => GraphRetainMask {
+            operations: !t.rules.is_empty(),
+            schemas: false,
+            diagnostics: false,
+        },
+        BuiltinTransform::ApplySecurity(t) => GraphRetainMask {
+            operations: !t.selectors.is_empty(),
+            schemas: false,
+            diagnostics: false,
+        },
+        BuiltinTransform::DocumentOperation(_) => GraphRetainMask {
+            operations: true,
+            schemas: false,
+            diagnostics: false,
+        },
+        BuiltinTransform::SetOperationSuccessResponse(_)
+        | BuiltinTransform::SetSchemaFieldType(_)
+        | BuiltinTransform::ApiOverrides(_)
+        | BuiltinTransform::SetEnumOrder(_)
+        | BuiltinTransform::RenameOperation(_)
+        | BuiltinTransform::RenameType(_) => GraphRetainMask::ALL,
+    }
+}
+
+fn retain_mask_after_transform_span(
+    spans: &[StageSpan<'_, gnr8::sdk::BuiltinTransform>],
+    span_index: usize,
+    retain_after_last: bool,
+) -> GraphRetainMask {
+    let mut mask = GraphRetainMask::NONE;
+    for later in &spans[span_index + 1..] {
+        match later {
+            StageSpan::Builtin(_, spec) => {
+                mask = mask.union(builtin_transform_mutation_mask(spec));
+            }
+            StageSpan::Custom(_) => return mask,
+        }
+    }
+    if retain_after_last {
+        GraphRetainMask::ALL
+    } else {
+        GraphRetainMask::NONE
+    }
 }
 
 fn build_ir_timed(
     plan: &StagePlan,
     cx: &Cx,
-    runner: &mut dyn StageRunner,
+    runner: &mut dyn SessionRunner,
     store: Option<&Store>,
+    terminal_session: bool,
+    retain_after_last: bool,
 ) -> Result<(ApiGraph, Duration, Duration), CoreError> {
     let source = match plan.sources.as_slice() {
         [single] => single,
@@ -574,10 +761,22 @@ fn build_ir_timed(
     let anchor_refs: Vec<&str> = anchors.iter().map(String::as_str).collect();
     crate::lifecycle::exclude_output_anchors(&mut ir, &anchor_refs);
 
-    for span in stage_spans(&plan.transforms) {
+    let transform_spans = stage_spans(&plan.transforms);
+    for (span_index, span) in transform_spans.iter().enumerate() {
         match span {
             StageSpan::Builtin(_, spec) => builtins::apply_transform(spec, &mut ir, cx)?,
-            StageSpan::Custom(indices) => ir = runner.apply_transforms(&indices, ir)?,
+            StageSpan::Custom(indices) => {
+                if terminal_session {
+                    let retain = retain_mask_after_transform_span(
+                        &transform_spans,
+                        span_index,
+                        retain_after_last,
+                    );
+                    ir = runner.apply_transforms_retaining(indices, ir, retain)?;
+                } else {
+                    ir = runner.apply_transforms(indices, ir)?;
+                }
+            }
         }
     }
     // A null-acceptance diagnostic is scoped by the finished graph, not by any graph before it: a
@@ -668,8 +867,36 @@ pub fn run_with_options(
     store: Option<&Store>,
     options: RunOptions,
 ) -> Result<PipelineOutcome, CoreError> {
+    let mut public_runner = PublicRunner(runner);
+    run_with_options_inner(plan, cx, &mut public_runner, store, options, false)
+}
+
+pub(crate) fn run_with_options_terminal(
+    plan: &StagePlan,
+    cx: &Cx,
+    runner: &mut dyn SessionRunner,
+    store: Option<&Store>,
+    options: RunOptions,
+) -> Result<PipelineOutcome, CoreError> {
+    run_with_options_inner(plan, cx, runner, store, options, true)
+}
+
+fn run_with_options_inner(
+    plan: &StagePlan,
+    cx: &Cx,
+    runner: &mut dyn SessionRunner,
+    store: Option<&Store>,
+    options: RunOptions,
+    terminal_session: bool,
+) -> Result<PipelineOutcome, CoreError> {
     let mut timings = PipelineTimings::default();
-    let (ir, extract_elapsed, transforms_elapsed) = build_ir_timed(plan, cx, runner, store)?;
+    let will_freeze = plan
+        .targets
+        .iter()
+        .any(|stage| matches!(stage, PlanStage::Custom { .. }));
+    let retain_after_last = !terminal_session || will_freeze;
+    let (ir, extract_elapsed, transforms_elapsed) =
+        build_ir_timed(plan, cx, runner, store, terminal_session, retain_after_last)?;
     timings.extract = extract_elapsed;
     timings.transforms = transforms_elapsed;
     let mut diagnostics: Vec<Diagnostic> = ir.diagnostics.clone();
@@ -687,7 +914,15 @@ pub fn run_with_options(
         rendered_graph,
         memo_hit,
         gofmt,
-    } = emit(plan, &mut generation_ir, &mut files, cx, runner, store)?;
+    } = emit(
+        plan,
+        &mut generation_ir,
+        &mut files,
+        cx,
+        runner,
+        store,
+        terminal_session,
+    )?;
     timings.emit = emit_start.elapsed();
     timings.emission_memo_hit = memo_hit;
     timings.gofmt = gofmt;
@@ -695,7 +930,11 @@ pub fn run_with_options(
     let mut artifacts = Artifacts::from_files(files);
 
     let posts_start = Instant::now();
-    for span in stage_spans(&plan.posts) {
+    let post_spans = stage_spans(&plan.posts);
+    let last_custom_post = post_spans
+        .iter()
+        .rposition(|span| matches!(span, StageSpan::Custom(_)));
+    for (span_index, span) in post_spans.into_iter().enumerate() {
         match span {
             StageSpan::Builtin(position, spec) => {
                 artifacts.begin_stage(format!("post[{position}]:{}", spec.label()));
@@ -704,7 +943,11 @@ pub fn run_with_options(
             StageSpan::Custom(indices) => {
                 let sent = artifacts.into_files();
                 let paths = artifact_paths(&sent);
-                let produced = runner.run_posts(&indices, sent)?;
+                let produced = if terminal_session && Some(span_index) == last_custom_post {
+                    runner.run_final_posts(&indices, sent)?
+                } else {
+                    runner.run_posts(&indices, sent)?
+                };
                 require_no_dropped_artifacts("post-process", &indices, &paths, &produced)?;
                 artifacts = Artifacts::from_files(produced);
             }
@@ -787,19 +1030,24 @@ fn emit(
     generation_ir: &mut ApiGraph,
     files: &mut Vec<Artifact>,
     cx: &Cx,
-    runner: &mut dyn StageRunner,
+    runner: &mut dyn SessionRunner,
     store: Option<&Store>,
+    terminal_session: bool,
 ) -> Result<EmitResult, CoreError> {
     // Every target, including a user-defined one, receives the same canonical directional graph.
     // `build_ir` and `inspect` intentionally retain the unsplit source facts; the projection
     // belongs at the artifact boundary.
     let spans = stage_spans(&plan.targets);
+    let has_custom_posts = plan
+        .posts
+        .iter()
+        .any(|stage| matches!(stage, PlanStage::Custom { .. }));
+    let last_custom_target = spans
+        .iter()
+        .rposition(|span| matches!(span, StageSpan::Custom(_)));
     // The frozen graph is the same for every target, so it crosses to the worker once rather than
     // riding along with each run.
-    if spans
-        .iter()
-        .any(|span| matches!(span, StageSpan::Custom(_)))
-    {
+    if last_custom_target.is_some() {
         runner.freeze_graph(generation_ir)?;
     }
     // A BUILT-IN target is a pure function of the frozen graph: every one of them only creates
@@ -877,12 +1125,19 @@ fn emit(
                 recorder: emission::Recorder::default(),
             },
         };
-        for span in spans {
+        for (span_index, span) in spans.into_iter().enumerate() {
             match span {
                 StageSpan::Builtin(_, _) => adopt_produced(files, emitted.next_group()?)?,
                 StageSpan::Custom(indices) => {
                     let paths = artifact_paths(files);
-                    let produced = runner.generate_targets(&indices, std::mem::take(files))?;
+                    let produced = if terminal_session
+                        && !has_custom_posts
+                        && Some(span_index) == last_custom_target
+                    {
+                        runner.generate_final_targets(&indices, std::mem::take(files))?
+                    } else {
+                        runner.generate_targets(&indices, std::mem::take(files))?
+                    };
                     require_no_dropped_artifacts("target", &indices, &paths, &produced)?;
                     *files = produced;
                     files.sort_by(|left, right| left.path.cmp(&right.path));
@@ -2307,5 +2562,217 @@ mod tests {
         assert_eq!(verify_only.unreached_models.len(), 0);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every `BuiltinTransform` variant's mutation mask must cover every large `ApiGraph` vector
+    /// (`operations`, `schemas`, `diagnostics`) that executing that transform actually mutates.
+    ///
+    /// Runs every variant (exhaustive match so a new variant cannot bypass this test) against a
+    /// populated graph and asserts that any vector excluded from `builtin_transform_mutation_mask`
+    /// is strictly equal before and after execution.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn builtin_transform_mutation_masks_match_actual_mutations() {
+        use crate::sdk::builtins;
+        use gnr8::sdk::stage::PlanStage;
+        use gnr8::sdk::BuiltinTransform;
+
+        let base: ApiGraph = serde_json::from_value(serde_json::json!({
+            "module": "m",
+            "base_path": "/",
+            "title": "Docs",
+            "diagnostics": [
+                {
+                    "severity": "WARN",
+                    "code": "test.warn",
+                    "category": "source",
+                    "message": "sample warning",
+                    "file": "a.go",
+                    "line": 1,
+                    "span": {"file": "a.go", "start_line": 1, "end_line": 1}
+                }
+            ],
+            "security": [],
+            "operations": [
+                {
+                    "id": "listItems",
+                    "method": "GET",
+                    "path": "/items",
+                    "handler": "listItems",
+                    "params": [
+                        {
+                            "name": "cursor",
+                            "location": "query",
+                            "required": false,
+                            "schema": {"type": "primitive", "of": {"prim": "string"}},
+                            "provenance": {"file": "a.go", "start_line": 1, "end_line": 1}
+                        }
+                    ],
+                    "request_body": null,
+                    "responses": [
+                        {
+                            "status": 200,
+                            "body": {"ref_id": "dto.Page"},
+                            "body_kind": "json"
+                        }
+                    ],
+                    "provenance": {"file": "a.go", "start_line": 1, "end_line": 1}
+                }
+            ],
+            "schemas": [
+                {
+                    "id": "dto.Item",
+                    "name": "Item",
+                    "body": {
+                        "type": "object",
+                        "of": [
+                            {
+                                "json_name": "id",
+                                "serializer_may_omit": false,
+                                "deserializer_accepts_absent": false,
+                                "deserializer_accepts_null": false,
+                                "serializer_may_emit_null": false,
+                                "validator_requires_presence": true,
+                                "validator_rejects_null": true,
+                                "schema": {"type": "primitive", "of": {"prim": "string"}}
+                            }
+                        ]
+                    },
+                    "provenance": {"file": "a.go", "start_line": 2, "end_line": 2}
+                },
+                {
+                    "id": "dto.Page",
+                    "name": "Page",
+                    "body": {
+                        "type": "object",
+                        "of": [
+                            {
+                                "json_name": "items",
+                                "serializer_may_omit": false,
+                                "deserializer_accepts_absent": false,
+                                "deserializer_accepts_null": false,
+                                "serializer_may_emit_null": false,
+                                "validator_requires_presence": true,
+                                "validator_rejects_null": true,
+                                "schema": {"type": "array", "of": {"type": "named", "of": "dto.Item"}}
+                            },
+                            {
+                                "json_name": "next_cursor",
+                                "serializer_may_omit": true,
+                                "deserializer_accepts_absent": true,
+                                "deserializer_accepts_null": false,
+                                "serializer_may_emit_null": false,
+                                "validator_requires_presence": false,
+                                "validator_rejects_null": true,
+                                "schema": {"type": "primitive", "of": {"prim": "string"}}
+                            }
+                        ]
+                    },
+                    "provenance": {"file": "a.go", "start_line": 3, "end_line": 3}
+                },
+                {
+                    "id": "dto.Status",
+                    "name": "Status",
+                    "body": {"type": "enum", "of": ["open", "closed"]},
+                    "provenance": {"file": "a.go", "start_line": 4, "end_line": 4}
+                }
+            ]
+        }))
+        .expect("populated test graph deserializes");
+
+        let plan = Pipeline::new()
+            .transform(decl::SetBasePath::new("/api"))
+            .transform(decl::SetTitle::new("Updated"))
+            .transform(decl::OpenApiMetadata::new().version("2.0.0"))
+            .transform(decl::DiagnosticPolicy::new())
+            .transform(decl::RequireOperationDocs::new())
+            .transform(decl::ConfigureSdkRuntime::new())
+            .transform(decl::MarkIdempotent::operation("listItems"))
+            .transform(decl::ConfigurePagination::cursor(
+                decl::OperationSelector::operation("listItems"),
+                "cursor",
+                "next_cursor",
+                "items",
+            ))
+            .transform(decl::GroupOperations::new())
+            .transform(decl::GroupOperations::new().by_path_prefix("/items", "items"))
+            .transform(decl::ApplySecurity::bearer("BearerAuth"))
+            .transform(decl::ApplySecurity::bearer("BearerScoped").when_path_prefix("/items"))
+            .transform(
+                decl::DocumentOperation::when(decl::OperationSelector::operation("listItems"))
+                    .summary("List every item."),
+            )
+            .transform(decl::SetOperationSuccessResponse::for_operation(
+                "listItems",
+                "dto.Item",
+            ))
+            .transform(decl::SetSchemaFieldType::new(
+                "dto.Item",
+                "id",
+                crate::graph::Type::Primitive(crate::graph::Prim::String),
+            ))
+            .transform(decl::ApiOverrides::new())
+            .transform(decl::SetEnumOrder::explicit("Status", ["closed", "open"]))
+            .transform(decl::RenameOperation::new("listItems", "fetchItems"))
+            .transform(decl::RenameType::new("Item", "CatalogItem"))
+            .plan();
+
+        let mut covered = std::collections::BTreeSet::new();
+        for stage in &plan.transforms {
+            let PlanStage::Builtin(spec) = stage else {
+                continue;
+            };
+            let variant_name = match spec {
+                BuiltinTransform::SetBasePath(_) => "SetBasePath",
+                BuiltinTransform::SetTitle(_) => "SetTitle",
+                BuiltinTransform::OpenApiMetadata(_) => "OpenApiMetadata",
+                BuiltinTransform::DiagnosticPolicy(_) => "DiagnosticPolicy",
+                BuiltinTransform::RequireOperationDocs(_) => "RequireOperationDocs",
+                BuiltinTransform::ConfigureSdkRuntime(_) => "ConfigureSdkRuntime",
+                BuiltinTransform::MarkIdempotent(_) => "MarkIdempotent",
+                BuiltinTransform::ConfigurePagination(_) => "ConfigurePagination",
+                BuiltinTransform::GroupOperations(_) => "GroupOperations",
+                BuiltinTransform::ApplySecurity(_) => "ApplySecurity",
+                BuiltinTransform::DocumentOperation(_) => "DocumentOperation",
+                BuiltinTransform::SetOperationSuccessResponse(_) => "SetOperationSuccessResponse",
+                BuiltinTransform::SetSchemaFieldType(_) => "SetSchemaFieldType",
+                BuiltinTransform::ApiOverrides(_) => "ApiOverrides",
+                BuiltinTransform::SetEnumOrder(_) => "SetEnumOrder",
+                BuiltinTransform::RenameOperation(_) => "RenameOperation",
+                BuiltinTransform::RenameType(_) => "RenameType",
+            };
+            covered.insert(variant_name);
+            let mask = super::builtin_transform_mutation_mask(spec);
+            let mut before = base.clone();
+            if matches!(spec, BuiltinTransform::RequireOperationDocs(_)) {
+                before.operations[0].summary = Some("Existing summary.".to_string());
+            }
+            let mut graph = before.clone();
+            builtins::apply_transform(spec, &mut graph, &cx())
+                .unwrap_or_else(|err| panic!("transform {variant_name} failed: {err}"));
+            if !mask.operations {
+                assert_eq!(
+                    graph.operations, before.operations,
+                    "transform {variant_name} mutated operations without setting mask.operations"
+                );
+            }
+            if !mask.schemas {
+                assert_eq!(
+                    graph.schemas, before.schemas,
+                    "transform {variant_name} mutated schemas without setting mask.schemas"
+                );
+            }
+            if !mask.diagnostics {
+                assert_eq!(
+                    graph.diagnostics, before.diagnostics,
+                    "transform {variant_name} mutated diagnostics without setting mask.diagnostics"
+                );
+            }
+        }
+        assert_eq!(
+            covered.len(),
+            17,
+            "all 17 BuiltinTransform variants must be exercised"
+        );
     }
 }
