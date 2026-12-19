@@ -46,7 +46,7 @@ report() {
   local destination="$1"
   shift
   local status=0
-  (cd -- "$dir" && "$GNR8_BIN" "$@") > "$destination" 2> "$stderr" || status=$?
+  (cd -P -- "$dir" && "$GNR8_BIN" "$@") > "$destination" 2> "$stderr" || status=$?
   if [[ -s "$stderr" ]]; then
     cat "$stderr" >&2
   fi
@@ -152,7 +152,7 @@ if [[ "$annotate" == true ]] && ! command -v python3 >/dev/null 2>&1; then
   echo 'gnr8 action: annotate-api-changes requires python3; install python3 or set annotate-api-changes to "false"' >&2
   exit 2
 fi
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script_dir="$(cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 
 # Probe once whether this CLI release supports `--markdown-output`. Remove the two-invocation
 # branch once the composite Action drops support for pre-0.27 `version: lock` binaries.
@@ -174,7 +174,7 @@ gating_count=0
 metadata_complete=true
 index=0
 for dir in "${dirs[@]}"; do
-  if ! (cd -- "$dir" && git rev-parse --verify --quiet --end-of-options "${BASE_REF}^{commit}" >/dev/null); then
+  if ! (cd -P -- "$dir" && git rev-parse --verify --quiet --end-of-options "${BASE_REF}^{commit}" >/dev/null); then
     echo "gnr8 action: base ref '$BASE_REF' is unavailable from '$dir'; checkout with fetch-depth: 0 and ensure the ref exists" >&2
     exit 2
   fi

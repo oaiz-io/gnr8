@@ -203,4 +203,24 @@ GNR8_BIN="$resolved_bare" WORKING_DIRECTORIES="$tmp/proj-dir" EXTRA_ARGS="" \
   bash "$tmp/check-step" >/dev/null || check_drift_status=$?
 test "$check_drift_status" -eq 1
 
-echo 'action annotation tests: OK (13 cases)'
+# Run gnr8 check uses physical directory traversal (`cd -P`) for `symlink/../proj`.
+mkdir -p "$tmp/actual/proj" "$tmp/proj"
+cat > "$tmp/bin-dir/check-pwd-gnr8" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "check" ]]; then
+  pwd -P > "$CHECK_PWD_OUT"
+  exit 0
+fi
+exit 2
+SH
+chmod +x "$tmp/bin-dir/check-pwd-gnr8"
+(
+  cd "$tmp"
+  CHECK_PWD_OUT="$tmp/check-pwd.txt" GNR8_BIN="$tmp/bin-dir/check-pwd-gnr8" \
+    WORKING_DIRECTORIES="shim/../proj" EXTRA_ARGS="" \
+    INPUT_BINARY="$tmp/bin-dir/check-pwd-gnr8" INSTALL_METHOD=release \
+    bash "$tmp/check-step" >/dev/null
+)
+[[ "$(cat "$tmp/check-pwd.txt")" == "$(cd -P -- "$tmp/actual/proj" && pwd -P)" ]]
+
+echo 'action annotation tests: OK (14 cases)'

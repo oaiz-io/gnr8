@@ -209,8 +209,6 @@ fn classify_fd_alias(path: &Path) -> Option<FdAlias> {
 struct LinuxFdInfo {
     pos: u64,
     flags: u64,
-    mnt_id: u64,
-    ino: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -220,13 +218,10 @@ impl LinuxFdInfo {
         self.flags.trailing_zeros() >= 2
     }
 
-    fn same_description_as(self, other: Self) -> bool {
+    fn flags_match(self, other: Self) -> bool {
         // Mask out O_CLOEXEC (0o2000000), which is per-fd rather than per-open-file-description.
         const O_CLOEXEC: u64 = 0o2_000_000;
-        self.mnt_id == other.mnt_id
-            && self.ino == other.ino
-            && self.pos == other.pos
-            && (self.flags & !O_CLOEXEC) == (other.flags & !O_CLOEXEC)
+        (self.flags & !O_CLOEXEC) == (other.flags & !O_CLOEXEC)
     }
 }
 
@@ -235,35 +230,86 @@ fn read_linux_fdinfo(fdinfo_path: &str) -> Option<LinuxFdInfo> {
     let text = std::fs::read_to_string(fdinfo_path).ok()?;
     let mut pos = None;
     let mut flags = None;
-    let mut mnt_id = None;
-    let mut ino = None;
     for line in text.lines() {
         if let Some(val) = line.strip_prefix("pos:") {
             pos = val.trim().parse::<u64>().ok();
         } else if let Some(val) = line.strip_prefix("flags:") {
             flags = u64::from_str_radix(val.trim(), 8).ok();
-        } else if let Some(val) = line.strip_prefix("mnt_id:") {
-            mnt_id = val.trim().parse::<u64>().ok();
-        } else if let Some(val) = line.strip_prefix("ino:") {
-            ino = val.trim().parse::<u64>().ok();
         }
     }
     Some(LinuxFdInfo {
         pos: pos?,
         flags: flags?,
-        mnt_id: mnt_id?,
-        ino: ino?,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn shares_open_file_description(
+    stdio_fd: std::os::fd::BorrowedFd<'_>,
+    stdio_fdinfo_path: &str,
+    target_fd_path: &str,
+    target_fdinfo_path: &str,
+    target_info: LinuxFdInfo,
+) -> bool {
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(stdio_info) = read_linux_fdinfo(stdio_fdinfo_path) else {
+        return false;
+    };
+    if stdio_info.pos != target_info.pos || !stdio_info.flags_match(target_info) {
+        return false;
+    }
+    let Ok(target_meta) = std::fs::metadata(target_fd_path) else {
+        return false;
+    };
+    let Ok(owned) = stdio_fd.try_clone_to_owned() else {
+        return false;
+    };
+    let mut stdio_file = std::fs::File::from(owned);
+    let Ok(stdio_meta) = stdio_file.metadata() else {
+        return false;
+    };
+    if stdio_meta.dev() != target_meta.dev() || stdio_meta.ino() != target_meta.ino() {
+        return false;
+    }
+    if !stdio_meta.file_type().is_file() {
+        // Non-seekable files (pipes, FIFOs, char devices) have no per-description file offset, so
+        // matching `(dev, ino)` and access flags is sufficient.
+        return true;
+    }
+    // For seekable regular files, two independent opens can start at identical `(dev, ino, pos,
+    // flags)`. A zero-write seek probe immediately restored to `stdio_info.pos` proves whether the
+    // kernel shares the same open file description.
+    let probe_pos = if stdio_info.pos == 0 {
+        1
+    } else {
+        stdio_info.pos - 1
+    };
+    if stdio_file.seek(SeekFrom::Start(probe_pos)).is_err() {
+        return false;
+    }
+    let observed_moved =
+        read_linux_fdinfo(target_fdinfo_path).is_some_and(|after| after.pos == probe_pos);
+    let _ = stdio_file.seek(SeekFrom::Start(stdio_info.pos));
+    observed_moved
 }
 
 fn resolve_fd_alias(alias: FdAlias, original: &Path, label: &str) -> Result<DirectStream> {
     #[cfg(target_os = "linux")]
     {
+        use std::os::fd::AsFd;
         let _ = std::io::stdout().flush();
         let _ = std::io::stderr().flush();
-        let fdinfo_path = match alias {
-            FdAlias::OwnFd(fd) => format!("/proc/self/fdinfo/{fd}"),
-            FdAlias::ForeignFd { pid, fd } => format!("/proc/{pid}/fdinfo/{fd}"),
+        let (fd_path, fdinfo_path) = match alias {
+            FdAlias::OwnFd(fd) => (
+                format!("/proc/self/fd/{fd}"),
+                format!("/proc/self/fdinfo/{fd}"),
+            ),
+            FdAlias::ForeignFd { pid, fd } => (
+                format!("/proc/{pid}/fd/{fd}"),
+                format!("/proc/{pid}/fdinfo/{fd}"),
+            ),
         };
         if let Some(info) = read_linux_fdinfo(&fdinfo_path) {
             if info.is_read_only() {
@@ -273,20 +319,23 @@ fn resolve_fd_alias(alias: FdAlias, original: &Path, label: &str) -> Result<Dire
                 );
             }
             if !matches!(alias, FdAlias::OwnFd(0..=2)) {
-                if read_linux_fdinfo("/proc/self/fdinfo/1")
-                    .is_some_and(|out| out.same_description_as(info))
-                {
+                if shares_open_file_description(
+                    std::io::stdout().as_fd(),
+                    "/proc/self/fdinfo/1",
+                    &fd_path,
+                    &fdinfo_path,
+                    info,
+                ) {
                     return Ok(DirectStream::Stdout);
                 }
-                if read_linux_fdinfo("/proc/self/fdinfo/2")
-                    .is_some_and(|err| err.same_description_as(info))
-                {
+                if shares_open_file_description(
+                    std::io::stderr().as_fd(),
+                    "/proc/self/fdinfo/2",
+                    &fd_path,
+                    &fdinfo_path,
+                    info,
+                ) {
                     return Ok(DirectStream::Stderr);
-                }
-                if read_linux_fdinfo("/proc/self/fdinfo/0")
-                    .is_some_and(|inp| inp.same_description_as(info))
-                {
-                    return Ok(DirectStream::Stdin);
                 }
             }
         }
@@ -1058,11 +1107,20 @@ where
 }
 
 fn write_stdout_report(text: &str, label: &str) -> Result<()> {
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(text.as_bytes())
-        .and_then(|()| stdout.flush())
-        .with_context(|| format!("failed to write {label} report to stdout"))
+    let _ = std::io::stdout().flush();
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        write_duplicated_stdio(std::io::stdout().as_fd(), Path::new("stdout"), label, text)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut stdout = std::io::stdout().lock();
+        stdout
+            .write_all(text.as_bytes())
+            .and_then(|()| stdout.flush())
+            .with_context(|| format!("failed to write {label} report to stdout"))
+    }
 }
 
 /// Run the current pipeline without writing, then compare its canonical projected graph with the
@@ -1238,13 +1296,13 @@ impl Output {
 
     pub(crate) fn progress(self, message: impl AsRef<str>) {
         if !self.json {
-            println!("{}", message.as_ref());
+            let _ = writeln!(std::io::stdout(), "{}", message.as_ref());
         }
     }
 
     pub(crate) fn verbose(self, message: impl AsRef<str>) {
         if !self.json && self.verbose > 0 {
-            println!("  {}", message.as_ref());
+            let _ = writeln!(std::io::stdout(), "  {}", message.as_ref());
         }
     }
 
@@ -1260,9 +1318,10 @@ impl Output {
         if self.json || self.verbose < level || paths.is_empty() {
             return;
         }
-        println!("  {label}:");
+        let mut stdout = std::io::stdout().lock();
+        let _ = writeln!(stdout, "  {label}:");
         for path in paths {
-            println!("    {path}");
+            let _ = writeln!(stdout, "    {path}");
         }
     }
 }
@@ -4081,6 +4140,64 @@ ModuleNotFoundError: No module named 'pydantic'"
                 std::fs::read_to_string(&ro_sibling).unwrap(),
                 "keep-sibling"
             );
+
+            // Shared open-file-description detection must accept a true duplicated descriptor and
+            // reject an independent open of the exact same regular file at the same offset/flags.
+            {
+                use std::os::fd::AsFd;
+                let shared_path = root.join("shared-desc.log");
+                std::fs::write(&shared_path, "prior-shared\n").unwrap();
+                let fd_a = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&shared_path)
+                    .unwrap();
+                let fd_dup = fd_a.try_clone().unwrap();
+                let fd_indep = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&shared_path)
+                    .unwrap();
+
+                let a_info_path = format!("/proc/self/fdinfo/{}", fd_a.as_raw_fd());
+                let dup_path = format!("/proc/self/fd/{}", fd_dup.as_raw_fd());
+                let dup_info_path = format!("/proc/self/fdinfo/{}", fd_dup.as_raw_fd());
+                let indep_path = format!("/proc/self/fd/{}", fd_indep.as_raw_fd());
+                let indep_info_path = format!("/proc/self/fdinfo/{}", fd_indep.as_raw_fd());
+
+                let dup_info = super::read_linux_fdinfo(&dup_info_path).unwrap();
+                let indep_info = super::read_linux_fdinfo(&indep_info_path).unwrap();
+                assert!(super::shares_open_file_description(
+                    fd_a.as_fd(),
+                    &a_info_path,
+                    &dup_path,
+                    &dup_info_path,
+                    dup_info,
+                ));
+                assert!(!super::shares_open_file_description(
+                    fd_a.as_fd(),
+                    &a_info_path,
+                    &indep_path,
+                    &indep_info_path,
+                    indep_info,
+                ));
+                assert_eq!(super::read_linux_fdinfo(&a_info_path).unwrap().pos, 0);
+                assert_eq!(super::read_linux_fdinfo(&indep_info_path).unwrap().pos, 0);
+
+                // Also test `resolve_fd_alias` directly against a real duplicate of stdout.
+                let stdout_dup = std::io::stdout().as_fd().try_clone_to_owned().unwrap();
+                let dup_num = u32::try_from(stdout_dup.as_raw_fd()).unwrap();
+                assert_eq!(
+                    super::resolve_fd_alias(
+                        super::FdAlias::OwnFd(dup_num),
+                        std::path::Path::new("/dev/fd/dup"),
+                        "--markdown-output",
+                    )
+                    .unwrap(),
+                    super::DirectStream::Stdout
+                );
+                drop(stdout_dup);
+            }
 
             // `classify_fd_alias` recognizes foreign PIDs, `/task/<tid>/`, and embedded `/./`.
             let self_pid = std::process::id();

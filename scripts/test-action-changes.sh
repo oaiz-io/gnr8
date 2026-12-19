@@ -535,6 +535,44 @@ phys_log="$tmp/args-phys"
 test "$(wc -l < "$phys_log")" -eq 1
 grep -Fx 'gating=true' "$phys_out" >/dev/null
 
+# Working-directory traversal and base-ref verification must use physical resolution (`cd -P`) so
+# `symlink/../proj` checks the physical target rather than a logical sibling directory.
+mkdir -p "$tmp/wd-actual/inner" "$tmp/wd-actual/proj" "$tmp/proj"
+(
+  cd "$tmp/wd-actual/proj"
+  git init -q
+  git config user.email test@example.com
+  git config user.name test
+  touch README.md
+  git add README.md
+  git commit -qm real-proj
+)
+(
+  cd "$tmp/proj"
+  git init -q
+  git config user.email test@example.com
+  git config user.name test
+  touch README.md
+  git add README.md
+  git commit -qm decoy-proj
+)
+ln -s "$tmp/wd-actual/inner" "$tmp/wd-shim"
+wd_out="$tmp/output-wd-phys"
+wd_sum="$tmp/summary-wd-phys"
+wd_log="$tmp/args-wd-phys"
+: > "$wd_out"
+: > "$wd_sum"
+: > "$wd_log"
+(
+  cd "$tmp"
+  FAIL_PROJECT="$(cd -P -- "$tmp/proj" && pwd -P)" GNR8_BIN="$fake" BASE_REF=HEAD \
+    WORKING_DIRECTORIES="wd-shim/../proj" RUNNER_TEMP="rel-run/rt" \
+    GITHUB_OUTPUT="$wd_out" GITHUB_STEP_SUMMARY="$wd_sum" \
+    GITHUB_JOB=test FAKE_LOG="$wd_log" "$runner" > "$tmp/wd-phys-stdout"
+)
+test "$(wc -l < "$wd_log")" -eq 1
+grep -Fx 'gating=true' "$wd_out" >/dev/null
+
 dir_bin_status=0
 GNR8_BIN="$tmp/rel-bin" BASE_REF=HEAD \
   WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="$tmp" \
@@ -564,4 +602,4 @@ GNR8_BIN="$fake_empty" BASE_REF=HEAD FAIL_ON_BREAKING=false \
 test "$empty_status" -eq 2
 grep -F 'produced an empty JSON report' "$tmp/empty-stderr" >/dev/null
 
-echo "action changes tests: OK (20 cases)"
+echo "action changes tests: OK (21 cases)"
