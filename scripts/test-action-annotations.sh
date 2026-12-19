@@ -223,4 +223,62 @@ chmod +x "$tmp/bin-dir/check-pwd-gnr8"
 )
 [[ "$(cat "$tmp/check-pwd.txt")" == "$(cd -P -- "$tmp/actual/proj" && pwd -P)" ]]
 
-echo 'action annotation tests: OK (14 cases)'
+# Multiline binary path (e.g. via symlink targeting `bin\n`) encodes cleanly into GITHUB_OUTPUT,
+# and bare lookup preserves trailing newlines and leading-dash executable names on PATH.
+nl_bin_dir="$tmp/bin-nl"$'\n'
+mkdir -p "$nl_bin_dir" "$tmp/bin-nl" "$tmp/nl-path-dir"
+ln -s "$nl_bin_dir" "$tmp/bin-nl-link"
+cp "$tmp/bin-dir/fake-gnr8" "$nl_bin_dir/fake-gnr8"
+cat > "$tmp/nl-path-dir/fake-nl" <<'SH'
+#!/usr/bin/env bash
+echo "wrong stripped-newline decoy" >&2
+exit 99
+SH
+chmod +x "$tmp/nl-path-dir/fake-nl"
+cp "$tmp/bin-dir/fake-gnr8" "$tmp/nl-path-dir/fake-nl"$'\n'
+cp "$tmp/bin-dir/fake-gnr8" "$tmp/nl-path-dir/-fake-dash"
+: > "$tmp/bin-out-nl"
+(
+  cd "$tmp"
+  INPUT_BINARY="bin-nl-link/fake-gnr8" INSTALL_METHOD=release RELEASE_BIN="$tmp/unused" \
+    GITHUB_OUTPUT="$tmp/bin-out-nl" bash "$tmp/resolve-bin-step" >/dev/null
+)
+python3 - "$tmp/bin-out-nl" "$nl_bin_dir/fake-gnr8" <<'PYTHON'
+from pathlib import Path
+import os, sys
+raw = Path(sys.argv[1]).read_text()
+first, rest = raw.split('\n', 1)
+assert first.startswith('path<<gnr8_'), repr(raw)
+delim = first.split('<<', 1)[1]
+body, tail = rest.rsplit(f'\n{delim}\n', 1)
+assert tail == '', repr(tail)
+assert body == os.path.realpath(os.path.dirname(sys.argv[2])) + '/fake-gnr8', (repr(body), repr(sys.argv[2]))
+PYTHON
+
+: > "$tmp/bin-out-nl-bare"
+(
+  cd "$tmp"
+  PATH="$tmp/nl-path-dir:$PATH" INPUT_BINARY=$'fake-nl\n' INSTALL_METHOD=release \
+    RELEASE_BIN="$tmp/unused" GITHUB_OUTPUT="$tmp/bin-out-nl-bare" bash "$tmp/resolve-bin-step" >/dev/null
+)
+python3 - "$tmp/bin-out-nl-bare" <<'PYTHON'
+from pathlib import Path
+import sys
+raw = Path(sys.argv[1]).read_text()
+first, rest = raw.split('\n', 1)
+assert first.startswith('path<<gnr8_'), repr(raw)
+delim = first.split('<<', 1)[1]
+body, tail = rest.rsplit(f'\n{delim}\n', 1)
+assert tail == '' and body.endswith('/fake-nl\n'), repr(body)
+PYTHON
+
+: > "$tmp/bin-out-dash-bare"
+(
+  cd "$tmp"
+  PATH="$tmp/nl-path-dir:$PATH" INPUT_BINARY="-fake-dash" INSTALL_METHOD=release \
+    RELEASE_BIN="$tmp/unused" GITHUB_OUTPUT="$tmp/bin-out-dash-bare" bash "$tmp/resolve-bin-step" >/dev/null
+)
+resolved_dash="$(sed -n 's/^path=//p' "$tmp/bin-out-dash-bare")"
+[[ "$resolved_dash" == "$tmp/nl-path-dir/-fake-dash" ]]
+
+echo 'action annotation tests: OK (17 cases)'

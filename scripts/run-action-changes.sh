@@ -68,12 +68,11 @@ RUNNER_TEMP="$(cd -P -- "$RUNNER_TEMP" && pwd -P && printf x)"
 RUNNER_TEMP="${RUNNER_TEMP%$'\nx'}"
 
 if [[ "$GNR8_BIN" != */* ]]; then
-  resolved_gnr8="$(type -P "$GNR8_BIN" || true)"
-  if [[ -z "$resolved_gnr8" ]]; then
+  if ! resolved_gnr8="$(type -P -- "$GNR8_BIN" && printf x)"; then
     echo "gnr8 action: GNR8_BIN '$GNR8_BIN' was not found on PATH" >&2
     exit 2
   fi
-  GNR8_BIN="$resolved_gnr8"
+  GNR8_BIN="${resolved_gnr8%$'\nx'}"
 fi
 if [[ "$GNR8_BIN" != /* ]]; then
   if [[ "$GNR8_BIN" == */* ]]; then
@@ -157,7 +156,14 @@ if [[ "$annotate" == true ]] && ! command -v python3 >/dev/null 2>&1; then
   echo 'gnr8 action: annotate-api-changes requires python3; install python3 or set annotate-api-changes to "false"' >&2
   exit 2
 fi
-script_dir="$(cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P && printf x)"
+script_source="${BASH_SOURCE[0]}"
+if [[ "$script_source" == */* ]]; then
+  script_parent="${script_source%/*}"
+  [[ -z "$script_parent" ]] && script_parent="/"
+else
+  script_parent="."
+fi
+script_dir="$(cd -P -- "$script_parent" && pwd -P && printf x)"
 script_dir="${script_dir%$'\nx'}"
 
 # Probe once whether this CLI release supports `--markdown-output`. Remove the two-invocation

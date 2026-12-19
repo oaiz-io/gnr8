@@ -638,6 +638,51 @@ dot_log="$tmp/args-dot"
 )
 grep -F '::error file=handlers/<books>.go,' "$tmp/dot-stdout" >/dev/null
 
+# Absolute working directory inside workspace_root relativizes cleanly for annotations, and bare
+# GNR8_BIN lookup preserves trailing newlines and leading-dash executable names on PATH.
+abs_in_ws_out="$tmp/output-abs-in-ws"
+abs_in_ws_sum="$tmp/summary-abs-in-ws"
+abs_in_ws_log="$tmp/args-abs-in-ws"
+: > "$abs_in_ws_out"
+: > "$abs_in_ws_sum"
+: > "$abs_in_ws_log"
+(
+  cd "$tmp"
+  GNR8_BIN="$fake" BASE_REF=HEAD \
+    WORKING_DIRECTORIES="$tmp/wd-actual/proj" RUNNER_TEMP="$tmp" \
+    GITHUB_OUTPUT="$abs_in_ws_out" GITHUB_STEP_SUMMARY="$abs_in_ws_sum" \
+    GITHUB_JOB=test FAKE_LOG="$abs_in_ws_log" "$runner" > "$tmp/abs-in-ws-stdout"
+)
+grep -F '::error file=wd-actual/proj/handlers/<books>.go,' "$tmp/abs-in-ws-stdout" >/dev/null
+
+mkdir -p "$tmp/bare-edge-bin"
+cat > "$tmp/bare-edge-bin/fake-nl" <<'SH'
+#!/usr/bin/env bash
+echo "wrong stripped-newline decoy" >&2
+exit 99
+SH
+chmod +x "$tmp/bare-edge-bin/fake-nl"
+cp "$fake" "$tmp/bare-edge-bin/fake-nl"$'\n'
+cp "$fake" "$tmp/bare-edge-bin/-fake-dash"
+for bare_name in $'fake-nl\n' "-fake-dash"; do
+  bare_tag="${bare_name//$'\n'/_nl}"
+  bare_out="$tmp/output-bare-$bare_tag"
+  bare_sum="$tmp/summary-bare-$bare_tag"
+  bare_log="$tmp/args-bare-$bare_tag"
+  : > "$bare_out"
+  : > "$bare_sum"
+  : > "$bare_log"
+  (
+    cd "$tmp"
+    PATH="$tmp/bare-edge-bin:$PATH" GNR8_BIN="$bare_name" BASE_REF=HEAD \
+      WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="$tmp" \
+      GITHUB_OUTPUT="$bare_out" GITHUB_STEP_SUMMARY="$bare_sum" \
+      GITHUB_JOB=test FAKE_LOG="$bare_log" "$runner" > "$tmp/bare-$bare_tag-stdout"
+  )
+  test "$(wc -l < "$bare_log")" -eq 1
+  grep -Fx 'gating=true' "$bare_out" >/dev/null
+done
+
 dir_bin_status=0
 GNR8_BIN="$tmp/rel-bin" BASE_REF=HEAD \
   WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="$tmp" \
@@ -667,4 +712,4 @@ GNR8_BIN="$fake_empty" BASE_REF=HEAD FAIL_ON_BREAKING=false \
 test "$empty_status" -eq 2
 grep -F 'produced an empty JSON report' "$tmp/empty-stderr" >/dev/null
 
-echo "action changes tests: OK (24 cases)"
+echo "action changes tests: OK (27 cases)"

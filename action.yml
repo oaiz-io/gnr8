@@ -337,18 +337,19 @@ runs:
         fi
 
         if [[ "$INSTALL_METHOD" == "path" && -z "$INPUT_BINARY" ]]; then
-          if ! bin="$(type -P gnr8)"; then
+          if ! resolved_bin="$(type -P -- gnr8 && printf x)"; then
             echo "gnr8 action: install-method path requires an executable gnr8 on PATH" >&2
             exit 2
           fi
+          bin="${resolved_bin%$'\nx'}"
         fi
 
         if [[ "$bin" != */* ]]; then
-          if ! resolved_bin="$(type -P "$bin")"; then
+          if ! resolved_bin="$(type -P -- "$bin" && printf x)"; then
             echo "gnr8 action: binary not found on PATH: $bin" >&2
             exit 2
           fi
-          bin="$resolved_bin"
+          bin="${resolved_bin%$'\nx'}"
         fi
 
         if [[ "$bin" != /* ]]; then
@@ -374,7 +375,12 @@ runs:
           echo "gnr8 action: binary is not executable: $bin" >&2
           exit 2
         fi
-        echo "path=$bin" >> "$GITHUB_OUTPUT"
+        if [[ "$bin" == *$'\n'* ]]; then
+          delimiter="gnr8_$(printf '%s' "$bin" | git hash-object --stdin)"
+          printf 'path<<%s\n%s\n%s\n' "$delimiter" "$bin" "$delimiter" >> "$GITHUB_OUTPUT"
+        else
+          printf 'path=%s\n' "$bin" >> "$GITHUB_OUTPUT"
+        fi
         "$bin" --version
 
     - name: Report API changes
