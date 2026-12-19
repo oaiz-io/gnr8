@@ -174,6 +174,7 @@ producer labels before it asks the worker to produce anything.
 `gnr8 inspect` returns the graph after source plus transforms; generation additionally projects it
 into the canonical direction-specific view before any target — built-in or custom — sees it.
 
+`Artifacts::get` looks up one artifact by exact project-relative path in `O(log n)` time,
 `Artifacts::files` borrows sorted files, `into_files` consumes the set, and `from_files` restores a
 sorted set. Use `create`, `overlay`, or `rewrite` so ownership intent is explicit.
 

@@ -20,15 +20,15 @@
 
 pub mod build;
 
-use std::io::{BufReader, BufWriter, Read};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use gnr8::protocol::{
-    capability_digest, read_frame, sdk_version, write_frame, write_frame_with_bodies, Frame,
-    GraphPatch, HeldGraph, HostMessage, Patched, WorkerMessage, PROTOCOL_VERSION,
+    capability_digest, read_frame, sdk_version, write_frame_with_bodies, Frame, GraphPatch,
+    HeldGraph, HostMessage, Patched, WorkerMessage, PROTOCOL_VERSION,
 };
 
 use crate::graph::{ApiGraph, Diagnostic, Operation, Schema};
@@ -206,6 +206,30 @@ impl HeldGraphState {
                 HeldVector::Unchanged(graph.diagnostics.len())
             },
         }
+    }
+
+    fn require_exact(&self) -> Result<(), CoreError> {
+        for (field, is_exact) in [
+            (
+                "operations",
+                matches!(self.operations, HeldVector::Exact(_)),
+            ),
+            ("schemas", matches!(self.schemas, HeldVector::Exact(_))),
+            (
+                "diagnostics",
+                matches!(self.diagnostics, HeldVector::Exact(_)),
+            ),
+        ] {
+            if !is_exact {
+                return Err(CoreError::Protocol {
+                    message: format!(
+                        "cannot resolve worker graph diff for `{field}` after a terminal one-shot \
+                         stage released the held graph"
+                    ),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn into_held_graph(self) -> Result<HeldGraph, CoreError> {
@@ -479,24 +503,59 @@ impl WorkerSession {
         self.finished = true;
     }
 
+    fn invalidate_transport(&mut self) {
+        self.stdin = None;
+        self.stdout = None;
+    }
+
     /// Write one request, with the artifact text it carries lifted out of the JSON.
     fn send(&mut self, message: HostMessage) -> Result<(), CoreError> {
         let frame = message.into_frame();
-        let stdin = self.stdin.as_mut().ok_or_else(|| CoreError::WorkerRun {
-            message: "the .gnr8 worker session is already closed".to_string(),
-        })?;
-        write_frame(stdin, &frame).map_err(|err| self.transport_error(&err.to_string()))
+        let body_slices: Vec<&str> = frame.bodies.iter().map(String::as_str).collect();
+        self.send_with_bodies(&frame.message, &body_slices)
+    }
+
+    /// Write one request alongside borrowed artifact bodies, leaving the session intact when
+    /// framing fails before any bytes reach the pipe and closing it on indeterminate write errors.
+    fn send_with_bodies(
+        &mut self,
+        message: &HostMessage,
+        bodies: &[&str],
+    ) -> Result<(), CoreError> {
+        let (result, wrote) = {
+            let stdin = self.stdin.as_mut().ok_or_else(|| CoreError::WorkerRun {
+                message: "the .gnr8 worker session is already closed".to_string(),
+            })?;
+            let mut tracker = WriteTracker {
+                inner: stdin,
+                wrote: false,
+            };
+            let result = write_frame_with_bodies(&mut tracker, message, bodies);
+            (result, tracker.wrote)
+        };
+        if let Err(err) = result {
+            if wrote {
+                self.invalidate_transport();
+            }
+            return Err(self.transport_error(&err.to_string()));
+        }
+        Ok(())
     }
 
     /// Read one reply, putting the text the frame carried back on the artifacts that named it.
     fn receive(&mut self) -> Result<WorkerMessage, CoreError> {
-        let stdout = self.stdout.as_mut().ok_or_else(|| CoreError::WorkerRun {
-            message: "the .gnr8 worker session is already closed".to_string(),
-        })?;
-        match read_frame::<_, WorkerMessage>(stdout).and_then(Frame::<WorkerMessage>::into_message)
-        {
+        let result = {
+            let stdout = self.stdout.as_mut().ok_or_else(|| CoreError::WorkerRun {
+                message: "the .gnr8 worker session is already closed".to_string(),
+            })?;
+            read_frame::<_, WorkerMessage>(stdout).and_then(Frame::<WorkerMessage>::into_message)
+        };
+        match result {
             Ok(message) => Ok(message),
-            Err(err) => Err(self.transport_error(&err.to_string())),
+            Err(err) => {
+                self.invalidate_transport();
+                Err(self.transport_error(&err.to_string()))
+            }
         }
     }
 
@@ -543,31 +602,41 @@ impl WorkerSession {
         }
     }
 
-    /// Send a request whose answer is a graph, and rebuild that graph from what the worker changed.
+    /// Receive a graph reply after its request was transmitted, and rebuild the graph from what
+    /// the worker changed.
     ///
     /// `in_flight` holds the exact vectors the worker is resolving against (moved from the sent
     /// graph with zero cloning). After resolving the reply, only the vectors named in `retain` are
     /// cloned into `self.held_graph`; untouched vectors record only their length.
-    fn expect_graph(
+    fn receive_graph(
         &mut self,
-        request: HostMessage,
         in_flight: HeldGraph,
         retain: GraphRetainMask,
     ) -> Result<ApiGraph, CoreError> {
-        self.send(request)?;
         match self.receive()? {
             WorkerMessage::Graph { graph } => {
-                let graph = graph
-                    .resolve_taking(in_flight)
-                    .map_err(|err| Self::protocol_error(err.to_string()))?;
+                let graph = match graph.resolve_taking(in_flight) {
+                    Ok(graph) => graph,
+                    Err(err) => {
+                        self.invalidate_transport();
+                        return Err(Self::protocol_error(err.to_string()));
+                    }
+                };
                 self.held_graph = HeldGraphState::from_graph(&graph, retain);
                 Ok(graph)
             }
-            WorkerMessage::Failed { message } => Err(self.worker_error(&message)),
-            other => Err(Self::protocol_error(format!(
-                "expected a graph from the .gnr8 worker, got {}",
-                message_name(&other)
-            ))),
+            WorkerMessage::Failed { message } => {
+                let err = self.worker_error(&message);
+                self.invalidate_transport();
+                Err(err)
+            }
+            other => {
+                self.invalidate_transport();
+                Err(Self::protocol_error(format!(
+                    "expected a graph from the .gnr8 worker, got {}",
+                    message_name(&other)
+                )))
+            }
         }
     }
 
@@ -579,7 +648,7 @@ impl WorkerSession {
     /// requests share one path.
     fn expect_artifacts(
         &mut self,
-        artifacts: Vec<Artifact>,
+        mut artifacts: Vec<Artifact>,
         make_request: impl FnOnce(Patched<Artifact>) -> HostMessage,
         retain_held: bool,
     ) -> Result<Vec<Artifact>, CoreError> {
@@ -589,26 +658,31 @@ impl WorkerSession {
                     .to_string(),
             ));
         }
+        // Keep the sent set sorted and unique by path, matching the worker's `Artifacts`
+        // invariant so `merge_artifact_changes` and subsequent patches cannot diverge.
+        if !artifacts.windows(2).all(|pair| pair[0].path < pair[1].path) {
+            artifacts.sort_by(|left, right| left.path.cmp(&right.path));
+            if let Some(duplicate) = artifacts
+                .windows(2)
+                .find(|pair| pair[0].path == pair[1].path)
+            {
+                return Err(Self::protocol_error(format!(
+                    "cannot send duplicate artifact path {:?} to the .gnr8 worker",
+                    duplicate[0].path
+                )));
+            }
+        }
         let (header_patch, fresh_indices) =
             patch_artifacts_without_text(&artifacts, &self.held_artifacts);
-        // The worker holds what this frame describes the moment it is written, so record it before
-        // the reply is read: the reply's changes are merged into exactly this set, and the bodies
-        // are borrowed directly from `self.held_artifacts` without cloning their text.
-        self.held_artifacts = artifacts;
         let request = make_request(header_patch);
         let bodies: Vec<&str> = fresh_indices
             .iter()
-            .map(|&idx| self.held_artifacts[idx].text.as_str())
+            .map(|&idx| artifacts[idx].text.as_str())
             .collect();
-        let send_result = {
-            let stdin = self.stdin.as_mut().ok_or_else(|| CoreError::WorkerRun {
-                message: "the .gnr8 worker session is already closed".to_string(),
-            })?;
-            write_frame_with_bodies(stdin, &request, &bodies)
-        };
-        if let Err(err) = send_result {
-            return Err(self.transport_error(&err.to_string()));
-        }
+        self.send_with_bodies(&request, &bodies)?;
+        // Advance `self.held_artifacts` only after the frame was written so a pre-write frame
+        // refusal (for example exceeding `MAX_FRAME_BYTES`) leaves host and worker synchronized.
+        self.held_artifacts = artifacts;
         match self.receive()? {
             WorkerMessage::ArtifactChanges {
                 changed,
@@ -624,12 +698,38 @@ impl WorkerSession {
                 }
                 Ok(merged)
             }
-            WorkerMessage::Failed { message } => Err(self.worker_error(&message)),
-            other => Err(Self::protocol_error(format!(
-                "expected artifact changes from the .gnr8 worker, got {}",
-                message_name(&other)
-            ))),
+            WorkerMessage::Failed { message } => {
+                let err = self.worker_error(&message);
+                self.invalidate_transport();
+                Err(err)
+            }
+            other => {
+                self.invalidate_transport();
+                Err(Self::protocol_error(format!(
+                    "expected artifact changes from the .gnr8 worker, got {}",
+                    message_name(&other)
+                )))
+            }
         }
+    }
+}
+
+/// Tracks whether a frame write touched the underlying stream so pre-write framing refusals can
+/// leave a reusable session open while partial or broken I/O writes close it permanently.
+struct WriteTracker<'a, W> {
+    inner: &'a mut W,
+    wrote: bool,
+}
+
+impl<W: Write> Write for WriteTracker<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.wrote = true;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.wrote = true;
+        self.inner.flush()
     }
 }
 
@@ -663,7 +763,10 @@ fn patch_artifacts_without_text(
     let mut fresh = Vec::new();
     let mut fresh_indices = Vec::new();
     for (index, artifact) in next.iter().enumerate() {
-        if held.get(index).is_some_and(|peer| peer == artifact) {
+        if held
+            .get(index)
+            .is_some_and(|peer| peer.path == artifact.path && peer == artifact)
+        {
             slots.push(Some(index));
             continue;
         }
@@ -738,12 +841,10 @@ impl Drop for WorkerSession {
 
 impl StageRunner for WorkerSession {
     fn load_source(&mut self, index: usize) -> Result<ApiGraph, CoreError> {
+        self.held_graph.require_exact()?;
+        self.send(HostMessage::LoadSource { index })?;
         let in_flight = std::mem::take(&mut self.held_graph).into_held_graph()?;
-        self.expect_graph(
-            HostMessage::LoadSource { index },
-            in_flight,
-            GraphRetainMask::ALL,
-        )
+        self.receive_graph(in_flight, GraphRetainMask::ALL)
     }
 
     fn apply_transforms(
@@ -756,18 +857,25 @@ impl StageRunner for WorkerSession {
 
     fn freeze_graph(&mut self, graph: &mut ApiGraph) -> Result<(), CoreError> {
         let patch = self.held_graph.patch_graph(graph)?;
+        self.send(HostMessage::FreezeGraph { graph: patch })?;
         // The frozen graph ends the transform phase: no further graph crosses, so both sides drop
         // what they held on this same frame instead of keeping a copy alive for a frame that never
         // comes.
         self.held_graph = HeldGraphState::default();
-        self.send(HostMessage::FreezeGraph { graph: patch })?;
         match self.receive()? {
             WorkerMessage::Done => Ok(()),
-            WorkerMessage::Failed { message } => Err(self.worker_error(&message)),
-            other => Err(Self::protocol_error(format!(
-                "the .gnr8 worker answered the frozen graph with {}",
-                message_name(&other)
-            ))),
+            WorkerMessage::Failed { message } => {
+                let err = self.worker_error(&message);
+                self.invalidate_transport();
+                Err(err)
+            }
+            other => {
+                self.invalidate_transport();
+                Err(Self::protocol_error(format!(
+                    "the .gnr8 worker answered the frozen graph with {}",
+                    message_name(&other)
+                )))
+            }
         }
     }
 
@@ -810,18 +918,15 @@ impl SessionRunner for WorkerSession {
         retain: GraphRetainMask,
     ) -> Result<ApiGraph, CoreError> {
         let patch = self.held_graph.patch_graph(&mut graph)?;
+        self.send(HostMessage::ApplyTransforms {
+            indices: indices.to_vec(),
+            graph: patch,
+        })?;
         self.held_graph = HeldGraphState::default();
         // The worker holds this graph the moment the frame is written, and the caller is done with
         // it, so its vectors are moved into `in_flight` rather than copied.
         let in_flight = HeldGraph::taken_from(graph);
-        self.expect_graph(
-            HostMessage::ApplyTransforms {
-                indices: indices.to_vec(),
-                graph: patch,
-            },
-            in_flight,
-            retain,
-        )
+        self.receive_graph(in_flight, retain)
     }
 
     fn generate_final_targets(
@@ -1109,26 +1214,36 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn public_load_source_twice_and_build_ir_followed_by_mutation_and_freeze_graph_succeed() {
-        use super::{WorkerPolicy, WorkerSession};
-        use crate::pipeline::{build_ir, StageRunner};
+        use super::{run_pipeline_with_options, WorkerPolicy, WorkerSession};
+        use crate::pipeline::{build_ir, run_with_options, RunOptions, StageRunner};
         use crate::sdk::Cx;
+        use gnr8::protocol::MAX_FRAME_BYTES;
+        use std::path::PathBuf;
         use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
 
         let sdk_dir = std::fs::canonicalize(concat!(env!("CARGO_MANIFEST_DIR"), "/../gnr8-sdk"))
             .expect("resolve gnr8-sdk path");
-        let root = std::env::temp_dir().join(format!(
+        let sdk_path_toml = toml::Value::String(sdk_dir.to_string_lossy().into_owned()).to_string();
+        let root_guard = TempDirGuard(std::env::temp_dir().join(format!(
             "gnr8-worker-reuse-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
-        ));
+        )));
+        let root = root_guard.0.clone();
         std::fs::create_dir_all(root.join(".gnr8/src")).unwrap();
         std::fs::write(
             root.join(".gnr8/Cargo.toml"),
             format!(
-                "[package]\nname = \"worker-reuse-test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngnr8 = {{ path = \"{}\" }}\n\n[workspace]\n",
-                sdk_dir.display()
+                "[package]\nname = \"worker-reuse-test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngnr8 = {{ path = {sdk_path_toml} }}\n\n[workspace]\n"
             ),
         )
         .unwrap();
@@ -1191,12 +1306,46 @@ impl Transform for TagSummary {
     }
 }
 
+struct AppendTransformMeta;
+impl Transform for AppendTransformMeta {
+    fn apply(&self, ir: &mut ApiGraph, _cx: &Cx) -> Result<(), Error> {
+        let meta = format!(
+            "{}|{}|{}|{}",
+            ir.base_path,
+            ir.title,
+            ir.operations[0].group.as_deref().unwrap_or(""),
+            ir.operations[0].security.join(","),
+        );
+        ir.operations[0].description = Some(meta);
+        Ok(())
+    }
+}
+
 struct DumpFrozen;
 impl Target for DumpFrozen {
+    fn output_anchors(&self) -> Vec<String> {
+        vec!["frozen.txt".to_string()]
+    }
+
     fn generate(&self, ir: &ApiGraph, out: &mut Artifacts, _cx: &Cx) -> Result<(), Error> {
         let summary = ir.operations[0].summary.as_deref().unwrap_or("");
         let schema_name = ir.schemas[0].name.as_str();
-        out.create("frozen.txt", format!("{summary}|{schema_name}"))?;
+        let desc = ir.operations[0].description.as_deref().unwrap_or("");
+        if desc.is_empty() {
+            out.create("frozen.txt", format!("{summary}|{schema_name}"))?;
+        } else {
+            out.create("frozen.txt", format!("{summary}|{schema_name}|{desc}"))?;
+        }
+        Ok(())
+    }
+}
+
+struct StampFirst;
+impl PostProcess for StampFirst {
+    fn run(&self, out: &mut Artifacts, _cx: &Cx) -> Result<(), Error> {
+        if let Some(first) = out.files().first().map(|a| a.path.clone()) {
+            out.rewrite(first, |prev| format!("{prev}// stamped\n"))?;
+        }
         Ok(())
     }
 }
@@ -1206,7 +1355,15 @@ fn main() -> std::process::ExitCode {
         Pipeline::new()
             .source(Custom(FixedSource))
             .transform(Custom(TagSummary))
-            .target(Custom(DumpFrozen)),
+            .transform(SetBasePath::new("/api"))
+            .transform(SetTitle::new("Reuse API"))
+            .transform(ConfigureSdkRuntime::new())
+            .transform(ApplySecurity::bearer("GlobalBearer"))
+            .transform(GroupOperations::new().by_path_prefix("/items", "catalog"))
+            .transform(ApplySecurity::bearer("ScopedBearer").when_path_prefix("/items"))
+            .transform(Custom(AppendTransformMeta))
+            .target(Custom(DumpFrozen))
+            .post(Custom(StampFirst)),
     )
 }
 "#,
@@ -1228,10 +1385,33 @@ fn main() -> std::process::ExitCode {
         assert_eq!(loaded1.operations.len(), 1);
         assert_eq!(loaded1.schemas.len(), 1);
 
-        // (b) Calling public `build_ir` (even when no custom target exists in the plan we pass!)
+        // (b) Rejected oversized `apply_transforms` and `freeze_graph` must leave host and worker
+        // held graphs synchronized so subsequent calls on the same session succeed cleanly.
+        let mut oversized = loaded2.clone();
+        oversized.title = "x".repeat(MAX_FRAME_BYTES);
+        let err = session
+            .apply_transforms(&[0], oversized.clone())
+            .expect_err("oversized apply_transforms must be refused");
+        assert!(err.to_string().contains("refusing to send"), "{err}");
+        let after_refused_transform = session
+            .load_source(0)
+            .expect("load_source after refused oversized apply_transforms must succeed");
+        assert_eq!(after_refused_transform, loaded1);
+
+        let err = session
+            .freeze_graph(&mut oversized)
+            .expect_err("oversized freeze_graph must be refused");
+        assert!(err.to_string().contains("refusing to send"), "{err}");
+        let after_refused_freeze = session
+            .load_source(0)
+            .expect("load_source after refused oversized freeze_graph must succeed");
+        assert_eq!(after_refused_freeze, loaded1);
+
+        // (c) Calling public `build_ir` (even when no custom target exists in the plan we pass!)
         // must retain exact `HeldGraph` state so a subsequent host mutation + manual `freeze_graph`
         // transmits the actual mutated graph to the worker instead of silently eliding it.
         let mut build_ir_plan = plan.clone();
+        build_ir_plan.transforms.truncate(1);
         build_ir_plan.targets.clear();
         let mut ir = build_ir(&build_ir_plan, &cx, &mut session, None).expect("public build_ir");
         assert_eq!(
@@ -1256,7 +1436,52 @@ fn main() -> std::process::ExitCode {
             "worker must observe host-side mutations applied after public build_ir"
         );
 
-        // (c) Calling public `build_ir` with an intervening built-in transform between two custom
+        // (d) Rejected oversized `run_posts` must not advance `held_artifacts`, and unsorted
+        // inputs stay synchronized while duplicate paths are rejected before sending.
+        let posted1 = session
+            .run_posts(&[0], vec![artifact("a.txt", "one")])
+            .expect("first run_posts");
+        assert_eq!(posted1[0].text, "one// stamped\n");
+        let err = session
+            .run_posts(
+                &[0],
+                vec![
+                    artifact("a.txt", "two"),
+                    artifact("huge.txt", &"y".repeat(MAX_FRAME_BYTES + 1)),
+                ],
+            )
+            .expect_err("oversized run_posts must be refused");
+        assert!(err.to_string().contains("refusing to send"), "{err}");
+        let posted2 = session
+            .run_posts(&[0], vec![artifact("a.txt", "two")])
+            .expect("run_posts retry after oversized refusal must observe updated text");
+        assert_eq!(posted2[0].text, "two// stamped\n");
+
+        let unsorted_posted = session
+            .run_posts(
+                &[0],
+                vec![artifact("z.txt", "zed"), artifact("a.txt", "alpha")],
+            )
+            .expect("unsorted run_posts stays sorted and synchronized");
+        assert_eq!(
+            unsorted_posted
+                .iter()
+                .map(|a| (a.path.as_str(), a.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("a.txt", "alpha// stamped\n"), ("z.txt", "zed")]
+        );
+        let dup_err = session
+            .run_posts(
+                &[0],
+                vec![artifact("a.txt", "first"), artifact("a.txt", "second")],
+            )
+            .expect_err("duplicate artifact paths must be refused");
+        assert!(
+            dup_err.to_string().contains("duplicate artifact path"),
+            "{dup_err}"
+        );
+
+        // (e) Calling public `build_ir` with an intervening built-in transform between two custom
         // spans that fails must NEVER leave `WorkerSession` in partial length-only state: the
         // session stays exact so subsequent `load_source` and `apply_transforms` calls succeed.
         let mut failing_plan = plan.clone();
@@ -1281,8 +1506,6 @@ fn main() -> std::process::ExitCode {
         let err = build_ir(&failing_plan, &cx, &mut session, None)
             .expect_err("intervening SetBasePath with invalid path must fail");
         assert!(err.to_string().contains("base path"), "{err}");
-        // Reusing the session immediately after the mid-pipeline built-in failure must succeed
-        // (both `load_source` and `apply_transforms` with a mutated graph).
         let reloaded = session
             .load_source(0)
             .expect("load_source after failed public build_ir must succeed with exact held state");
@@ -1301,7 +1524,28 @@ fn main() -> std::process::ExitCode {
             Some("after custom transform")
         );
 
+        // (f) Full terminal one-shot `run_pipeline_with_options` (exercising read-only + mutating
+        // built-in spans between custom transforms and final custom target/post release) must
+        // match public `run_with_options` on a reused session byte for byte.
+        let public_outcome = run_with_options(&plan, &cx, &mut session, None, RunOptions::none())
+            .expect("public run_with_options over multi-span plan");
         session.shutdown().expect("shutdown worker session");
-        let _ = std::fs::remove_dir_all(&root);
+
+        let terminal_run =
+            run_pipeline_with_options(&root, WorkerPolicy::default(), None, RunOptions::none())
+                .expect("terminal run_pipeline_with_options over multi-span plan");
+        assert_eq!(terminal_run.outcome.graph, public_outcome.graph);
+        assert_eq!(terminal_run.outcome.artifacts, public_outcome.artifacts);
+        assert_eq!(terminal_run.outcome.diagnostics, public_outcome.diagnostics);
+        let frozen = terminal_run
+            .outcome
+            .artifacts
+            .iter()
+            .find(|a| a.path == "frozen.txt")
+            .expect("frozen.txt emitted in terminal run");
+        assert_eq!(
+            frozen.text,
+            "after custom transform|Item|/api|Reuse API|catalog|ScopedBearer// stamped\n"
+        );
     }
 }

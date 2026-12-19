@@ -9,8 +9,20 @@ must move the minor version.
 
 ## Unreleased
 
+### Added
+
+- `Artifacts::get` looks up one artifact by exact project-relative path in `O(log n)` time.
+- `gnr8::protocol::Patched::unchanged` and `gnr8::protocol::write_frame_with_bodies` support
+  zero-copy frame serialization for unchanged spans and borrowed artifact bodies under protocol
+  version 11.
+
 ### Changed
 
+- **Warm host/worker IPC and `Artifacts` allocation reductions.** `WorkerSession` buffers worker
+  stdio pipes, streams fresh artifact bodies without cloning text, tracks read-only built-in
+  transform spans on terminal one-shot sessions, and preserves reusable session state across
+  pre-write frame rejections; `Artifacts::rewrite` borrows existing text in place and
+  `Artifacts::from_files` skips sorting already-sorted inputs.
 - **Lazy post-emission planning and `-vv` phase timings.** `gnr8 generate`, `gnr8 check`,
   `gnr8 changes`, and `gnr8 watch` skip verification-suite planning (`RunOptions::none()`) and only
   compute unreached-model summaries when outputs change. Passing `-vv` reports per-phase timings

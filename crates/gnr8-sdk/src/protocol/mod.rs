@@ -150,8 +150,12 @@ impl<T: Clone + PartialEq> Patched<T> {
         let mut fresh = Vec::new();
         for (index, element) in next.iter().enumerate() {
             // Most elements stay at the same index across a stage boundary; checking that slot
-            // first avoids building or probing the lookup map on unchanged spans.
-            if held.get(index).is_some_and(|peer| peer == element) {
+            // first avoids building or probing the lookup map on unchanged spans while preserving
+            // the identity-matching contract.
+            if held
+                .get(index)
+                .is_some_and(|peer| identity(peer) == identity(element) && peer == element)
+            {
                 slots.push(Some(index));
                 continue;
             }
@@ -649,9 +653,10 @@ fn refuse_unexpected_bodies(bodies: &[String]) -> Result<(), Error> {
 
 /// One frame's contents: the message, and the generated text it carries beside the JSON.
 ///
-/// Every send goes through [`HostMessage::into_frame`] / [`WorkerMessage::into_frame`] and every
-/// receive through [`Frame::into_message`], so lifting the text out and putting it back is one
-/// operation per direction rather than something each call site remembers to do.
+/// Sends go through [`HostMessage::into_frame`] / [`WorkerMessage::into_frame`] (or
+/// [`write_frame_with_bodies`] when the caller already holds the artifact bodies and wants to
+/// stream them without cloning), and every receive goes through [`Frame::into_message`], so
+/// lifting the text out and putting it back stays uniform across both directions.
 #[derive(Debug)]
 pub struct Frame<M> {
     /// The message, with the text of every artifact it carries left empty.
@@ -713,38 +718,57 @@ pub fn write_frame_with_bodies<W: Write, M: serde::Serialize>(
             })?;
         if body_bytes > MAX_FRAME_BYTES {
             return Err(Error::protocol(format!(
-                "refusing to send a frame larger than {MAX_FRAME_BYTES} bytes"
+                "refusing to send a frame with at least {body_bytes} body bytes; the limit is \
+                 {MAX_FRAME_BYTES} bytes"
             )));
         }
     }
-    let initial_cap = 4usize
-        .saturating_add(body_bytes)
-        .saturating_add(4096)
-        .min(MAX_FRAME_BYTES);
-    let mut payload = Vec::with_capacity(initial_cap);
-    payload.extend_from_slice(&[0u8; 4]);
-    serde_json::to_writer(&mut payload, message)
-        .map_err(|err| Error::protocol(format!("failed to serialize a frame payload: {err}")))?;
-    let header_len = payload.len() - 4;
-    let header_len_bytes = section_len(header_len)?.to_be_bytes();
-    payload[..4].copy_from_slice(&header_len_bytes);
-    let total_len = payload.len().saturating_add(body_bytes);
-    if total_len > MAX_FRAME_BYTES {
-        return Err(Error::protocol(format!(
-            "refusing to send a {total_len} byte frame; the limit is {MAX_FRAME_BYTES} bytes"
-        )));
-    }
-    payload.reserve(body_bytes);
-    for body in bodies {
-        payload.extend_from_slice(&section_len(body.len())?.to_be_bytes());
-        payload.extend_from_slice(body.as_bytes());
-    }
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(Error::protocol(format!(
-            "refusing to send a {} byte frame; the limit is {MAX_FRAME_BYTES} bytes",
-            payload.len()
-        )));
-    }
+    let payload = if bodies.is_empty() {
+        let mut payload = Vec::with_capacity(4096);
+        payload.extend_from_slice(&[0u8; 4]);
+        serde_json::to_writer(&mut payload, message).map_err(|err| {
+            Error::protocol(format!("failed to serialize a frame payload: {err}"))
+        })?;
+        let header_len = payload.len() - 4;
+        let header_len_bytes = section_len(header_len)?.to_be_bytes();
+        payload[..4].copy_from_slice(&header_len_bytes);
+        if payload.len() > MAX_FRAME_BYTES {
+            return Err(Error::protocol(format!(
+                "refusing to send a {} byte frame; the limit is {MAX_FRAME_BYTES} bytes",
+                payload.len()
+            )));
+        }
+        payload
+    } else {
+        let header = serde_json::to_vec(message).map_err(|err| {
+            Error::protocol(format!("failed to serialize a frame payload: {err}"))
+        })?;
+        let header_len_bytes = section_len(header.len())?.to_be_bytes();
+        let total_len = 4usize
+            .checked_add(header.len())
+            .and_then(|len| len.checked_add(body_bytes))
+            .ok_or_else(|| {
+                Error::protocol(format!(
+                    "refusing to send a frame larger than {MAX_FRAME_BYTES} bytes"
+                ))
+            })?;
+        if total_len > MAX_FRAME_BYTES {
+            return Err(Error::protocol(format!(
+                "refusing to send a {total_len} byte frame; the limit is {MAX_FRAME_BYTES} bytes"
+            )));
+        }
+        // Single exact allocation sized for header + bodies so large headers never trigger a
+        // doubling reallocation of a multi-megabyte payload buffer.
+        let mut payload = Vec::with_capacity(total_len);
+        payload.extend_from_slice(&header_len_bytes);
+        payload.extend_from_slice(&header);
+        drop(header);
+        for body in bodies {
+            payload.extend_from_slice(&section_len(body.len())?.to_be_bytes());
+            payload.extend_from_slice(body.as_bytes());
+        }
+        payload
+    };
     let len = u32::try_from(payload.len())
         .map_err(|_| Error::protocol("frame payload length does not fit in u32".to_string()))?;
     let digest = blake3::hash(&payload);
@@ -1351,5 +1375,36 @@ mod tests {
             "unchanged patch must carry no fresh elements"
         );
         assert_eq!(unchanged.resolve(&held).unwrap(), held);
+    }
+
+    #[test]
+    fn patched_same_index_fast_path_requires_matching_identity() {
+        #[derive(Debug, Clone)]
+        struct PayloadOnlyEq {
+            id: &'static str,
+            payload: u32,
+        }
+        impl PartialEq for PayloadOnlyEq {
+            fn eq(&self, other: &Self) -> bool {
+                self.payload == other.payload
+            }
+        }
+
+        let held = vec![PayloadOnlyEq {
+            id: "old",
+            payload: 7,
+        }];
+        let next = vec![PayloadOnlyEq {
+            id: "new",
+            payload: 7,
+        }];
+        let patch = Patched::of(&next, &held, |item| item.id);
+        assert_eq!(patch.slots, vec![None]);
+        assert_eq!(patch.fresh.len(), 1);
+        assert_eq!(patch.fresh[0].id, "new");
+        let resolved = patch.clone().resolve(&held).unwrap();
+        assert_eq!(resolved[0].id, "new");
+        let taken = patch.resolve_taking(held).unwrap();
+        assert_eq!(taken[0].id, "new");
     }
 }
