@@ -35,7 +35,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            let _ = writeln!(std::io::stderr(), "error: {error:#}");
             ExitCode::from(2)
         }
     }
@@ -96,10 +96,20 @@ struct ChangesRequest<'a> {
 static REPORT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FdAlias {
+    /// One of this process's own file descriptors (`/dev/std{in,out,err}`, `/dev/fd/N`,
+    /// `/proc/{self,thread-self,<self_pid>}/fd/N`, or `/proc/.../task/<tid>/fd/N`).
+    OwnFd(u32),
+    /// A file descriptor in another process's `/proc/<pid>/fd/N` (or `/task/<tid>/fd/N`).
+    ForeignFd { pid: u32, fd: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirectStream {
+    Stdin,
     Stdout,
     Stderr,
-    /// Another open fd alias (e.g. `/dev/fd/3`, `/proc/self/fd/3`) or special device/pipe/FIFO.
+    /// Another open fd alias (e.g. `/dev/fd/3`, `/proc/<pid>/fd/3`) or special device/pipe/FIFO.
     PathAppend,
 }
 
@@ -146,41 +156,158 @@ fn validate_report_path_syntax(path: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn classify_fd_alias(path: &Path) -> Option<DirectStream> {
-    let raw = path.to_str()?;
-    match raw {
-        "/dev/stdout" => return Some(DirectStream::Stdout),
-        "/dev/stderr" => return Some(DirectStream::Stderr),
-        "/dev/stdin" => return Some(DirectStream::PathAppend),
-        _ => {}
-    }
-    let fd_str = raw
-        .strip_prefix("/dev/fd/")
-        .or_else(|| raw.strip_prefix("/proc/self/fd/"))
-        .or_else(|| raw.strip_prefix("/proc/thread-self/fd/"))
-        .or_else(|| {
-            let rest = raw.strip_prefix("/proc/")?;
-            let (pid, tail) = rest.split_once("/fd/")?;
-            (pid == std::process::id().to_string()).then_some(tail)
-        })?;
-    if fd_str.is_empty() || !fd_str.bytes().all(|b| b.is_ascii_digit()) {
+fn parse_u32_decimal(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    match fd_str {
-        "1" => Some(DirectStream::Stdout),
-        "2" => Some(DirectStream::Stderr),
-        _ => Some(DirectStream::PathAppend),
+    s.parse::<u32>().ok()
+}
+
+fn classify_fd_alias(path: &Path) -> Option<FdAlias> {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut saw_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => saw_root = true,
+            Component::CurDir => {}
+            Component::Normal(os) => parts.push(os.to_str()?),
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
     }
+    if !saw_root {
+        return None;
+    }
+    let self_pid = std::process::id();
+    let classify_proc = |proc_id: &str, fd_str: &str| -> Option<FdAlias> {
+        let fd = parse_u32_decimal(fd_str)?;
+        if proc_id == "self" || proc_id == "thread-self" {
+            return Some(FdAlias::OwnFd(fd));
+        }
+        let pid = parse_u32_decimal(proc_id)?;
+        if pid == self_pid {
+            Some(FdAlias::OwnFd(fd))
+        } else {
+            Some(FdAlias::ForeignFd { pid, fd })
+        }
+    };
+    match parts.as_slice() {
+        ["dev", "stdin"] => Some(FdAlias::OwnFd(0)),
+        ["dev", "stdout"] => Some(FdAlias::OwnFd(1)),
+        ["dev", "stderr"] => Some(FdAlias::OwnFd(2)),
+        ["dev", "fd", fd] => parse_u32_decimal(fd).map(FdAlias::OwnFd),
+        ["proc", proc_id, "fd", fd] => classify_proc(proc_id, fd),
+        ["proc", proc_id, "task", tid, "fd", fd] => {
+            let _ = parse_u32_decimal(tid)?;
+            classify_proc(proc_id, fd)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinuxFdInfo {
+    pos: u64,
+    flags: u64,
+    mnt_id: u64,
+    ino: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxFdInfo {
+    fn is_read_only(self) -> bool {
+        // O_ACCMODE is bits 0..2; O_RDONLY is 0 (`flags & 0o3 == 0`).
+        self.flags.trailing_zeros() >= 2
+    }
+
+    fn same_description_as(self, other: Self) -> bool {
+        // Mask out O_CLOEXEC (0o2000000), which is per-fd rather than per-open-file-description.
+        const O_CLOEXEC: u64 = 0o2_000_000;
+        self.mnt_id == other.mnt_id
+            && self.ino == other.ino
+            && self.pos == other.pos
+            && (self.flags & !O_CLOEXEC) == (other.flags & !O_CLOEXEC)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_fdinfo(fdinfo_path: &str) -> Option<LinuxFdInfo> {
+    let text = std::fs::read_to_string(fdinfo_path).ok()?;
+    let mut pos = None;
+    let mut flags = None;
+    let mut mnt_id = None;
+    let mut ino = None;
+    for line in text.lines() {
+        if let Some(val) = line.strip_prefix("pos:") {
+            pos = val.trim().parse::<u64>().ok();
+        } else if let Some(val) = line.strip_prefix("flags:") {
+            flags = u64::from_str_radix(val.trim(), 8).ok();
+        } else if let Some(val) = line.strip_prefix("mnt_id:") {
+            mnt_id = val.trim().parse::<u64>().ok();
+        } else if let Some(val) = line.strip_prefix("ino:") {
+            ino = val.trim().parse::<u64>().ok();
+        }
+    }
+    Some(LinuxFdInfo {
+        pos: pos?,
+        flags: flags?,
+        mnt_id: mnt_id?,
+        ino: ino?,
+    })
+}
+
+fn resolve_fd_alias(alias: FdAlias, original: &Path, label: &str) -> Result<DirectStream> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        let fdinfo_path = match alias {
+            FdAlias::OwnFd(fd) => format!("/proc/self/fdinfo/{fd}"),
+            FdAlias::ForeignFd { pid, fd } => format!("/proc/{pid}/fdinfo/{fd}"),
+        };
+        if let Some(info) = read_linux_fdinfo(&fdinfo_path) {
+            if info.is_read_only() {
+                bail!(
+                    "failed to open {label} at {}: file descriptor is not open for writing",
+                    original.display()
+                );
+            }
+            if !matches!(alias, FdAlias::OwnFd(0..=2)) {
+                if read_linux_fdinfo("/proc/self/fdinfo/1")
+                    .is_some_and(|out| out.same_description_as(info))
+                {
+                    return Ok(DirectStream::Stdout);
+                }
+                if read_linux_fdinfo("/proc/self/fdinfo/2")
+                    .is_some_and(|err| err.same_description_as(info))
+                {
+                    return Ok(DirectStream::Stderr);
+                }
+                if read_linux_fdinfo("/proc/self/fdinfo/0")
+                    .is_some_and(|inp| inp.same_description_as(info))
+                {
+                    return Ok(DirectStream::Stdin);
+                }
+            }
+        }
+    }
+    let _ = (original, label);
+    Ok(match alias {
+        FdAlias::OwnFd(0) => DirectStream::Stdin,
+        FdAlias::OwnFd(1) => DirectStream::Stdout,
+        FdAlias::OwnFd(2) => DirectStream::Stderr,
+        FdAlias::OwnFd(_) | FdAlias::ForeignFd { .. } => DirectStream::PathAppend,
+    })
 }
 
 fn detect_fd_alias_in_chain(
     abs: &Path,
     original: &Path,
     expansions: &mut usize,
-) -> Result<Option<DirectStream>> {
+) -> Result<Option<FdAlias>> {
     const MAX_SYMLINK_EXPANSIONS: usize = 40;
-    if let Some(stream) = classify_fd_alias(abs) {
-        return Ok(Some(stream));
+    if let Some(alias) = classify_fd_alias(abs) {
+        return Ok(Some(alias));
     }
     let components: Vec<Component<'_>> = abs.components().collect();
     let mut prefix = PathBuf::new();
@@ -199,8 +326,8 @@ fn detect_fd_alias_in_chain(
             Component::Normal(part) => {
                 prefix.push(part);
                 if is_last {
-                    if let Some(stream) = classify_fd_alias(&prefix) {
-                        return Ok(Some(stream));
+                    if let Some(alias) = classify_fd_alias(&prefix) {
+                        return Ok(Some(alias));
                     }
                 }
                 if std::fs::symlink_metadata(&prefix)
@@ -224,8 +351,8 @@ fn detect_fd_alias_in_chain(
                             .map_or_else(|| target.clone(), |parent| parent.join(&target))
                     };
                     if is_last {
-                        if let Some(stream) = classify_fd_alias(&expanded) {
-                            return Ok(Some(stream));
+                        if let Some(alias) = classify_fd_alias(&expanded) {
+                            return Ok(Some(alias));
                         }
                         return detect_fd_alias_in_chain(&expanded, original, expansions);
                     }
@@ -253,7 +380,8 @@ fn resolve_report_destination(path: &Path, label: &str, cwd: &Path) -> Result<Re
             if meta.is_dir() {
                 bail!("{label} path {} is a directory", path.display());
             }
-            if let Some(stream) = detect_fd_alias_in_chain(&abs, path, &mut alias_expansions)? {
+            if let Some(alias) = detect_fd_alias_in_chain(&abs, path, &mut alias_expansions)? {
+                let stream = resolve_fd_alias(alias, path, label)?;
                 return Ok(ResolvedDestination::Direct { path: abs, stream });
             }
             if !meta.file_type().is_file() {
@@ -401,7 +529,8 @@ fn check_distinct_resolved_destinations(
 ) -> Result<()> {
     let same_stream = matches!(
         (md_dest.stream(), js_dest.stream()),
-        (Some(DirectStream::Stdout), Some(DirectStream::Stdout))
+        (Some(DirectStream::Stdin), Some(DirectStream::Stdin))
+            | (Some(DirectStream::Stdout), Some(DirectStream::Stdout))
             | (Some(DirectStream::Stderr), Some(DirectStream::Stderr))
     );
     if same_stream
@@ -497,15 +626,16 @@ fn path_collides_with_forbidden(candidate: &Path, forbidden: &[PathBuf]) -> bool
     let cand_parent = candidate.parent();
     let cand_name = candidate.file_name().and_then(|n| n.to_str());
     forbidden.iter().any(|reserved| {
-        reserved == candidate
-            || (cand_parent.is_some()
-                && reserved.parent() == cand_parent
-                && cand_name.is_some_and(|cn| {
-                    reserved
-                        .file_name()
-                        .and_then(|rn| rn.to_str())
-                        .is_some_and(|rn| rn.eq_ignore_ascii_case(cn))
-                }))
+        reserved.ancestors().any(|anc| {
+            anc == candidate
+                || (cand_parent.is_some()
+                    && anc.parent() == cand_parent
+                    && cand_name.is_some_and(|cn| {
+                        anc.file_name()
+                            .and_then(|rn| rn.to_str())
+                            .is_some_and(|rn| rn.eq_ignore_ascii_case(cn))
+                    }))
+        })
     })
 }
 
@@ -606,6 +736,24 @@ fn create_backup_link(existing: &Path, label: &str, forbidden: &[PathBuf]) -> Re
     )
 }
 
+#[cfg(unix)]
+fn write_duplicated_stdio(
+    fd: std::os::fd::BorrowedFd<'_>,
+    path: &Path,
+    label: &str,
+    contents: &str,
+) -> Result<()> {
+    // Writing through a duplicated `File` shares the kernel open file description (preserving file
+    // offset, O_APPEND, and inode) without `std::io::Stdout`/`Stderr`'s silent EBADF swallowing.
+    let owned = fd
+        .try_clone_to_owned()
+        .with_context(|| format!("failed to access {label} at {}", path.display()))?;
+    let mut file = std::fs::File::from(owned);
+    file.write_all(contents.as_bytes())
+        .and_then(|()| file.flush())
+        .with_context(|| format!("failed to write {label} to {}", path.display()))
+}
+
 fn write_direct_report(
     path: &Path,
     stream: DirectStream,
@@ -613,17 +761,52 @@ fn write_direct_report(
     contents: &str,
 ) -> Result<()> {
     match stream {
+        DirectStream::Stdin => {
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsFd;
+                write_duplicated_stdio(std::io::stdin().as_fd(), path, label, contents)
+            }
+            #[cfg(not(unix))]
+            {
+                let mut file = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .with_context(|| format!("failed to open {label} at {}", path.display()))?;
+                file.write_all(contents.as_bytes())
+                    .and_then(|()| file.flush())
+                    .with_context(|| format!("failed to write {label} to {}", path.display()))
+            }
+        }
         DirectStream::Stdout => {
-            let mut out = std::io::stdout().lock();
-            out.write_all(contents.as_bytes())
-                .and_then(|()| out.flush())
-                .with_context(|| format!("failed to write {label} to {}", path.display()))
+            let _ = std::io::stdout().flush();
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsFd;
+                write_duplicated_stdio(std::io::stdout().as_fd(), path, label, contents)
+            }
+            #[cfg(not(unix))]
+            {
+                let mut out = std::io::stdout().lock();
+                out.write_all(contents.as_bytes())
+                    .and_then(|()| out.flush())
+                    .with_context(|| format!("failed to write {label} to {}", path.display()))
+            }
         }
         DirectStream::Stderr => {
-            let mut err = std::io::stderr().lock();
-            err.write_all(contents.as_bytes())
-                .and_then(|()| err.flush())
-                .with_context(|| format!("failed to write {label} to {}", path.display()))
+            let _ = std::io::stderr().flush();
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsFd;
+                write_duplicated_stdio(std::io::stderr().as_fd(), path, label, contents)
+            }
+            #[cfg(not(unix))]
+            {
+                let mut err = std::io::stderr().lock();
+                err.write_all(contents.as_bytes())
+                    .and_then(|()| err.flush())
+                    .with_context(|| format!("failed to write {label} to {}", path.display()))
+            }
         }
         DirectStream::PathAppend => {
             let mut file = std::fs::OpenOptions::new()
@@ -805,6 +988,19 @@ fn write_report_files(reports: &[(&Path, &str, &str)], cwd: &Path) -> Result<()>
         }
     }
 
+    publish_staged_reports_with(&mut staged, &forbidden, |from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+fn publish_staged_reports_with<F>(
+    staged: &mut [StagedReport<'_>],
+    forbidden: &[PathBuf],
+    mut rename_fn: F,
+) -> Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let regular_indices: Vec<usize> = staged
         .iter()
         .enumerate()
@@ -823,7 +1019,7 @@ fn write_report_files(reports: &[(&Path, &str, &str)], cwd: &Path) -> Result<()>
             continue;
         };
         let backup_path = if needs_rollback_guard && *existed {
-            match create_backup_link(&entry.final_path, entry.label, &forbidden) {
+            match create_backup_link(&entry.final_path, entry.label, forbidden) {
                 Ok(bak) => Some(bak),
                 Err(err) => {
                     for prior in published.drain(..).rev() {
@@ -835,7 +1031,7 @@ fn write_report_files(reports: &[(&Path, &str, &str)], cwd: &Path) -> Result<()>
         } else {
             None
         };
-        if let Err(err) = std::fs::rename(&*tmp_path, &entry.final_path) {
+        if let Err(err) = rename_fn(&*tmp_path, &entry.final_path) {
             if let Some(bak) = backup_path {
                 let _ = std::fs::remove_file(bak);
             }
@@ -859,6 +1055,14 @@ fn write_report_files(reports: &[(&Path, &str, &str)], cwd: &Path) -> Result<()>
         }
     }
     Ok(())
+}
+
+fn write_stdout_report(text: &str, label: &str) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        .with_context(|| format!("failed to write {label} report to stdout"))
 }
 
 /// Run the current pipeline without writing, then compare its canonical projected graph with the
@@ -936,16 +1140,16 @@ fn run_changes(request: &ChangesRequest<'_>, policy: WorkerPolicy, output: Outpu
     match format {
         changes::ReportFormat::Markdown => {
             if let Some(text) = markdown_text {
-                print!("{text}");
+                write_stdout_report(&text, "Markdown")?;
             }
         }
         changes::ReportFormat::Json => {
             if let Some(text) = json_text {
-                print!("{text}");
+                write_stdout_report(&text, "JSON")?;
             }
         }
         changes::ReportFormat::Human => {
-            print!("{}", changes::render_human(&report));
+            write_stdout_report(&changes::render_human(&report), "human")?;
             output.verbose(format!("base resolved: {}", base.commit));
             output.verbose(format!("worker: {}", worker_origin.label()));
             print_phase_timings(output, &timings, None);
@@ -2843,13 +3047,22 @@ pub(crate) fn print_diagnostics(output: Output, diagnostics: &[gnr8_engine::grap
         return;
     }
     if output.verbose == 0 {
-        eprintln!("{}", diagnostic_summary(&diagnostic_counts(diagnostics)));
+        let _ = writeln!(
+            std::io::stderr(),
+            "{}",
+            diagnostic_summary(&diagnostic_counts(diagnostics))
+        );
         return;
     }
     for diag in diagnostics {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "{} [{}]: {} ({}:{})",
-            diag.severity, diag.code, diag.message, diag.file, diag.line
+            diag.severity,
+            diag.code,
+            diag.message,
+            diag.file,
+            diag.line
         );
     }
 }
@@ -3843,28 +4056,173 @@ ModuleNotFoundError: No module named 'pydantic'"
                 0,
                 "unlinked fd write must not create any stray `(deleted)` file"
             );
+            // Read-only fd alias (`O_RDONLY`) must fail before writing or replacing any sibling.
+            let ro_log = root.join("ro-fd.log");
+            let ro_sibling = root.join("ro-sibling.json");
+            std::fs::write(&ro_log, "prior-ro\n").unwrap();
+            std::fs::write(&ro_sibling, "keep-sibling").unwrap();
+            let ro_fd = std::fs::File::open(&ro_log).unwrap();
+            let ro_alias = PathBuf::from(format!("/proc/self/fd/{}", ro_fd.as_raw_fd()));
+            let ro_fd_err = super::write_report_files(
+                &[
+                    (ro_alias.as_path(), "--markdown-output", "must-not-write"),
+                    (ro_sibling.as_path(), "--json-output", "{}"),
+                ],
+                &root,
+            )
+            .expect_err("read-only fd alias must fail without touching sibling");
+            assert!(
+                ro_fd_err.to_string().contains("not open for writing"),
+                "{ro_fd_err:#}"
+            );
+            drop(ro_fd);
+            assert_eq!(std::fs::read_to_string(&ro_log).unwrap(), "prior-ro\n");
+            assert_eq!(
+                std::fs::read_to_string(&ro_sibling).unwrap(),
+                "keep-sibling"
+            );
+
+            // `classify_fd_alias` recognizes foreign PIDs, `/task/<tid>/`, and embedded `/./`.
+            let self_pid = std::process::id();
+            let other_pid = self_pid.saturating_add(1);
+            assert_eq!(
+                super::classify_fd_alias(std::path::Path::new("/proc/thread-self/fd/./2")),
+                Some(super::FdAlias::OwnFd(2))
+            );
+            assert_eq!(
+                super::classify_fd_alias(std::path::Path::new("/proc/self/task/1234/fd/2")),
+                Some(super::FdAlias::OwnFd(2))
+            );
+            assert_eq!(
+                super::classify_fd_alias(&PathBuf::from(format!("/proc/{other_pid}/fd/3"))),
+                Some(super::FdAlias::ForeignFd {
+                    pid: other_pid,
+                    fd: 3,
+                })
+            );
+            assert_eq!(
+                super::classify_fd_alias(&PathBuf::from(format!(
+                    "/proc/{other_pid}/task/99/fd/./4"
+                ))),
+                Some(super::FdAlias::ForeignFd {
+                    pid: other_pid,
+                    fd: 4,
+                })
+            );
         }
 
-        // 6. Requesting the exact next internal staging/backup filenames as output destinations
-        // must never collide with internal staging or rollback files.
+        // 5b. End-to-end rename-failure rollback inside `publish_staged_reports_with` restores the
+        // first existing report and cleans up uncommitted temp & backup files.
         {
-            let collision_dir = root.join("internal-name-collision");
-            std::fs::create_dir_all(&collision_dir).unwrap();
+            let rb_dir = root.join("publish-rollback-loop");
+            std::fs::create_dir_all(&rb_dir).unwrap();
+            let first = rb_dir.join("first.md");
+            let second = rb_dir.join("second.json");
+            std::fs::write(&first, "original-first").unwrap();
+            let first_dest =
+                super::resolve_report_destination(&first, "--markdown-output", &rb_dir).unwrap();
+            let second_dest =
+                super::resolve_report_destination(&second, "--json-output", &rb_dir).unwrap();
+            let forbidden = vec![
+                first_dest.path().to_path_buf(),
+                second_dest.path().to_path_buf(),
+            ];
+            let mut staged = vec![
+                super::stage_one_report(
+                    first.as_path(),
+                    "--markdown-output",
+                    "updated-first",
+                    first_dest,
+                    &forbidden,
+                )
+                .unwrap(),
+                super::stage_one_report(
+                    second.as_path(),
+                    "--json-output",
+                    "{\"ok\":true}",
+                    second_dest,
+                    &forbidden,
+                )
+                .unwrap(),
+            ];
+            let mut calls = 0usize;
+            let err = super::publish_staged_reports_with(&mut staged, &forbidden, |from, to| {
+                calls += 1;
+                if calls == 1 {
+                    std::fs::rename(from, to)
+                } else {
+                    Err(std::io::Error::other("injected second rename failure"))
+                }
+            })
+            .expect_err("second rename failure must roll back first report");
+            assert!(err.to_string().contains("failed to publish"), "{err:#}");
+            drop(staged);
+            assert_eq!(std::fs::read_to_string(&first).unwrap(), "original-first");
+            assert!(!second.exists());
+            assert_eq!(
+                std::fs::read_dir(&rb_dir).unwrap().count(),
+                1,
+                "only original first.md may remain after rollback"
+            );
+        }
+
+        // 6. Non-vacuous internal staging/backup filename collision tests:
+        // (a) new Markdown output matching the next sibling's staging filename,
+        // (b) existing Markdown + new JSON output matching the backup filename,
+        // (c) new JSON output whose parent directory matches the first staging filename.
+        {
             let pid = std::process::id();
-            let next_seq = super::REPORT_TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed);
-            let target_a = collision_dir.join(format!(".gnr8-report-tmp-{pid}-{next_seq}"));
-            let target_b = collision_dir.join(format!(".gnr8-report-bak-{pid}-{}", next_seq + 2));
-            std::fs::write(&target_a, "old-a").unwrap();
+
+            let case_a = root.join("collision-tmp");
+            std::fs::create_dir_all(&case_a).unwrap();
+            let seq_a = super::REPORT_TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+            let md_a = case_a.join(format!(".gnr8-report-tmp-{pid}-{}", seq_a + 1));
+            let js_a = case_a.join("out.json");
             super::write_report_files(
                 &[
-                    (target_a.as_path(), "--markdown-output", "new-a"),
-                    (target_b.as_path(), "--json-output", "new-b"),
+                    (md_a.as_path(), "--markdown-output", "md-a"),
+                    (js_a.as_path(), "--json-output", "js-a"),
                 ],
-                &collision_dir,
+                &case_a,
             )
-            .expect("outputs matching internal tmp/bak names must not collide");
-            assert_eq!(std::fs::read_to_string(&target_a).unwrap(), "new-a");
-            assert_eq!(std::fs::read_to_string(&target_b).unwrap(), "new-b");
+            .expect("new output matching sibling tmp name must not collide");
+            assert_eq!(std::fs::read_to_string(&md_a).unwrap(), "md-a");
+            assert_eq!(std::fs::read_to_string(&js_a).unwrap(), "js-a");
+
+            let case_b = root.join("collision-bak");
+            std::fs::create_dir_all(&case_b).unwrap();
+            let seq_b = super::REPORT_TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+            let md_b = case_b.join("a.md");
+            std::fs::write(&md_b, "old-md-b").unwrap();
+            let js_b = case_b.join(format!(".gnr8-report-bak-{pid}-{}", seq_b + 2));
+            super::write_report_files(
+                &[
+                    (md_b.as_path(), "--markdown-output", "new-md-b"),
+                    (js_b.as_path(), "--json-output", "new-js-b"),
+                ],
+                &case_b,
+            )
+            .expect("new output matching backup name must not collide");
+            assert_eq!(std::fs::read_to_string(&md_b).unwrap(), "new-md-b");
+            assert_eq!(std::fs::read_to_string(&js_b).unwrap(), "new-js-b");
+
+            let case_c = root.join("collision-parent");
+            std::fs::create_dir_all(&case_c).unwrap();
+            let seq_c = super::REPORT_TMP_SEQ.load(std::sync::atomic::Ordering::Relaxed);
+            let md_c = case_c.join("r.md");
+            let js_c = case_c
+                .join(format!(".gnr8-report-tmp-{pid}-{seq_c}"))
+                .join("r.json");
+            super::write_report_files(
+                &[
+                    (md_c.as_path(), "--markdown-output", "md-c"),
+                    (js_c.as_path(), "--json-output", "js-c"),
+                ],
+                &case_c,
+            )
+            .expect("output parent directory matching staging name must not be blocked");
+            assert_eq!(std::fs::read_to_string(&md_c).unwrap(), "md-c");
+            assert_eq!(std::fs::read_to_string(&js_c).unwrap(), "js-c");
         }
 
         assert!(

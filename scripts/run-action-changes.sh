@@ -61,7 +61,7 @@ if [[ ! -d "$RUNNER_TEMP" ]]; then
   echo "gnr8 action: RUNNER_TEMP '$RUNNER_TEMP' does not exist" >&2
   exit 2
 fi
-RUNNER_TEMP="$(cd -- "$RUNNER_TEMP" && pwd)"
+RUNNER_TEMP="$(cd -P -- "$RUNNER_TEMP" && pwd -P)"
 
 if [[ "$GNR8_BIN" != */* ]]; then
   resolved_gnr8="$(type -P "$GNR8_BIN" || true)"
@@ -82,7 +82,7 @@ if [[ "$GNR8_BIN" != /* ]]; then
     gnr8_bin_dir="."
     gnr8_bin_name="$GNR8_BIN"
   fi
-  if ! gnr8_bin_dir="$(cd -- "$gnr8_bin_dir" && pwd)"; then
+  if ! gnr8_bin_dir="$(cd -P -- "$gnr8_bin_dir" && pwd -P)"; then
     echo "gnr8 action: GNR8_BIN directory is inaccessible for '$GNR8_BIN'" >&2
     exit 2
   fi

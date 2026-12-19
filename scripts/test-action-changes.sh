@@ -508,6 +508,41 @@ for mode in "./gnr8" "fake-gnr8-rel"; do
   grep -Fx 'gating=true' "$rel_path_out" >/dev/null
 done
 
+# Physical directory resolution must match kernel lookup for `symlink/../bin` in PATH, and
+# directories must be rejected as GNR8_BIN.
+mkdir -p "$tmp/phys-actual/inner" "$tmp/phys-actual/bin" "$tmp/bin"
+ln -s "$tmp/phys-actual/inner" "$tmp/phys-shim"
+cp "$fake" "$tmp/phys-actual/bin/fake-phys"
+cat > "$tmp/bin/fake-phys" <<'SH'
+#!/usr/bin/env bash
+echo "wrong decoy binary" >&2
+exit 99
+SH
+chmod +x "$tmp/bin/fake-phys"
+phys_out="$tmp/output-phys"
+phys_sum="$tmp/summary-phys"
+phys_log="$tmp/args-phys"
+: > "$phys_out"
+: > "$phys_sum"
+: > "$phys_log"
+(
+  cd "$tmp"
+  PATH="phys-shim/../bin:$PATH" GNR8_BIN="fake-phys" BASE_REF=HEAD \
+    WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="rel-run/rt" \
+    GITHUB_OUTPUT="$phys_out" GITHUB_STEP_SUMMARY="$phys_sum" \
+    GITHUB_JOB=test FAKE_LOG="$phys_log" "$runner" > "$tmp/phys-stdout"
+)
+test "$(wc -l < "$phys_log")" -eq 1
+grep -Fx 'gating=true' "$phys_out" >/dev/null
+
+dir_bin_status=0
+GNR8_BIN="$tmp/rel-bin" BASE_REF=HEAD \
+  WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="$tmp" \
+  GITHUB_OUTPUT="$tmp/dir-bin-out" GITHUB_STEP_SUMMARY="$tmp/dir-bin-sum" \
+  GITHUB_JOB=test "$runner" > "$tmp/dir-bin-stdout" 2> "$tmp/dir-bin-stderr" || dir_bin_status=$?
+test "$dir_bin_status" -eq 2
+grep -F 'is not executable' "$tmp/dir-bin-stderr" >/dev/null
+
 # Empty report outputs must fail with exit 2 rather than succeeding silently in advisory mode.
 fake_empty="$tmp/gnr8-empty"
 cat > "$fake_empty" <<'SH'
@@ -529,4 +564,4 @@ GNR8_BIN="$fake_empty" BASE_REF=HEAD FAIL_ON_BREAKING=false \
 test "$empty_status" -eq 2
 grep -F 'produced an empty JSON report' "$tmp/empty-stderr" >/dev/null
 
-echo "action changes tests: OK (18 cases)"
+echo "action changes tests: OK (20 cases)"

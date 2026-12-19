@@ -344,10 +344,11 @@ runs:
         fi
 
         if [[ "$bin" != */* ]]; then
-          if ! bin="$(type -P "$bin")"; then
+          if ! resolved_bin="$(type -P "$bin")"; then
             echo "gnr8 action: binary not found on PATH: $bin" >&2
             exit 2
           fi
+          bin="$resolved_bin"
         fi
 
         if [[ "$bin" != /* ]]; then
@@ -361,7 +362,7 @@ runs:
             bin_dir="."
             bin_name="$bin"
           fi
-          if ! bin_dir="$(cd -- "$bin_dir" && pwd)"; then
+          if ! bin_dir="$(cd -P -- "$bin_dir" && pwd -P)"; then
             echo "gnr8 action: binary directory is inaccessible: $bin" >&2
             exit 2
           fi

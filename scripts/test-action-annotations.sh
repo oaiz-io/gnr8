@@ -163,6 +163,37 @@ resolved_bin="$(sed -n 's/^path=//p' "$tmp/bin-out")"
 resolved_bare="$(sed -n 's/^path=//p' "$tmp/bin-out-bare")"
 [[ "$resolved_bare" == "$tmp/bin-dir/fake-gnr8" && -x "$resolved_bare" ]]
 
+# Physical directory resolution matches kernel lookup when PATH contains `symlink/../bin`.
+mkdir -p "$tmp/actual/inner" "$tmp/actual/bin" "$tmp/bin"
+ln -s "$tmp/actual/inner" "$tmp/shim"
+cp "$tmp/bin-dir/fake-gnr8" "$tmp/actual/bin/fake-gnr8"
+cat > "$tmp/bin/fake-gnr8" <<'SH'
+#!/usr/bin/env bash
+echo "wrong decoy binary" >&2
+exit 99
+SH
+chmod +x "$tmp/bin/fake-gnr8"
+: > "$tmp/bin-out-phys"
+(
+  cd "$tmp"
+  PATH="shim/../bin:$PATH" INPUT_BINARY="fake-gnr8" INSTALL_METHOD=release \
+    RELEASE_BIN="$tmp/unused" GITHUB_OUTPUT="$tmp/bin-out-phys" bash "$tmp/resolve-bin-step" >/dev/null
+)
+resolved_phys="$(sed -n 's/^path=//p' "$tmp/bin-out-phys")"
+[[ "$resolved_phys" == "$(cd -P -- "$tmp/actual/bin" && pwd -P)/fake-gnr8" ]]
+
+# Directories are rejected as binaries, and missing-binary errors retain the requested name.
+if INPUT_BINARY="$tmp/bin-dir" INSTALL_METHOD=release RELEASE_BIN="$tmp/unused" \
+  GITHUB_OUTPUT="$tmp/bin-out-dir" bash "$tmp/resolve-bin-step" 2>"$tmp/bin-err-dir"; then
+  exit 1
+fi
+grep -F 'binary is not executable:' "$tmp/bin-err-dir" >/dev/null
+if INPUT_BINARY="definitely-missing-gnr8-bin" INSTALL_METHOD=release RELEASE_BIN="$tmp/unused" \
+  GITHUB_OUTPUT="$tmp/bin-out-miss" bash "$tmp/resolve-bin-step" 2>"$tmp/bin-err-miss"; then
+  exit 1
+fi
+grep -F 'binary not found on PATH: definitely-missing-gnr8-bin' "$tmp/bin-err-miss" >/dev/null
+
 GNR8_BIN="$resolved_bare" WORKING_DIRECTORIES="$tmp/proj-dir" EXTRA_ARGS="" \
   INPUT_BINARY="fake-gnr8" INSTALL_METHOD=release FAKE_CHECK_EXIT=0 \
   bash "$tmp/check-step" >/dev/null
@@ -172,4 +203,4 @@ GNR8_BIN="$resolved_bare" WORKING_DIRECTORIES="$tmp/proj-dir" EXTRA_ARGS="" \
   bash "$tmp/check-step" >/dev/null || check_drift_status=$?
 test "$check_drift_status" -eq 1
 
-echo 'action annotation tests: OK (10 cases)'
+echo 'action annotation tests: OK (13 cases)'
