@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"go/token"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/gnr8/goextract/internal/diag"
@@ -22,6 +24,7 @@ func TestParseScopesRequiresNamedFlags(t *testing.T) {
 		"./internal/http/...",
 		"--schema-package",
 		"./internal/dto/...",
+		"--compact",
 	})
 	if err != nil {
 		t.Fatalf("parse named scopes: %v", err)
@@ -31,6 +34,9 @@ func TestParseScopesRequiresNamedFlags(t *testing.T) {
 	}
 	if !reflect.DeepEqual(scopes.schemaPatterns, []string{"./internal/dto/..."}) {
 		t.Fatalf("schema patterns: %+v", scopes.schemaPatterns)
+	}
+	if !scopes.compact {
+		t.Fatal("expected --compact to set compact=true")
 	}
 
 	if _, err := parseScopes([]string{"./internal/http/..."}); err == nil {
@@ -554,5 +560,137 @@ func primName(ty facts.Type) string {
 		return name
 	default:
 		return ""
+	}
+}
+
+func TestCompactOutputMatchesPrettyAndIsDeterministic(t *testing.T) {
+	fixture := filepath.Join("..", "fixtures", "goalservice")
+
+	runRaw := func(scopes packageScopes) []byte {
+		t.Helper()
+		out, err := os.CreateTemp(t.TempDir(), "facts-*.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer out.Close()
+		if err := run(fixture, scopes, out); err != nil {
+			t.Fatalf("run(%+v): %v", scopes, err)
+		}
+		raw, err := os.ReadFile(out.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+
+	pretty1 := runRaw(packageScopes{})
+	pretty2 := runRaw(packageScopes{})
+	compact1 := runRaw(packageScopes{compact: true})
+	compact2 := runRaw(packageScopes{compact: true})
+
+	if string(pretty1) != string(pretty2) {
+		t.Fatal("pretty output is not byte-identical across runs")
+	}
+	if string(compact1) != string(compact2) {
+		t.Fatal("compact output is not byte-identical across runs")
+	}
+	if !jsonEqual(t, pretty1, compact1) {
+		t.Fatal("compact JSON differs semantically from pretty JSON")
+	}
+	if len(compact1) >= len(pretty1) {
+		t.Fatalf("expected compact JSON (%d bytes) to be smaller than pretty JSON (%d bytes)", len(compact1), len(pretty1))
+	}
+}
+
+func TestGenericAliasBindingIsRaceFree(t *testing.T) {
+	// Regression test for Go's unsynchronized lazy Alias.actual initialization inside
+	// go/types.Unalias when multiple handlers bind an instantiated generic struct
+	// containing a parameterized type alias (both ShouldBindQuery and ShouldBind).
+	fixtureMod, err := os.ReadFile(filepath.Join("..", "fixtures", "goalservice", "go.mod"))
+	if err != nil {
+		t.Fatalf("read fixture go.mod: %v", err)
+	}
+	fixtureSum, err := os.ReadFile(filepath.Join("..", "fixtures", "goalservice", "go.sum"))
+	if err != nil {
+		t.Fatalf("read fixture go.sum: %v", err)
+	}
+	modContent := strings.Replace(string(fixtureMod), "github.com/gnr8/goalservice", "example.com/genericalias", 1)
+
+	for _, tc := range []struct {
+		name     string
+		bindCall string
+		method   string
+	}{
+		{name: "ShouldBindQuery", bindCall: "ShouldBindQuery", method: "GET"},
+		{name: "ShouldBind", bindCall: "ShouldBind", method: "POST"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte(modContent), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "go.sum"), fixtureSum, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var src strings.Builder
+			src.WriteString(`package app
+
+import (
+	"net/http"
+	"github.com/gin-gonic/gin"
+)
+
+type Values[T any] = []T
+type Fields[T any] struct {
+	X Values[T] ` + "`form:\"x\"`" + `
+}
+type Embedded[T any] struct{ Fields[T] }
+type Query[T any] struct{ Embedded[T] }
+
+type Resp struct {
+	OK bool ` + "`json:\"ok\"`" + `
+}
+
+func Register(r *gin.Engine) {
+`)
+			for i := 0; i < 16; i++ {
+				fmt.Fprintf(&src, "\tr.%s(\"/items-%d\", handle%d)\n", tc.method, i, i)
+			}
+			src.WriteString("}\n")
+			for i := 0; i < 16; i++ {
+				fmt.Fprintf(&src, `
+func handle%d(c *gin.Context) {
+	var q Query[string]
+	if err := c.%s(&q); err != nil {
+		return
+	}
+	c.JSON(http.StatusOK, Resp{OK: true})
+}
+`, i, tc.bindCall)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte(src.String()), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := os.CreateTemp(t.TempDir(), "facts-*.json")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer out.Close()
+			if err := run(dir, packageScopes{compact: true}, out); err != nil {
+				t.Fatalf("run(%s): %v", tc.name, err)
+			}
+			raw, err := os.ReadFile(out.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc facts.GoFacts
+			if err := json.Unmarshal(raw, &doc); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if len(doc.Routes) != 16 {
+				t.Fatalf("expected 16 routes, got %d", len(doc.Routes))
+			}
+		})
 	}
 }

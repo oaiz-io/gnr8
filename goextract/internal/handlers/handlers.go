@@ -66,15 +66,24 @@ type CodeFacts struct {
 	Description            string
 }
 
+// assignedLocalsCell lazily caches the immutable local-assignment summary for a
+// single handler/helper function body so provenance checks do not re-walk the
+// body on every query or binding lookup.
+type assignedLocalsCell struct {
+	computed bool
+	locals   *assignedLocals
+}
+
 // handlerDecl bundles a handler FuncDecl with its owning package's type info and
 // the shared FileSet, so the analyzer can resolve types and positions. pkgPath is
 // the owning package's import path, used to disambiguate same-named handlers
 // across packages (WR-02).
 type handlerDecl struct {
-	decl    *ast.FuncDecl
-	info    *gotypes.Info
-	fset    *token.FileSet
-	pkgPath string
+	decl       *ast.FuncDecl
+	info       *gotypes.Info
+	fset       *token.FileSet
+	pkgPath    string
+	localsCell *assignedLocalsCell
 }
 
 // identityKey is the fully-qualified, position-stable identity of a handler decl
@@ -134,6 +143,9 @@ type Analyzer struct {
 	collisions    []handlerCollision
 	// fieldDocs maps a struct field name's position to that field's own doc comment.
 	fieldDocs map[token.Pos]string
+	// enumConstsByPkg lazily indexes package string constants once per package
+	// instead of rescanning scope.Names() for every named parameter type.
+	enumConstsByPkg map[*gotypes.Package]map[*gotypes.TypeName][]*gotypes.Const
 }
 
 type handlerCollision struct {
@@ -291,14 +303,16 @@ type contextTraversal struct {
 // module-relative format. Duplicate-name collisions are retained so callers can
 // report only the ones that recognized routes actually reference (WR-02).
 func NewAnalyzer(res *load.Result, module string, diags *diag.Accumulator) *Analyzer {
-	idx, collisions := buildIndex(res)
+	cells := map[*ast.BlockStmt]*assignedLocalsCell{}
+	idx, collisions := buildIndex(res, cells)
 	return &Analyzer{
-		idx:           idx,
-		declsByObject: buildDeclObjectIndex(res, module),
-		modulePrefix:  module,
-		ginVersion:    loadedPackageModuleVersion(res, routes.GinPkgPath),
-		collisions:    collisions,
-		fieldDocs:     buildFieldDocIndex(res),
+		idx:             idx,
+		declsByObject:   buildDeclObjectIndex(res, module, cells),
+		modulePrefix:    module,
+		ginVersion:      loadedPackageModuleVersion(res, routes.GinPkgPath),
+		collisions:      collisions,
+		fieldDocs:       buildFieldDocIndex(res),
+		enumConstsByPkg: map[*gotypes.Package]map[*gotypes.TypeName][]*gotypes.Const{},
 	}
 }
 
@@ -406,7 +420,7 @@ func (a *Analyzer) ReportRouteHandlerCollisions(recognized []routes.Route, diags
 // fully-qualified identity (package path, then receiver + file:line position), and
 // the collision is surfaced as a diagnostic so it is never silent (WR-02).
 func BuildIndex(res *load.Result, diags *diag.Accumulator) Index {
-	idx, collisions := buildIndex(res)
+	idx, collisions := buildIndex(res, map[*ast.BlockStmt]*assignedLocalsCell{})
 	if diags != nil {
 		for _, collision := range collisions {
 			diags.SourceHandlerAmbiguous(collision.name, collision.message, collision.file, collision.line)
@@ -415,7 +429,19 @@ func BuildIndex(res *load.Result, diags *diag.Accumulator) Index {
 	return idx
 }
 
-func buildIndex(res *load.Result) (Index, []handlerCollision) {
+func localsCellFor(cells map[*ast.BlockStmt]*assignedLocalsCell, body *ast.BlockStmt) *assignedLocalsCell {
+	if body == nil {
+		return nil
+	}
+	cell, ok := cells[body]
+	if !ok {
+		cell = &assignedLocalsCell{}
+		cells[body] = cell
+	}
+	return cell
+}
+
+func buildIndex(res *load.Result, cells map[*ast.BlockStmt]*assignedLocalsCell) (Index, []handlerCollision) {
 	idx := make(Index)
 	var collisions []handlerCollision
 	for _, pkg := range res.Packages {
@@ -428,7 +454,13 @@ func buildIndex(res *load.Result) (Index, []handlerCollision) {
 				if !ok || fn.Name == nil {
 					continue
 				}
-				cand := handlerDecl{decl: fn, info: pkg.TypesInfo, fset: res.Fset, pkgPath: pkg.PkgPath}
+				cand := handlerDecl{
+					decl:       fn,
+					info:       pkg.TypesInfo,
+					fset:       res.Fset,
+					pkgPath:    pkg.PkgPath,
+					localsCell: localsCellFor(cells, fn.Body),
+				}
 				existing, dup := idx[fn.Name.Name]
 				if !dup {
 					idx[fn.Name.Name] = cand
@@ -457,7 +489,7 @@ func buildIndex(res *load.Result) (Index, []handlerCollision) {
 	return idx, collisions
 }
 
-func buildDeclObjectIndex(res *load.Result, module string) map[string]handlerDecl {
+func buildDeclObjectIndex(res *load.Result, module string, cells map[*ast.BlockStmt]*assignedLocalsCell) map[string]handlerDecl {
 	out := make(map[string]handlerDecl)
 	if res == nil {
 		return out
@@ -472,7 +504,13 @@ func buildDeclObjectIndex(res *load.Result, module string) map[string]handlerDec
 				if !ok || fn.Name == nil {
 					continue
 				}
-				decl := handlerDecl{decl: fn, info: pkg.TypesInfo, fset: res.Fset, pkgPath: pkg.PkgPath}
+				decl := handlerDecl{
+					decl:       fn,
+					info:       pkg.TypesInfo,
+					fset:       res.Fset,
+					pkgPath:    pkg.PkgPath,
+					localsCell: localsCellFor(cells, fn.Body),
+				}
 				key := ""
 				if obj, ok := pkg.TypesInfo.Defs[fn.Name].(*gotypes.Func); ok {
 					key = routes.FuncObjectKey(obj)
@@ -5693,15 +5731,20 @@ type valueProvenance struct {
 }
 
 func (p valueProvenance) proves(frame helperFrame, expr ast.Expr) bool {
-	return p.provesWith(frame, expr, nil)
+	return p.provesWith(frame, expr, nil, nil)
 }
 
-// provesWith carries the function's assignment map once it has been built, so an
-// alias chain resolves without rebuilding it at every hop. locals stays nil until an
-// identifier actually needs it.
-func (p valueProvenance) provesWith(frame helperFrame, expr ast.Expr, locals *assignedLocals) bool {
+// provesWith carries the function's immutable assignment map once resolved, so an
+// alias chain resolves without rebuilding it at every hop. visiting is allocated
+// lazily only when an alias chain recurses through local assignments.
+func (p valueProvenance) provesWith(
+	frame helperFrame,
+	expr ast.Expr,
+	locals *assignedLocals,
+	visiting map[gotypes.Object]bool,
+) bool {
 	if paren, ok := expr.(*ast.ParenExpr); ok {
-		return p.provesWith(frame, paren.X, locals)
+		return p.provesWith(frame, paren.X, locals, visiting)
 	}
 	ident, ok := expr.(*ast.Ident)
 	if !ok {
@@ -5728,7 +5771,7 @@ func (p valueProvenance) provesWith(frame helperFrame, expr ast.Expr, locals *as
 		}
 		initiallyProven = true
 	}
-	return p.provesAssignedValue(frame, object, locals, initiallyProven)
+	return p.provesAssignedValue(frame, object, locals, visiting, initiallyProven)
 }
 
 // provesAssignedValue reports whether object provably holds the value: its initial
@@ -5744,42 +5787,56 @@ func (p valueProvenance) provesAssignedValue(
 	frame helperFrame,
 	object gotypes.Object,
 	locals *assignedLocals,
+	visiting map[gotypes.Object]bool,
 	initiallyProven bool,
 ) bool {
 	values := locals.values[object]
-	if locals.rebound[object] || (!initiallyProven && len(values) == 0) || locals.visiting[object] {
+	if locals.rebound[object] || (!initiallyProven && len(values) == 0) || visiting[object] {
 		return false
 	}
-	locals.visiting[object] = true
-	defer delete(locals.visiting, object)
+	if len(values) == 0 {
+		return true
+	}
+	if visiting == nil {
+		visiting = make(map[gotypes.Object]bool, 4)
+	}
+	visiting[object] = true
+	defer delete(visiting, object)
 	for _, value := range values {
-		if !p.provesWith(frame, value, locals) {
+		if !p.provesWith(frame, value, locals, visiting) {
 			return false
 		}
 	}
 	return true
 }
 
-// assignedLocals is one function's assignment map, read for whichever value is being
-// proved. values holds paired assignments and declaration initializers for locals or
-// parameters; rebound marks an assignment this analysis cannot pair with a value
-// (`w, err := f()`, a range assignment, an increment/decrement, or an address
-// escape), which can never prove anything. visiting is the chain currently being
-// resolved, so an alias that reads from itself terminates instead of vouching for
-// itself.
+// assignedLocals is one function's immutable assignment map, read for whichever
+// value is being proved. values holds paired assignments and declaration
+// initializers for locals or parameters; rebound marks an assignment this analysis
+// cannot pair with a value (`w, err := f()`, a range assignment, an
+// increment/decrement, or an address escape), which can never prove anything.
 type assignedLocals struct {
-	values   map[gotypes.Object][]ast.Expr
-	rebound  map[gotypes.Object]bool
-	visiting map[gotypes.Object]bool
+	values  map[gotypes.Object][]ast.Expr
+	rebound map[gotypes.Object]bool
 }
 
 func assignedLocalsOf(frame helperFrame) *assignedLocals {
-	locals := &assignedLocals{
-		values:   map[gotypes.Object][]ast.Expr{},
-		rebound:  map[gotypes.Object]bool{},
-		visiting: map[gotypes.Object]bool{},
+	if cell := frame.decl.localsCell; cell != nil {
+		if !cell.computed {
+			cell.locals = computeAssignedLocals(frame.decl)
+			cell.computed = true
+		}
+		return cell.locals
 	}
-	if frame.decl.decl == nil || frame.decl.decl.Body == nil || frame.decl.info == nil {
+	return computeAssignedLocals(frame.decl)
+}
+
+func computeAssignedLocals(decl handlerDecl) *assignedLocals {
+	locals := &assignedLocals{
+		values:  map[gotypes.Object][]ast.Expr{},
+		rebound: map[gotypes.Object]bool{},
+	}
+	if decl.decl == nil || decl.decl.Body == nil || decl.info == nil {
 		return locals
 	}
 	record := func(target ast.Expr, value ast.Expr, resolved bool) {
@@ -5794,7 +5851,7 @@ func assignedLocalsOf(frame helperFrame) *assignedLocals {
 		if !ok || ident.Name == "_" {
 			return
 		}
-		object := frame.decl.info.ObjectOf(ident)
+		object := decl.info.ObjectOf(ident)
 		if object == nil {
 			return
 		}
@@ -5804,7 +5861,7 @@ func assignedLocalsOf(frame helperFrame) *assignedLocals {
 		}
 		locals.values[object] = append(locals.values[object], value)
 	}
-	ast.Inspect(frame.decl.decl.Body, func(node ast.Node) bool {
+	ast.Inspect(decl.decl.Body, func(node ast.Node) bool {
 		switch statement := node.(type) {
 		case *ast.AssignStmt:
 			paired := len(statement.Lhs) == len(statement.Rhs)
@@ -7950,7 +8007,7 @@ func (a *Analyzer) parameterType(t gotypes.Type, tag reflect.StructTag) (facts.T
 				return facts.PrimitiveType(facts.BytesPrim()), true
 			}
 			if _, basic := gotypes.Unalias(value.Underlying()).(*gotypes.Basic); basic {
-				if members := namedStringEnumMembers(value); len(members) > 0 {
+				if members := a.namedStringEnumMembers(value); len(members) > 0 {
 					return facts.EnumType(members), true
 				}
 				return a.parameterType(value.Underlying(), tag)
@@ -7991,7 +8048,33 @@ func (a *Analyzer) parameterType(t gotypes.Type, tag reflect.StructTag) (facts.T
 	return facts.Type{}, false
 }
 
-func namedStringEnumMembers(named *gotypes.Named) []string {
+func (a *Analyzer) packageStringEnumConsts(pkg *gotypes.Package) map[*gotypes.TypeName][]*gotypes.Const {
+	if indexed, ok := a.enumConstsByPkg[pkg]; ok {
+		return indexed
+	}
+
+	indexed := map[*gotypes.TypeName][]*gotypes.Const{}
+	scope := pkg.Scope()
+	for _, name := range scope.Names() {
+		constantObject, ok := scope.Lookup(name).(*gotypes.Const)
+		if !ok || constantObject.Val() == nil || constantObject.Val().Kind() != constant.String {
+			continue
+		}
+		namedType, ok := gotypes.Unalias(constantObject.Type()).(*gotypes.Named)
+		if !ok || namedType.Obj() == nil {
+			continue
+		}
+		indexed[namedType.Obj()] = append(indexed[namedType.Obj()], constantObject)
+	}
+
+	if a.enumConstsByPkg == nil {
+		a.enumConstsByPkg = map[*gotypes.Package]map[*gotypes.TypeName][]*gotypes.Const{}
+	}
+	a.enumConstsByPkg[pkg] = indexed
+	return indexed
+}
+
+func (a *Analyzer) namedStringEnumMembers(named *gotypes.Named) []string {
 	if named == nil || named.Obj() == nil || named.Obj().Pkg() == nil {
 		return nil
 	}
@@ -7999,10 +8082,13 @@ func namedStringEnumMembers(named *gotypes.Named) []string {
 	if !ok || basic.Kind() != gotypes.String {
 		return nil
 	}
-	out := []string{}
-	for _, name := range named.Obj().Pkg().Scope().Names() {
-		constantObject, ok := named.Obj().Pkg().Scope().Lookup(name).(*gotypes.Const)
-		if !ok || !gotypes.Identical(constantObject.Type(), named) || constantObject.Val() == nil || constantObject.Val().Kind() != constant.String {
+	consts := a.packageStringEnumConsts(named.Obj().Pkg())[named.Obj()]
+	if len(consts) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(consts))
+	for _, constantObject := range consts {
+		if !gotypes.Identical(constantObject.Type(), named) {
 			continue
 		}
 		out = append(out, constant.StringVal(constantObject.Val()))

@@ -450,6 +450,11 @@ func (a *Accumulator) WarnCode(code, category, message, file string, line uint32
 	})
 }
 
+// Append copies pre-collected diagnostics into this accumulator.
+func (a *Accumulator) Append(items []facts.DiagnosticFact) {
+	a.items = append(a.items, items...)
+}
+
 // Items returns the accumulated diagnostics. The caller (facts.Marshal) sorts
 // them into a stable order before emitting.
 func (a *Accumulator) Items() []facts.DiagnosticFact {

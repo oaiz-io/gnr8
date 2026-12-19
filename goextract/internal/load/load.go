@@ -8,6 +8,8 @@
 package load
 
 import (
+	"go/ast"
+	"go/parser"
 	"go/token"
 
 	"golang.org/x/tools/go/packages"
@@ -95,6 +97,17 @@ func Load(targetDir string, patterns ...string) (*Result, error) {
 		Mode:  loadMode,
 		Tests: false,
 		Fset:  fset,
+		// go/types resolves every identifier itself; skipping go/parser's redundant
+		// AST-level object resolution avoids building ast.File.Scope/Ident.Obj
+		// tables that neither go/types nor goextract reads.
+		ParseFile: func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
+			return parser.ParseFile(
+				fset,
+				filename,
+				src,
+				parser.AllErrors|parser.ParseComments|parser.SkipObjectResolution,
+			)
+		},
 	}
 
 	if len(patterns) == 0 {
