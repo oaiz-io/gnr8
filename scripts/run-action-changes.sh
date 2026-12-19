@@ -57,13 +57,15 @@ report() {
   return "$status"
 }
 
-workspace_root="$(pwd -P)"
+workspace_root="$(pwd -P && printf x)"
+workspace_root="${workspace_root%$'\nx'}"
 
 if [[ ! -d "$RUNNER_TEMP" ]]; then
   echo "gnr8 action: RUNNER_TEMP '$RUNNER_TEMP' does not exist" >&2
   exit 2
 fi
-RUNNER_TEMP="$(cd -P -- "$RUNNER_TEMP" && pwd -P)"
+RUNNER_TEMP="$(cd -P -- "$RUNNER_TEMP" && pwd -P && printf x)"
+RUNNER_TEMP="${RUNNER_TEMP%$'\nx'}"
 
 if [[ "$GNR8_BIN" != */* ]]; then
   resolved_gnr8="$(type -P "$GNR8_BIN" || true)"
@@ -84,10 +86,11 @@ if [[ "$GNR8_BIN" != /* ]]; then
     gnr8_bin_dir="."
     gnr8_bin_name="$GNR8_BIN"
   fi
-  if ! gnr8_bin_dir="$(cd -P -- "$gnr8_bin_dir" && pwd -P)"; then
+  if ! gnr8_bin_dir="$(cd -P -- "$gnr8_bin_dir" && pwd -P && printf x)"; then
     echo "gnr8 action: GNR8_BIN directory is inaccessible for '$GNR8_BIN'" >&2
     exit 2
   fi
+  gnr8_bin_dir="${gnr8_bin_dir%$'\nx'}"
   GNR8_BIN="$gnr8_bin_dir/$gnr8_bin_name"
 fi
 if [[ ! -f "$GNR8_BIN" || ! -x "$GNR8_BIN" ]]; then
@@ -154,7 +157,8 @@ if [[ "$annotate" == true ]] && ! command -v python3 >/dev/null 2>&1; then
   echo 'gnr8 action: annotate-api-changes requires python3; install python3 or set annotate-api-changes to "false"' >&2
   exit 2
 fi
-script_dir="$(cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+script_dir="$(cd -P -- "$(dirname "${BASH_SOURCE[0]}")" && pwd -P && printf x)"
+script_dir="${script_dir%$'\nx'}"
 
 # Probe once whether this CLI release supports `--markdown-output`. Remove the two-invocation
 # branch once the composite Action drops support for pre-0.27 `version: lock` binaries.
@@ -176,18 +180,15 @@ gating_count=0
 metadata_complete=true
 index=0
 for dir in "${dirs[@]}"; do
-  if ! phys_dir="$(cd -P -- "$dir" && pwd -P)"; then
+  if ! phys_dir="$(cd -P -- "$dir" && pwd -P && printf x)"; then
     echo "gnr8 action: working directory is inaccessible: '$dir'" >&2
     exit 2
   fi
-  if [[ "$dir" != /* ]]; then
-    if [[ "$phys_dir" == "$workspace_root" ]]; then
-      annotation_dir="."
-    elif [[ "$phys_dir" == "$workspace_root/"* ]]; then
-      annotation_dir="${phys_dir#"$workspace_root/"}"
-    else
-      annotation_dir="$phys_dir"
-    fi
+  phys_dir="${phys_dir%$'\nx'}"
+  if [[ "$phys_dir" == "$workspace_root" ]]; then
+    annotation_dir="."
+  elif [[ "$phys_dir" == "$workspace_root/"* ]]; then
+    annotation_dir="${phys_dir#"$workspace_root/"}"
   else
     annotation_dir="$phys_dir"
   fi
@@ -283,10 +284,10 @@ for dir in "${dirs[@]}"; do
   if [[ "$annotate" == true ]]; then
     annotation_status=0
     if [[ "$fail_on_breaking" == true ]]; then
-      python3 "$script_dir/emit-action-annotations.py" "$json" "$annotation_dir" "$artifact_name" \
+      python3 "$script_dir/emit-action-annotations.py" -- "$json" "$annotation_dir" "$artifact_name" \
         || annotation_status=$?
     else
-      python3 "$script_dir/emit-action-annotations.py" --advisory \
+      python3 "$script_dir/emit-action-annotations.py" --advisory -- \
         "$json" "$annotation_dir" "$artifact_name" || annotation_status=$?
     fi
     if [[ "$annotation_status" -ne 0 ]]; then

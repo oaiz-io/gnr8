@@ -567,6 +567,77 @@ grep -Fx 'gating=true' "$wd_out" >/dev/null
 grep -F 'file=wd-actual/proj/handlers/<books>.go,' "$tmp/wd-phys-stdout" >/dev/null
 assert_absent -F 'file=proj/handlers/' "$tmp/wd-phys-stdout"
 
+# Symlink targeting a directory with a trailing newline must not collapse onto a clean sibling,
+# leading-dash directories must annotate without argparse option errors, and workspace root `.`
+# must relativize to `.`.
+nl_real="$tmp/service"$'\n'
+mkdir -p "$nl_real" "$tmp/service" "$tmp/-api/project"
+(
+  cd "$nl_real"
+  git init -q
+  git config user.email test@example.com
+  git config user.name test
+  touch README.md
+  git add README.md
+  git commit -qm nl-real
+)
+(
+  cd "$tmp/-api/project"
+  git init -q
+  git config user.email test@example.com
+  git config user.name test
+  touch README.md
+  git add README.md
+  git commit -qm dash-proj
+)
+ln -s "$nl_real" "$tmp/nl-link"
+nl_out="$tmp/output-nl"
+nl_sum="$tmp/summary-nl"
+nl_log="$tmp/args-nl"
+: > "$nl_out"
+: > "$nl_sum"
+: > "$nl_log"
+(
+  cd "$tmp"
+  FAIL_PROJECT="$(cd -P -- "$tmp/service" && pwd -P)" GNR8_BIN="$fake" BASE_REF=HEAD \
+    WORKING_DIRECTORIES="nl-link" RUNNER_TEMP="rel-run/rt" \
+    GITHUB_OUTPUT="$nl_out" GITHUB_STEP_SUMMARY="$nl_sum" \
+    GITHUB_JOB=test FAKE_LOG="$nl_log" "$runner" > "$tmp/nl-stdout"
+)
+test "$(wc -l < "$nl_log")" -eq 1
+grep -Fx 'gating=true' "$nl_out" >/dev/null
+
+dash_out="$tmp/output-dash"
+dash_sum="$tmp/summary-dash"
+dash_log="$tmp/args-dash"
+: > "$dash_out"
+: > "$dash_sum"
+: > "$dash_log"
+(
+  cd "$tmp"
+  GNR8_BIN="$fake" BASE_REF=HEAD \
+    WORKING_DIRECTORIES="./-api/project" RUNNER_TEMP="rel-run/rt" \
+    GITHUB_OUTPUT="$dash_out" GITHUB_STEP_SUMMARY="$dash_sum" \
+    GITHUB_JOB=test FAKE_LOG="$dash_log" "$runner" > "$tmp/dash-stdout"
+)
+grep -F 'file=-api/project/handlers/<books>.go,' "$tmp/dash-stdout" >/dev/null
+assert_absent -F 'could not publish API change annotations' "$tmp/dash-stdout"
+
+dot_out="$tmp/output-dot"
+dot_sum="$tmp/summary-dot"
+dot_log="$tmp/args-dot"
+: > "$dot_out"
+: > "$dot_sum"
+: > "$dot_log"
+(
+  cd "$tmp/-api/project"
+  GNR8_BIN="$fake" BASE_REF=HEAD \
+    WORKING_DIRECTORIES="." RUNNER_TEMP="$tmp" \
+    GITHUB_OUTPUT="$dot_out" GITHUB_STEP_SUMMARY="$dot_sum" \
+    GITHUB_JOB=test FAKE_LOG="$dot_log" "$runner" > "$tmp/dot-stdout"
+)
+grep -F '::error file=handlers/<books>.go,' "$tmp/dot-stdout" >/dev/null
+
 dir_bin_status=0
 GNR8_BIN="$tmp/rel-bin" BASE_REF=HEAD \
   WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="$tmp" \
@@ -596,4 +667,4 @@ GNR8_BIN="$fake_empty" BASE_REF=HEAD FAIL_ON_BREAKING=false \
 test "$empty_status" -eq 2
 grep -F 'produced an empty JSON report' "$tmp/empty-stderr" >/dev/null
 
-echo "action changes tests: OK (21 cases)"
+echo "action changes tests: OK (24 cases)"

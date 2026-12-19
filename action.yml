@@ -362,10 +362,11 @@ runs:
             bin_dir="."
             bin_name="$bin"
           fi
-          if ! bin_dir="$(cd -P -- "$bin_dir" && pwd -P)"; then
+          if ! bin_dir="$(cd -P -- "$bin_dir" && pwd -P && printf x)"; then
             echo "gnr8 action: binary directory is inaccessible: $bin" >&2
             exit 2
           fi
+          bin_dir="${bin_dir%$'\nx'}"
           bin="$bin_dir/$bin_name"
         fi
 

@@ -1198,4 +1198,57 @@ fn assert_combined_and_graph_only_changes(
         "{}",
         combined(&collided)
     );
+    #[cfg(unix)]
+    assert_stdio_conflict_rejected(root, &out_dir);
+}
+
+#[cfg(unix)]
+fn assert_stdio_conflict_rejected(root: &std::path::Path, out_dir: &std::path::Path) {
+    let stdout_log = out_dir.join("stdout-collision.log");
+    let stdout_file = std::fs::File::create(&stdout_log).unwrap();
+    let stdout_collision = Command::new(env!("CARGO_BIN_EXE_gnr8"))
+        .current_dir(root)
+        .args([
+            "--json",
+            "changes",
+            "--base",
+            "HEAD",
+            "--markdown-output",
+            stdout_log.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::from(stdout_file))
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout_collision.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&stdout_collision.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&stdout_collision.stderr).contains("same regular file as stdout"),
+        "{}",
+        String::from_utf8_lossy(&stdout_collision.stderr)
+    );
+
+    let stderr_log = out_dir.join("stderr-collision.log");
+    let stderr_file = std::fs::File::create(&stderr_log).unwrap();
+    let stderr_collision = Command::new(env!("CARGO_BIN_EXE_gnr8"))
+        .current_dir(root)
+        .args([
+            "changes",
+            "--base",
+            "HEAD",
+            "--json-output",
+            stderr_log.to_str().unwrap(),
+        ])
+        .stderr(std::process::Stdio::from(stderr_file))
+        .output()
+        .unwrap();
+    assert_eq!(stderr_collision.status.code(), Some(2));
+    let stderr_text = std::fs::read_to_string(&stderr_log).unwrap();
+    assert!(
+        stderr_text.contains("same regular file as stderr"),
+        "{stderr_text}"
+    );
 }

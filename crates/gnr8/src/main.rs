@@ -488,32 +488,41 @@ fn check_distinct_resolved_destinations(
 }
 
 #[cfg(unix)]
-fn check_distinct_from_stdout_with(
+fn check_distinct_from_stdio_with(
     raw: &Path,
     label: &str,
     dest: &ResolvedDestination,
     stdout_meta: Option<&std::fs::Metadata>,
+    stderr_meta: Option<&std::fs::Metadata>,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    if dest.stream() == Some(DirectStream::Stdout) {
+    if matches!(
+        dest.stream(),
+        Some(DirectStream::Stdout | DirectStream::Stderr)
+    ) {
         return Ok(());
     }
-    let Some(out_meta) = stdout_meta.filter(|meta| meta.file_type().is_file()) else {
+    let Ok(dest_meta) = std::fs::metadata(dest.path()) else {
         return Ok(());
     };
-    if let Ok(dest_meta) = std::fs::metadata(dest.path()) {
-        if dest_meta.dev() == out_meta.dev() && dest_meta.ino() == out_meta.ino() {
-            bail!(
-                "{label} ({}) resolves to the same regular file as stdout; pass a distinct path \
-                 or use /dev/stdout",
-                raw.display()
-            );
+    for (stream_name, hint, stdio_meta) in [
+        ("stdout", "/dev/stdout", stdout_meta),
+        ("stderr", "/dev/stderr", stderr_meta),
+    ] {
+        if let Some(meta) = stdio_meta.filter(|m| m.file_type().is_file()) {
+            if dest_meta.dev() == meta.dev() && dest_meta.ino() == meta.ino() {
+                bail!(
+                    "{label} ({}) resolves to the same regular file as {stream_name}; pass a \
+                     distinct path or use {hint}",
+                    raw.display()
+                );
+            }
         }
     }
     Ok(())
 }
 
-fn check_distinct_from_stdout(raw: &Path, label: &str, dest: &ResolvedDestination) -> Result<()> {
+fn check_distinct_from_stdio(raw: &Path, label: &str, dest: &ResolvedDestination) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
@@ -522,7 +531,12 @@ fn check_distinct_from_stdout(raw: &Path, label: &str, dest: &ResolvedDestinatio
             .try_clone_to_owned()
             .ok()
             .and_then(|fd| std::fs::File::from(fd).metadata().ok());
-        check_distinct_from_stdout_with(raw, label, dest, stdout_meta.as_ref())
+        let stderr_meta = std::io::stderr()
+            .as_fd()
+            .try_clone_to_owned()
+            .ok()
+            .and_then(|fd| std::fs::File::from(fd).metadata().ok());
+        check_distinct_from_stdio_with(raw, label, dest, stdout_meta.as_ref(), stderr_meta.as_ref())
     }
     #[cfg(not(unix))]
     {
@@ -543,10 +557,10 @@ fn check_distinct_report_outputs(
         .map(|path| resolve_report_destination(path, "--json-output", cwd))
         .transpose()?;
     if let (Some(md_raw), Some(md_res)) = (markdown_output, md_resolved.as_ref()) {
-        check_distinct_from_stdout(md_raw, "--markdown-output", md_res)?;
+        check_distinct_from_stdio(md_raw, "--markdown-output", md_res)?;
     }
     if let (Some(js_raw), Some(js_res)) = (json_output, js_resolved.as_ref()) {
-        check_distinct_from_stdout(js_raw, "--json-output", js_res)?;
+        check_distinct_from_stdio(js_raw, "--json-output", js_res)?;
     }
     if let (Some(md_raw), Some(md_res), Some(js_raw), Some(js_res)) = (
         markdown_output,
@@ -952,7 +966,7 @@ fn write_report_files(reports: &[(&Path, &str, &str)], cwd: &Path) -> Result<()>
         Vec::with_capacity(reports.len());
     for &(raw_path, label, contents) in reports {
         let dest = resolve_report_destination(raw_path, label, cwd)?;
-        check_distinct_from_stdout(raw_path, label, &dest)?;
+        check_distinct_from_stdio(raw_path, label, &dest)?;
         resolved_reports.push((raw_path, label, contents, dest));
     }
     if let [first, second] = resolved_reports.as_slice() {
@@ -4089,26 +4103,40 @@ ModuleNotFoundError: No module named 'pydantic'"
                 "keep-sibling"
             );
 
-            // Non-mutating stdout-conflict check must reject any non-`/dev/stdout` destination
-            // (regular file or secondary fd alias) that resolves to the same regular file as
-            // stdout, while permitting explicit `DirectStream::Stdout` and distinct files.
+            // Non-mutating stdio-conflict check must reject any non-stdout/stderr destination
+            // (regular file or secondary fd alias) resolving to the same regular file as stdout or
+            // stderr, while permitting explicit `DirectStream::{Stdout,Stderr}` and non-regular
+            // pipe destinations.
             {
-                let dual_path = root.join("dual-stdout-conflict.log");
+                let dual_path = root.join("dual-stdio-conflict.log");
                 std::fs::write(&dual_path, "prior\n").unwrap();
                 let dual_meta = std::fs::metadata(&dual_path).unwrap();
                 let regular_dest = super::ResolvedDestination::Regular(dual_path.clone());
-                let regular_err = super::check_distinct_from_stdout_with(
+
+                let out_err = super::check_distinct_from_stdio_with(
                     dual_path.as_path(),
                     "--markdown-output",
                     &regular_dest,
                     Some(&dual_meta),
+                    None,
                 )
                 .expect_err("regular file matching stdout must be rejected");
                 assert!(
-                    regular_err
-                        .to_string()
-                        .contains("same regular file as stdout"),
-                    "{regular_err:#}"
+                    out_err.to_string().contains("same regular file as stdout"),
+                    "{out_err:#}"
+                );
+
+                let err_err = super::check_distinct_from_stdio_with(
+                    dual_path.as_path(),
+                    "--json-output",
+                    &regular_dest,
+                    None,
+                    Some(&dual_meta),
+                )
+                .expect_err("regular file matching stderr must be rejected");
+                assert!(
+                    err_err.to_string().contains("same regular file as stderr"),
+                    "{err_err:#}"
                 );
 
                 let fd_file = std::fs::OpenOptions::new()
@@ -4120,30 +4148,87 @@ ModuleNotFoundError: No module named 'pydantic'"
                     path: fd_alias_path.clone(),
                     stream: super::DirectStream::PathAppend,
                 };
-                let fd_err = super::check_distinct_from_stdout_with(
+                let fd_out_err = super::check_distinct_from_stdio_with(
                     fd_alias_path.as_path(),
                     "--markdown-output",
                     &fd_dest,
                     Some(&dual_meta),
+                    None,
                 )
                 .expect_err("non-stdout fd alias targeting stdout's regular file must be rejected");
                 assert!(
-                    fd_err.to_string().contains("same regular file as stdout"),
-                    "{fd_err:#}"
+                    fd_out_err
+                        .to_string()
+                        .contains("same regular file as stdout"),
+                    "{fd_out_err:#}"
+                );
+                let fd_err_err = super::check_distinct_from_stdio_with(
+                    fd_alias_path.as_path(),
+                    "--json-output",
+                    &fd_dest,
+                    None,
+                    Some(&dual_meta),
+                )
+                .expect_err("non-stderr fd alias targeting stderr's regular file must be rejected");
+                assert!(
+                    fd_err_err
+                        .to_string()
+                        .contains("same regular file as stderr"),
+                    "{fd_err_err:#}"
                 );
                 drop(fd_file);
 
+                // Point `path` directly at `dual_path` so these assertions non-vacuously pin the
+                // `DirectStream::{Stdout,Stderr}` exemption even when `(dev, ino)` match.
                 let explicit_stdout = super::ResolvedDestination::Direct {
-                    path: PathBuf::from("/dev/stdout"),
+                    path: dual_path.clone(),
                     stream: super::DirectStream::Stdout,
                 };
-                super::check_distinct_from_stdout_with(
+                super::check_distinct_from_stdio_with(
                     std::path::Path::new("/dev/stdout"),
                     "--markdown-output",
                     &explicit_stdout,
                     Some(&dual_meta),
+                    Some(&dual_meta),
                 )
-                .expect("explicit /dev/stdout must remain allowed");
+                .expect("explicit /dev/stdout must remain allowed even under 2>&1");
+
+                let explicit_stderr = super::ResolvedDestination::Direct {
+                    path: dual_path,
+                    stream: super::DirectStream::Stderr,
+                };
+                super::check_distinct_from_stdio_with(
+                    std::path::Path::new("/dev/stderr"),
+                    "--markdown-output",
+                    &explicit_stderr,
+                    Some(&dual_meta),
+                    Some(&dual_meta),
+                )
+                .expect("explicit /dev/stderr must remain allowed even under 2>&1");
+
+                // Non-regular pipes (`!is_file()`) must remain allowed even with matching `(dev, ino)`.
+                let mut pipe_child = Command::new("cat")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .expect("spawn cat for pipe metadata test");
+                let pipe_in = pipe_child.stdin.take().expect("piped stdin");
+                let pipe_fd_path = PathBuf::from(format!("/proc/self/fd/{}", pipe_in.as_raw_fd()));
+                let pipe_meta = std::fs::metadata(&pipe_fd_path).unwrap();
+                let pipe_dest = super::ResolvedDestination::Direct {
+                    path: pipe_fd_path.clone(),
+                    stream: super::DirectStream::PathAppend,
+                };
+                super::check_distinct_from_stdio_with(
+                    pipe_fd_path.as_path(),
+                    "--markdown-output",
+                    &pipe_dest,
+                    Some(&pipe_meta),
+                    Some(&pipe_meta),
+                )
+                .expect("pipe-backed secondary fd matching pipe stdio must remain allowed");
+                drop(pipe_in);
+                let _ = pipe_child.wait();
             }
 
             // `classify_fd_alias` recognizes foreign PIDs, `/task/<tid>/`, and embedded `/./`.
