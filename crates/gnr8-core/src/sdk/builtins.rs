@@ -3532,7 +3532,7 @@ fn generate_gosdk(
     // The SDK bundle, the contract test and the generated CLI are three `gofmt` runs of ONE
     // generation. They share one formatter so the record this target writes back is everything
     // the target used, not whichever of the three happened to finish last.
-    let mut formatter = crate::gosdk::Formatter::open(Some(&cache_dir(cx)), store)?;
+    let mut formatter = crate::gosdk::Formatter::open_for_project(&cx.project_root, store)?;
     let files = crate::gosdk::generate_files_with_layout(
         ir,
         &model.package,

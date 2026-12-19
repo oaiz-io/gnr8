@@ -179,7 +179,7 @@ default:
 | `GNR8_CACHE_STORE` | Effect |
 |---|---|
 | unset | share through the platform cache directory |
-| an absolute path | share through that directory |
+| an absolute path | share through that directory (must be a real non-symlinked directory with no `..` segments; a symlinked store root is treated as a miss) |
 | `off`, `disabled`, `none` | do not share; each checkout uses only its own `.gnr8/cache` |
 | anything else | not a location gnr8 can resolve, so sharing is off for that run |
 
@@ -247,16 +247,20 @@ an `include` (which is why an `include` is treated as unprovable rather than fol
 what they have always been — the invoking user's own environment, at the same trust level as the
 store itself.
 
-**Failure is a miss.** A store that does not exist, cannot be created, is full, or holds an entry this
-gnr8 cannot read never fails a run — it costs the time the answer would have saved. Deleting the whole
-directory is always safe.
+**Failure is a miss.** A store that does not exist, cannot be created, is full, traverses a symlink
+(at the store root, a namespace or shard directory, or an entry file) or `..` segment, or holds an
+entry this gnr8 cannot read never fails a run — it costs the time the answer would have saved.
+Deleting the whole directory is always safe.
 
-**Growth.** Nothing evicts entries. The store is content-addressed, so it grows only with distinct
-inputs — one worker binary per distinct `.gnr8/` fingerprint, one graph per distinct source key — and
-a checkout's `.gnr8/target` remains far larger than everything the store keeps for it. Delete the
-directory whenever it is bigger than it is worth; the next run recomputes and republishes.
-`gnr8 --json doctor` reports the resolved location under `runtime.cache_store` (`null` when sharing
-is off).
+**Growth.** Built-in target emissions under `emission/` are bounded (256 MiB per entry) and pruned
+oldest-first whenever the namespace exceeds 16 entries or 512 MiB total (abandoned temporary files
+older than one hour are reclaimed during pruning). The remaining namespaces (`worker/`, `sources/`,
+`gofmt/`, and `blobs/`) are not evicted: because the store is content-addressed, they grow only with
+distinct inputs — one worker binary per distinct `.gnr8/` fingerprint, one graph per distinct source
+key, one `gofmt` record per distinct formatter + source set — and a checkout's `.gnr8/target`
+remains far larger than everything the store keeps for it. Delete the directory whenever it is
+bigger than it is worth; the next run recomputes and republishes. `gnr8 --json doctor` reports the
+resolved location under `runtime.cache_store` (`null` when sharing is off).
 
 **On CI.** A runner starts with an empty store, so a job publishes rather than restores and pays one
 file copy for it. The gnr8 action already caches each project's `.gnr8/cache` and `.gnr8/target`

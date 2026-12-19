@@ -208,10 +208,10 @@ impl Store {
         let Ok(root_dir) = self.ensure_root_dir() else {
             return;
         };
-        let Ok(ns_dir) = create_dir_nofollow_path(&root_dir, namespace.segments()) else {
+        let Ok(ns_dir) = create_dir_nofollow_path(&root_dir, namespace.segments(), true) else {
             return;
         };
-        let Ok(shard_dir) = create_dir_nofollow_path(&ns_dir, &[shard_str.as_str()]) else {
+        let Ok(shard_dir) = create_dir_nofollow_path(&ns_dir, &[shard_str.as_str()], true) else {
             return;
         };
         let entry_name = namespace.entry_file_name(key);
@@ -240,10 +240,10 @@ impl Store {
         let Ok(root_dir) = self.ensure_root_dir() else {
             return;
         };
-        let Ok(ns_dir) = create_dir_nofollow_path(&root_dir, namespace.segments()) else {
+        let Ok(ns_dir) = create_dir_nofollow_path(&root_dir, namespace.segments(), true) else {
             return;
         };
-        let Ok(shard_dir) = create_dir_nofollow_path(&ns_dir, &[shard_str.as_str()]) else {
+        let Ok(shard_dir) = create_dir_nofollow_path(&ns_dir, &[shard_str.as_str()], true) else {
             return;
         };
         let entry_name = namespace.entry_file_name(key);
@@ -302,7 +302,8 @@ impl Store {
         let Ok(root_dir) = self.ensure_root_dir() else {
             return;
         };
-        let Ok(shard_dir) = create_dir_nofollow_path(&root_dir, &["blobs", shard_str.as_str()])
+        let Ok(shard_dir) =
+            create_dir_nofollow_path(&root_dir, &["blobs", shard_str.as_str()], true)
         else {
             return;
         };
@@ -330,41 +331,12 @@ impl Store {
         }
     }
 
-    fn clean_root_path(&self) -> PathBuf {
-        self.root.components().collect()
-    }
-
     fn open_root_dir(&self) -> Option<Dir> {
-        let clean = self.clean_root_path();
-        let meta = std::fs::symlink_metadata(&clean).ok()?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-            return None;
-        }
-        Dir::open_ambient_dir(&clean, ambient_authority()).ok()
+        open_leaf_dir_nofollow(&self.root)
     }
 
     fn ensure_root_dir(&self) -> std::io::Result<Dir> {
-        let clean = self.clean_root_path();
-        match std::fs::symlink_metadata(&clean) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(std::io::Error::other(
-                        "store root is not a real non-symlinked directory",
-                    ));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                create_dir_all_private(&clean)?;
-                let meta = std::fs::symlink_metadata(&clean)?;
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(std::io::Error::other(
-                        "store root is not a real non-symlinked directory",
-                    ));
-                }
-            }
-            Err(err) => return Err(err),
-        }
-        Dir::open_ambient_dir(&clean, ambient_authority())
+        ensure_leaf_dir_nofollow(&self.root, true)
     }
 }
 
@@ -381,6 +353,107 @@ fn shard(key: &str) -> Option<String> {
     Some(key.get(..2)?.to_string())
 }
 
+fn clean_no_parent_dir(path: &Path) -> Option<PathBuf> {
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let clean: PathBuf = path.components().collect();
+    if clean.as_os_str().is_empty() {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Open `path` atomically without following a symlink on its final component, by opening its
+/// parent directory and invoking `open_dir_nofollow` on the leaf name.
+///
+/// Refuses paths containing `..` so parent traversal cannot bypass a symlinked component.
+fn open_leaf_dir_nofollow(path: &Path) -> Option<Dir> {
+    let clean = clean_no_parent_dir(path)?;
+    match (clean.parent(), clean.file_name()) {
+        (Some(parent), Some(leaf)) => {
+            let parent_handle = if parent.as_os_str().is_empty() {
+                Dir::open_ambient_dir(".", ambient_authority()).ok()?
+            } else {
+                Dir::open_ambient_dir(parent, ambient_authority()).ok()?
+            };
+            parent_handle.open_dir_nofollow(leaf).ok()
+        }
+        _ => Dir::open_ambient_dir(&clean, ambient_authority()).ok(),
+    }
+}
+
+/// Open or create `path` atomically without following a symlink on its final component.
+///
+/// Missing ancestor directories are created first (privately with `0700` on Unix when `private` is
+/// true), and the leaf directory is opened/created through its parent handle with `open_dir_nofollow`.
+fn ensure_leaf_dir_nofollow(path: &Path, private: bool) -> std::io::Result<Dir> {
+    let clean = clean_no_parent_dir(path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory path must not be empty or contain parent-directory traversal",
+        )
+    })?;
+    match (clean.parent(), clean.file_name()) {
+        (Some(parent), Some(leaf)) => {
+            let parent_handle = if parent.as_os_str().is_empty() {
+                Dir::open_ambient_dir(".", ambient_authority())?
+            } else {
+                match Dir::open_ambient_dir(parent, ambient_authority()) {
+                    Ok(dir) => dir,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        if private {
+                            create_dir_all_private(parent)?;
+                        } else {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        Dir::open_ambient_dir(parent, ambient_authority())?
+                    }
+                    Err(err) => return Err(err),
+                }
+            };
+            create_single_dir_nofollow(&parent_handle, leaf, private)
+        }
+        _ => Dir::open_ambient_dir(&clean, ambient_authority()),
+    }
+}
+
+fn create_single_dir_nofollow(
+    parent: &Dir,
+    leaf: &std::ffi::OsStr,
+    private: bool,
+) -> std::io::Result<Dir> {
+    match parent.open_dir_nofollow(leaf) {
+        Ok(dir) => Ok(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            let builder = {
+                use cap_std::fs::DirBuilderExt;
+                let mut builder = cap_std::fs::DirBuilder::new();
+                if private {
+                    builder.mode(0o700);
+                }
+                builder
+            };
+            #[cfg(not(unix))]
+            let builder = {
+                let _ = private;
+                cap_std::fs::DirBuilder::new()
+            };
+            match parent.create_dir_with(leaf, &builder) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err),
+            }
+            parent.open_dir_nofollow(leaf)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn open_dir_nofollow_path(root: &Dir, segments: &[&str]) -> Option<Dir> {
     let mut current = root.try_clone().ok()?;
     for segment in segments {
@@ -389,27 +462,10 @@ fn open_dir_nofollow_path(root: &Dir, segments: &[&str]) -> Option<Dir> {
     Some(current)
 }
 
-fn create_dir_nofollow_path(root: &Dir, segments: &[&str]) -> std::io::Result<Dir> {
+fn create_dir_nofollow_path(root: &Dir, segments: &[&str], private: bool) -> std::io::Result<Dir> {
     let mut current = root.try_clone()?;
     for segment in segments {
-        match current.open_dir_nofollow(segment) {
-            Ok(next) => current = next,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = cap_std::fs::DirBuilder::new();
-                #[cfg(unix)]
-                {
-                    use cap_std::fs::DirBuilderExt;
-                    builder.mode(0o700);
-                }
-                match current.create_dir_with(segment, &builder) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                    Err(err) => return Err(err),
-                }
-                current = current.open_dir_nofollow(segment)?;
-            }
-            Err(err) => return Err(err),
-        }
+        current = create_single_dir_nofollow(&current, std::ffi::OsStr::new(segment), private)?;
     }
     Ok(current)
 }
@@ -448,7 +504,11 @@ pub(crate) fn read_bounded_in_dir(dir: &Dir, name: &str, max_bytes: u64) -> Opti
         return None;
     }
     let limit = max_bytes.saturating_add(1);
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(meta.len())
+            .unwrap_or(0)
+            .min(64 * 1024 * 1024),
+    );
     file.take(limit).read_to_end(&mut bytes).ok()?;
     if u64::try_from(bytes.len()).is_ok_and(|len| len <= max_bytes) {
         Some(bytes)
@@ -470,15 +530,10 @@ pub(crate) fn read_bounded_under(
     read_bounded_in_dir(&leaf_dir, name, max_bytes)
 }
 
-/// Read a single file `name` directly inside `dir` (refusing if `dir` itself is a symlink),
-/// bounded to `max_bytes` with atomic no-follow / non-blocking open.
+/// Read a single file `name` directly inside `dir` (opened through its parent with
+/// `open_dir_nofollow`), bounded to `max_bytes` with atomic no-follow / non-blocking open.
 pub(crate) fn read_bounded_in_path(dir: &Path, name: &str, max_bytes: u64) -> Option<Vec<u8>> {
-    let clean: PathBuf = dir.components().collect();
-    let meta = std::fs::symlink_metadata(&clean).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return None;
-    }
-    let handle = Dir::open_ambient_dir(&clean, ambient_authority()).ok()?;
+    let handle = open_leaf_dir_nofollow(dir)?;
     read_bounded_in_dir(&handle, name, max_bytes)
 }
 
@@ -509,38 +564,18 @@ pub(crate) fn write_atomically_under(
     bytes: &[u8],
 ) -> std::io::Result<()> {
     let root_dir = Dir::open_ambient_dir(root, ambient_authority())?;
-    let leaf_dir = create_dir_nofollow_path(&root_dir, segments)?;
+    let leaf_dir = create_dir_nofollow_path(&root_dir, segments, false)?;
     write_atomically_in_dir(&leaf_dir, name, bytes)
 }
 
-/// Atomically write `bytes` to `dir/<name>`, creating `dir` if missing and refusing if `dir` is a
-/// symlink.
+/// Atomically write `bytes` to `dir/<name>`, opening/creating `dir` through its parent with
+/// `open_dir_nofollow` so a symlinked cache directory is never written through.
 pub(crate) fn write_atomically_in_path(
     dir: &Path,
     name: &str,
     bytes: &[u8],
 ) -> std::io::Result<()> {
-    let clean: PathBuf = dir.components().collect();
-    match std::fs::symlink_metadata(&clean) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(std::io::Error::other(
-                    "cache directory is not a real non-symlinked directory",
-                ));
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(&clean)?;
-            let meta = std::fs::symlink_metadata(&clean)?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(std::io::Error::other(
-                    "cache directory is not a real non-symlinked directory",
-                ));
-            }
-        }
-        Err(err) => return Err(err),
-    }
-    let handle = Dir::open_ambient_dir(&clean, ambient_authority())?;
+    let handle = ensure_leaf_dir_nofollow(dir, false)?;
     write_atomically_in_dir(&handle, name, bytes)
 }
 
@@ -693,7 +728,12 @@ fn prune_namespace(
         if shard_str == keep_shard && file_name == keep_name {
             continue;
         }
-        if shard_dir.remove_file(&file_name).is_ok() {
+        let removed = match shard_dir.remove_file(&file_name) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if removed {
             remaining_count = remaining_count.saturating_sub(1);
             total_bytes = total_bytes.saturating_sub(len);
         }
@@ -1232,6 +1272,33 @@ mod tests {
             None
         );
         assert_eq!(store.read(Namespace::EmissionMemo, &fifo_key), None);
+
+        // Case 4: Symlinked store root (both directly and via `sub/..`) must be refused.
+        let real_target = root.join("real-target");
+        std::fs::create_dir_all(real_target.join("sub")).unwrap();
+        let real_store = Store::at(&real_target);
+        let root_key = format!("ee{}", "8".repeat(62));
+        real_store.publish(Namespace::EmissionMemo, &root_key, b"inside-real");
+        let symlinked_root = root.join("store-link");
+        symlink(&real_target, &symlinked_root).unwrap();
+
+        for candidate in [symlinked_root.clone(), symlinked_root.join("sub/..")] {
+            let linked_store = Store::at(&candidate);
+            assert_eq!(linked_store.read(Namespace::EmissionMemo, &root_key), None);
+            assert_eq!(
+                linked_store.read_bounded(Namespace::EmissionMemo, &root_key, 1024),
+                None
+            );
+            linked_store.publish(Namespace::EmissionMemo, &root_key, b"overwrite");
+            linked_store.discard(Namespace::EmissionMemo, &root_key);
+        }
+        assert_eq!(
+            real_store
+                .read(Namespace::EmissionMemo, &root_key)
+                .as_deref(),
+            Some(b"inside-real".as_slice()),
+            "symlinked store root (directly or via `..`) must never be accessed"
+        );
 
         let _ = std::fs::remove_dir_all(root);
     }

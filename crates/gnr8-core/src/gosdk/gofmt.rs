@@ -25,6 +25,16 @@ use crate::sdk::bundle::{safe_frame_name, SdkFile};
 use crate::store::{Namespace, Store};
 use crate::CoreError;
 
+/// Where a [`Formatter`] reads and writes its local `gofmt.memo`.
+enum MemoLocation {
+    /// Under `<project_root>/.gnr8/cache/gofmt.memo`, traversed component-by-component with
+    /// no-follow opens matching `emission.memo`.
+    ProjectRoot(PathBuf),
+    /// Directly inside an explicit cache directory (opened through its parent with
+    /// `open_dir_nofollow`).
+    CacheDir(PathBuf),
+}
+
 /// The canonical formatter, held open across every `gofmt` run one target performs.
 ///
 /// A target does not format its Go once. `GoSdk` formats the SDK bundle, then the generated CLI,
@@ -43,7 +53,7 @@ use crate::CoreError;
 pub(crate) struct Formatter {
     identity: FormatterIdentity,
     /// Where the record lives, or `None` for a caller with no project to keep one in.
-    dir: Option<PathBuf>,
+    location: Option<MemoLocation>,
     /// The machine-global store, for the record a checkout that never had a `.gnr8/cache` needs.
     store: Option<Store>,
     /// The answers the record already held when this target started, plus any the store restored.
@@ -55,18 +65,46 @@ pub(crate) struct Formatter {
 }
 
 impl Formatter {
+    /// Resolve `gofmt` and read the project's `.gnr8/cache/gofmt.memo` via project-relative
+    /// no-follow directory traversal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::GoToolchainMissing`] when `gofmt` cannot be found or read.
+    pub(crate) fn open_for_project(
+        project_root: &Path,
+        store: Option<&Store>,
+    ) -> Result<Self, CoreError> {
+        Self::open_location(
+            Some(MemoLocation::ProjectRoot(project_root.to_path_buf())),
+            store,
+        )
+    }
+
     /// Resolve `gofmt` and read `dir`'s record.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::GoToolchainMissing`] when `gofmt` cannot be found or read.
     pub(crate) fn open(dir: Option<&Path>, store: Option<&Store>) -> Result<Self, CoreError> {
+        Self::open_location(
+            dir.map(|dir| MemoLocation::CacheDir(dir.to_path_buf())),
+            store,
+        )
+    }
+
+    fn open_location(
+        location: Option<MemoLocation>,
+        store: Option<&Store>,
+    ) -> Result<Self, CoreError> {
         let start = Instant::now();
         let identity = FormatterIdentity::resolve("gofmt")?;
-        let known = dir.map(|dir| Memo::load(dir, &identity).entries);
+        let known = location
+            .as_ref()
+            .map(|loc| Memo::load_location(loc, &identity).entries);
         Ok(Self {
             identity,
-            dir: dir.map(Path::to_path_buf),
+            location,
             store: store.cloned(),
             known: known.unwrap_or_default(),
             used: BTreeMap::new(),
@@ -205,8 +243,8 @@ impl Formatter {
     /// Write back exactly the answers this target used and return cumulative `gofmt` wall time.
     pub(crate) fn finish_timed(mut self) -> Duration {
         let start = Instant::now();
-        if let Some(dir) = &self.dir {
-            Memo::save(dir, &self.identity, &self.used);
+        if let Some(location) = &self.location {
+            Memo::save_location(location, &self.identity, &self.used);
         }
         self.elapsed += start.elapsed();
         self.elapsed
@@ -338,10 +376,29 @@ pub(crate) struct Memo {
     entries: BTreeMap<[u8; 32], String>,
 }
 
+/// Relative directory segments of the project-local `gofmt` cache directory.
+const LOCAL_CACHE_SEGMENTS: [&str; 2] = [crate::lifecycle::WORKSPACE_DIR, "cache"];
+
 impl Memo {
+    #[cfg(test)]
     fn load(dir: &Path, formatter: &FormatterIdentity) -> Self {
+        Self::load_location(&MemoLocation::CacheDir(dir.to_path_buf()), formatter)
+    }
+
+    fn load_location(location: &MemoLocation, formatter: &FormatterIdentity) -> Self {
+        let bytes = match location {
+            MemoLocation::ProjectRoot(root) => crate::store::read_bounded_under(
+                root,
+                &LOCAL_CACHE_SEGMENTS,
+                MEMO_FILE,
+                MAX_GOFMT_MEMO_BYTES,
+            ),
+            MemoLocation::CacheDir(dir) => {
+                crate::store::read_bounded_in_path(dir, MEMO_FILE, MAX_GOFMT_MEMO_BYTES)
+            }
+        };
         Self {
-            entries: crate::store::read_bounded_in_path(dir, MEMO_FILE, MAX_GOFMT_MEMO_BYTES)
+            entries: bytes
                 .and_then(|bytes| decode_memo(&bytes, formatter))
                 .unwrap_or_default(),
         }
@@ -349,11 +406,22 @@ impl Memo {
 
     /// Publish the answers this generation used. Failure is silent by design: a memo that cannot be
     /// written costs the next run some time and nothing else.
-    fn save(dir: &Path, formatter: &FormatterIdentity, entries: &BTreeMap<[u8; 32], String>) {
+    fn save_location(
+        location: &MemoLocation,
+        formatter: &FormatterIdentity,
+        entries: &BTreeMap<[u8; 32], String>,
+    ) {
         let Some(bytes) = encode_memo(formatter, entries) else {
             return;
         };
-        let _ = crate::store::write_atomically_in_path(dir, MEMO_FILE, &bytes);
+        let _ = match location {
+            MemoLocation::ProjectRoot(root) => {
+                crate::store::write_atomically_under(root, &LOCAL_CACHE_SEGMENTS, MEMO_FILE, &bytes)
+            }
+            MemoLocation::CacheDir(dir) => {
+                crate::store::write_atomically_in_path(dir, MEMO_FILE, &bytes)
+            }
+        };
     }
 }
 
@@ -402,7 +470,7 @@ fn record_key(
     sources.sort_unstable();
     sources.dedup();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gnr8-gofmt-record-v1\n");
+    hasher.update(b"gnr8-gofmt-record-v2\n");
     hasher.update(&formatter.digest);
     for digest in &sources {
         hasher.update(digest);
@@ -1012,5 +1080,32 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(dir);
         let _ = std::fs::remove_dir_all(store_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_relative_gofmt_memo_refuses_symlinked_cache_dir() {
+        use std::os::unix::fs::symlink;
+
+        if !gofmt_available() {
+            eprintln!("skipping gofmt symlink test: gofmt unavailable");
+            return;
+        }
+        let root = memo_dir("proj-symlink");
+        let external = root.join("external");
+        let project = root.join("project");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::create_dir_all(project.join(".gnr8")).unwrap();
+        symlink(&external, project.join(".gnr8/cache")).unwrap();
+
+        let mut formatter = Formatter::open_for_project(&project, None).unwrap();
+        let out = formatter.format(messy_files()).unwrap();
+        formatter.finish();
+        assert!(out[0].contents.contains("func a() {\n}"));
+        assert!(
+            !external.join("gofmt.memo").exists(),
+            "project-relative gofmt memo must never write through symlinked .gnr8/cache"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

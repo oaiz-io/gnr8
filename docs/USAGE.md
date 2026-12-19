@@ -281,7 +281,7 @@ redirected, and a config it cannot read, cannot parse, or that `include`s anothe
 
 The store is one user's state on one machine, at the trust level of `~/.cargo/registry`. gnr8 creates
 it private to you (`0700` on Unix), never shares it between users, machines, or over a network, and
-never fails a run over it: a missing, unwritable, full, or corrupt store is a miss. Deleting it is
+never fails a run over it: a missing, unwritable, symlinked, full, or corrupt store is a miss. Deleting it is
 always safe — `emission/` entries use bounded size and retention (oldest entries evicted above the
 cap), while other namespaces grow until deleted — see
 [artifacts and CI](operations/artifacts-and-ci.md#the-machine-global-store) for the trust boundary a
@@ -290,7 +290,7 @@ content hash cannot cross, and point `GNR8_CACHE_STORE` at local storage only yo
 | `GNR8_CACHE_STORE` | Effect |
 |---|---|
 | unset | share through the platform cache directory (the default) |
-| an absolute path | share through that directory |
+| an absolute path | share through that directory (must be a real non-symlinked directory with no `..` segments; a symlinked store root is treated as a miss) |
 | `off`, `disabled`, `none` | do not share — each checkout uses only its own `.gnr8/cache` |
 | anything else | not a location gnr8 can resolve, so sharing is off for that run |
 
