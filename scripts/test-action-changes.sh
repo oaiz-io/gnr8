@@ -683,6 +683,51 @@ for bare_name in $'fake-nl\n' "-fake-dash"; do
   grep -Fx 'gating=true' "$bare_out" >/dev/null
 done
 
+# Literal `-` directory names (for GNR8_BIN and WORKING_DIRECTORIES) resolve `./-` instead of
+# `$OLDPWD`, and `-type` with `-t` on PATH fails closed.
+mkdir -p "$tmp/-" "$tmp/oldpwd-clean"
+(
+  cd "$tmp/-"
+  git init -q
+  git config user.email test@example.com
+  git config user.name test
+  touch README.md
+  git add README.md
+  git commit -qm literal-dash
+)
+cp "$fake" "$tmp/-/gnr8-in-dash"
+cat > "$tmp/bare-edge-bin/-t" <<'SH'
+#!/usr/bin/env bash
+echo "wrong -t binary" >&2
+exit 99
+SH
+chmod +x "$tmp/bare-edge-bin/-t"
+lit_dash_out="$tmp/output-lit-dash"
+lit_dash_sum="$tmp/summary-lit-dash"
+lit_dash_log="$tmp/args-lit-dash"
+: > "$lit_dash_out"
+: > "$lit_dash_sum"
+: > "$lit_dash_log"
+(
+  cd "$tmp/oldpwd-clean"
+  cd "$tmp"
+  FAIL_PROJECT="$(cd -P -- "$tmp/oldpwd-clean" && pwd -P)" GNR8_BIN="-/gnr8-in-dash" BASE_REF=HEAD \
+    WORKING_DIRECTORIES="-" RUNNER_TEMP="$tmp" \
+    GITHUB_OUTPUT="$lit_dash_out" GITHUB_STEP_SUMMARY="$lit_dash_sum" \
+    GITHUB_JOB=test FAKE_LOG="$lit_dash_log" "$runner" > "$tmp/lit-dash-stdout"
+)
+test "$(wc -l < "$lit_dash_log")" -eq 1
+grep -Fx 'gating=true' "$lit_dash_out" >/dev/null
+grep -F '::error file=-/handlers/<books>.go,' "$tmp/lit-dash-stdout" >/dev/null
+
+type_miss_status=0
+PATH="$tmp/bare-edge-bin:$PATH" GNR8_BIN="-type" BASE_REF=HEAD \
+  WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="$tmp" \
+  GITHUB_OUTPUT="$tmp/type-miss-out" GITHUB_STEP_SUMMARY="$tmp/type-miss-sum" \
+  GITHUB_JOB=test "$runner" > "$tmp/type-miss-stdout" 2> "$tmp/type-miss-stderr" || type_miss_status=$?
+test "$type_miss_status" -eq 2
+grep -F "GNR8_BIN '-type' was not found on PATH" "$tmp/type-miss-stderr" >/dev/null
+
 dir_bin_status=0
 GNR8_BIN="$tmp/rel-bin" BASE_REF=HEAD \
   WORKING_DIRECTORIES="$repo_root/examples/bookstore" RUNNER_TEMP="$tmp" \
@@ -712,4 +757,4 @@ GNR8_BIN="$fake_empty" BASE_REF=HEAD FAIL_ON_BREAKING=false \
 test "$empty_status" -eq 2
 grep -F 'produced an empty JSON report' "$tmp/empty-stderr" >/dev/null
 
-echo "action changes tests: OK (27 cases)"
+echo "action changes tests: OK (29 cases)"

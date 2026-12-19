@@ -163,21 +163,11 @@ func main() {
     .expect("write main.go");
 }
 
+mod common;
+
 fn shared_store() -> &'static Path {
     static STORE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    STORE.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("generate-e2e-store");
-        if let Err(err) = std::fs::remove_dir_all(&dir) {
-            assert_eq!(
-                err.kind(),
-                std::io::ErrorKind::NotFound,
-                "clear prior generate-e2e store {}: {err}",
-                dir.display()
-            );
-        }
-        std::fs::create_dir_all(&dir).expect("create per-run generate-e2e store");
-        dir
-    })
+    common::per_process_store(&STORE, "generate-e2e-store")
 }
 
 /// Run `gnr8 <args...>` with `current_dir = root`, returning (success, stdout, stderr).

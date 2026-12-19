@@ -349,7 +349,12 @@ runs:
             echo "gnr8 action: binary not found on PATH: $bin" >&2
             exit 2
           fi
-          bin="${resolved_bin%$'\nx'}"
+          resolved_bin="${resolved_bin%$'\nx'}"
+          if [[ "${resolved_bin##*/}" != "$bin" ]]; then
+            echo "gnr8 action: binary not found on PATH: $bin" >&2
+            exit 2
+          fi
+          bin="$resolved_bin"
         fi
 
         if [[ "$bin" != /* ]]; then
@@ -363,6 +368,7 @@ runs:
             bin_dir="."
             bin_name="$bin"
           fi
+          [[ "$bin_dir" == "-" ]] && bin_dir="./-"
           if ! bin_dir="$(cd -P -- "$bin_dir" && pwd -P && printf x)"; then
             echo "gnr8 action: binary directory is inaccessible: $bin" >&2
             exit 2
@@ -457,11 +463,13 @@ runs:
         done <<< "$WORKING_DIRECTORIES"
 
         for dir in "${dirs[@]}"; do
+          cd_dir="$dir"
+          [[ "$cd_dir" == "-" ]] && cd_dir="./-"
           echo "::group::gnr8 check $dir"
           check_status=0
           # EXTRA_ARGS is intentionally shell-split so callers can pass flags like "--json -v".
           # shellcheck disable=SC2086
-          (cd -P -- "$dir" && "$GNR8_BIN" check $EXTRA_ARGS) || check_status=$?
+          (cd -P -- "$cd_dir" && "$GNR8_BIN" check $EXTRA_ARGS) || check_status=$?
           echo "::endgroup::"
           if [[ "$check_status" -ne 0 ]]; then
             exit "$check_status"

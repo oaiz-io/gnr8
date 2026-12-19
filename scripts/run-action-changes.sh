@@ -64,7 +64,9 @@ if [[ ! -d "$RUNNER_TEMP" ]]; then
   echo "gnr8 action: RUNNER_TEMP '$RUNNER_TEMP' does not exist" >&2
   exit 2
 fi
-RUNNER_TEMP="$(cd -P -- "$RUNNER_TEMP" && pwd -P && printf x)"
+runner_temp_target="$RUNNER_TEMP"
+[[ "$runner_temp_target" == "-" ]] && runner_temp_target="./-"
+RUNNER_TEMP="$(cd -P -- "$runner_temp_target" && pwd -P && printf x)"
 RUNNER_TEMP="${RUNNER_TEMP%$'\nx'}"
 
 if [[ "$GNR8_BIN" != */* ]]; then
@@ -72,7 +74,12 @@ if [[ "$GNR8_BIN" != */* ]]; then
     echo "gnr8 action: GNR8_BIN '$GNR8_BIN' was not found on PATH" >&2
     exit 2
   fi
-  GNR8_BIN="${resolved_gnr8%$'\nx'}"
+  resolved_gnr8="${resolved_gnr8%$'\nx'}"
+  if [[ "${resolved_gnr8##*/}" != "$GNR8_BIN" ]]; then
+    echo "gnr8 action: GNR8_BIN '$GNR8_BIN' was not found on PATH" >&2
+    exit 2
+  fi
+  GNR8_BIN="$resolved_gnr8"
 fi
 if [[ "$GNR8_BIN" != /* ]]; then
   if [[ "$GNR8_BIN" == */* ]]; then
@@ -85,6 +92,7 @@ if [[ "$GNR8_BIN" != /* ]]; then
     gnr8_bin_dir="."
     gnr8_bin_name="$GNR8_BIN"
   fi
+  [[ "$gnr8_bin_dir" == "-" ]] && gnr8_bin_dir="./-"
   if ! gnr8_bin_dir="$(cd -P -- "$gnr8_bin_dir" && pwd -P && printf x)"; then
     echo "gnr8 action: GNR8_BIN directory is inaccessible for '$GNR8_BIN'" >&2
     exit 2
@@ -163,6 +171,7 @@ if [[ "$script_source" == */* ]]; then
 else
   script_parent="."
 fi
+[[ "$script_parent" == "-" ]] && script_parent="./-"
 script_dir="$(cd -P -- "$script_parent" && pwd -P && printf x)"
 script_dir="${script_dir%$'\nx'}"
 
@@ -186,7 +195,9 @@ gating_count=0
 metadata_complete=true
 index=0
 for dir in "${dirs[@]}"; do
-  if ! phys_dir="$(cd -P -- "$dir" && pwd -P && printf x)"; then
+  cd_dir="$dir"
+  [[ "$cd_dir" == "-" ]] && cd_dir="./-"
+  if ! phys_dir="$(cd -P -- "$cd_dir" && pwd -P && printf x)"; then
     echo "gnr8 action: working directory is inaccessible: '$dir'" >&2
     exit 2
   fi

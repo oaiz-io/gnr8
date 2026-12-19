@@ -281,4 +281,41 @@ PYTHON
 resolved_dash="$(sed -n 's/^path=//p' "$tmp/bin-out-dash-bare")"
 [[ "$resolved_dash" == "$tmp/nl-path-dir/-fake-dash" ]]
 
-echo 'action annotation tests: OK (17 cases)'
+# Literal `-` directory names resolve `./-` instead of `$OLDPWD`, and Bash `type -P` option
+# rewriting (`-type` -> `-t`) fails closed rather than executing `-t`.
+mkdir -p "$tmp/-" "$tmp/oldpwd-decoy"
+cp "$tmp/bin-dir/fake-gnr8" "$tmp/-/fake-gnr8"
+cat > "$tmp/nl-path-dir/-t" <<'SH'
+#!/usr/bin/env bash
+echo "wrong -t binary" >&2
+exit 99
+SH
+chmod +x "$tmp/nl-path-dir/-t"
+: > "$tmp/bin-out-literal-dash"
+(
+  cd "$tmp/oldpwd-decoy"
+  cd "$tmp"
+  INPUT_BINARY="-/fake-gnr8" INSTALL_METHOD=release RELEASE_BIN="$tmp/unused" \
+    GITHUB_OUTPUT="$tmp/bin-out-literal-dash" bash "$tmp/resolve-bin-step" >/dev/null
+)
+resolved_lit_dash="$(sed -n 's/^path=//p' "$tmp/bin-out-literal-dash")"
+[[ "$resolved_lit_dash" == "$(cd -P -- "$tmp/-" && pwd -P)/fake-gnr8" ]]
+
+(
+  cd "$tmp/oldpwd-decoy"
+  cd "$tmp"
+  CHECK_PWD_OUT="$tmp/check-lit-dash-pwd.txt" GNR8_BIN="$tmp/bin-dir/check-pwd-gnr8" \
+    WORKING_DIRECTORIES="-" EXTRA_ARGS="" \
+    INPUT_BINARY="$tmp/bin-dir/check-pwd-gnr8" INSTALL_METHOD=release \
+    bash "$tmp/check-step" >/dev/null
+)
+[[ "$(cat "$tmp/check-lit-dash-pwd.txt")" == "$(cd -P -- "$tmp/-" && pwd -P)" ]]
+
+if PATH="$tmp/nl-path-dir:$PATH" INPUT_BINARY="-type" INSTALL_METHOD=release \
+  RELEASE_BIN="$tmp/unused" GITHUB_OUTPUT="$tmp/bin-out-type-miss" \
+  bash "$tmp/resolve-bin-step" 2>"$tmp/bin-err-type-miss"; then
+  exit 1
+fi
+grep -F 'binary not found on PATH: -type' "$tmp/bin-err-type-miss" >/dev/null
+
+echo 'action annotation tests: OK (20 cases)'
