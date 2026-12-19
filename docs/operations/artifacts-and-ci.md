@@ -330,7 +330,7 @@ Action inputs:
 | `install-method` | `release` | `release`, `source`, or `path` |
 | `version` | `lock` | exact release or version resolved from every `.gnr8/Cargo.lock` |
 | `extra-args` | empty | shell-split arguments passed to `gnr8 check` |
-| `skip-check` | `false` | skip `gnr8 check` when another job or step already verifies generated outputs |
+| `skip-check` | `false` | skip `gnr8 check` when another job or step already verifies generated outputs (requires `report-api-changes: "true"`) |
 | `report-api-changes` | `false` | publish Markdown/JSON change reports and, by default, fail on protected-surface breaking changes |
 | `fail-on-breaking` | `true` | fail on protected-surface breaking findings; `false` keeps reports but treats status 1 as advisory |
 | `annotate-api-changes` | `true` | emit current-source workflow annotations when change reporting is enabled; requires `python3` |

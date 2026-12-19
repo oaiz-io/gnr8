@@ -116,4 +116,48 @@ grep -F '::error file=' "$tmp/older-annotations" >/dev/null
 grep -F 'operation.removed' "$tmp/older-annotations" >/dev/null
 grep -Fx 'gating=true' "$tmp/older-output" >/dev/null
 
-echo 'action annotation tests: OK (7 cases)'
+# Resolve gnr8 binary resolves relative paths to absolute paths (even with CDPATH set), and
+# Run gnr8 check propagates non-zero check exit codes explicitly across Bash versions.
+python3 - "$repo_root/action.yml" "$tmp/resolve-bin-step" "$tmp/check-step" <<'PYTHON'
+from pathlib import Path
+import sys, textwrap
+text = Path(sys.argv[1]).read_text()
+for name, dest in [
+    ('    - name: Resolve gnr8 binary\n', sys.argv[2]),
+    ('    - name: Run gnr8 check\n', sys.argv[3]),
+]:
+    step = text.split(name)[1].split('\n    - name: ')[0]
+    Path(dest).write_text(textwrap.dedent(step.split('      run: |\n')[1]))
+PYTHON
+
+mkdir -p "$tmp/bin-dir" "$tmp/proj-dir"
+cat > "$tmp/bin-dir/fake-gnr8" <<'SH'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  echo "gnr8 0.26.0"
+  exit 0
+fi
+if [[ "${1:-}" == "check" ]]; then
+  exit "${FAKE_CHECK_EXIT:-0}"
+fi
+exit 2
+SH
+chmod +x "$tmp/bin-dir/fake-gnr8"
+: > "$tmp/bin-out"
+(
+  cd "$tmp"
+  CDPATH="$tmp" INPUT_BINARY="./bin-dir/fake-gnr8" INSTALL_METHOD=release RELEASE_BIN="$tmp/unused" \
+    GITHUB_OUTPUT="$tmp/bin-out" bash "$tmp/resolve-bin-step" >/dev/null
+)
+resolved_bin="$(sed -n 's/^path=//p' "$tmp/bin-out")"
+[[ "$resolved_bin" == /* && -x "$resolved_bin" ]]
+GNR8_BIN="$resolved_bin" WORKING_DIRECTORIES="$tmp/proj-dir" EXTRA_ARGS="" \
+  INPUT_BINARY="./bin-dir/fake-gnr8" INSTALL_METHOD=release FAKE_CHECK_EXIT=0 \
+  bash "$tmp/check-step" >/dev/null
+check_drift_status=0
+GNR8_BIN="$resolved_bin" WORKING_DIRECTORIES="$tmp/proj-dir" EXTRA_ARGS="" \
+  INPUT_BINARY="./bin-dir/fake-gnr8" INSTALL_METHOD=release FAKE_CHECK_EXIT=1 \
+  bash "$tmp/check-step" >/dev/null || check_drift_status=$?
+test "$check_drift_status" -eq 1
+
+echo 'action annotation tests: OK (9 cases)'

@@ -902,6 +902,21 @@ fn run_with_options_inner(
     options: RunOptions,
     terminal_session: bool,
 ) -> Result<PipelineOutcome, CoreError> {
+    let result = run_with_options_body(plan, cx, runner, store, options, terminal_session);
+    if result.is_err() {
+        let _ = runner.take_stage_diagnostics();
+    }
+    result
+}
+
+fn run_with_options_body(
+    plan: &StagePlan,
+    cx: &Cx,
+    runner: &mut dyn SessionRunner,
+    store: Option<&Store>,
+    options: RunOptions,
+    terminal_session: bool,
+) -> Result<PipelineOutcome, CoreError> {
     let mut timings = PipelineTimings::default();
     let will_freeze = plan
         .targets
@@ -1041,6 +1056,20 @@ pub(crate) fn run_graph_only_terminal(
 }
 
 fn run_graph_only_inner(
+    plan: &StagePlan,
+    cx: &Cx,
+    runner: &mut dyn SessionRunner,
+    store: Option<&Store>,
+    terminal_session: bool,
+) -> Result<GraphOutcome, CoreError> {
+    let result = run_graph_only_body(plan, cx, runner, store, terminal_session);
+    if result.is_err() {
+        let _ = runner.take_stage_diagnostics();
+    }
+    result
+}
+
+fn run_graph_only_body(
     plan: &StagePlan,
     cx: &Cx,
     runner: &mut dyn SessionRunner,
@@ -3064,5 +3093,26 @@ mod tests {
             .expect("second full run after graph-only");
         assert_eq!(full2.graph, full1.graph);
         assert_eq!(full2.diagnostics.len(), 1);
+
+        // A failing graph-only run (for example a failing transform after source loaded a
+        // diagnostic) must also drain stage diagnostics so a subsequent retry sees only its own.
+        let mut failing_plan = plan.clone();
+        failing_plan.transforms.push(PlanStage::Builtin(
+            gnr8::sdk::BuiltinTransform::SetBasePath(gnr8::sdk::prelude::SetBasePath::new(
+                "missing-leading-slash",
+            )),
+        ));
+        runner.allow_emit = false;
+        let err = super::run_graph_only(&failing_plan, &cx(), &mut runner, None)
+            .expect_err("invalid base path transform must fail");
+        assert!(err.to_string().contains("base path"), "{err}");
+
+        let retry = super::run_graph_only(&plan, &cx(), &mut runner, None)
+            .expect("retry after failed graph-only run");
+        assert_eq!(
+            retry.diagnostics.len(),
+            1,
+            "failed graph-only run must not leak diagnostics into subsequent retries"
+        );
     }
 }

@@ -66,7 +66,14 @@ fn shared_store() -> &'static Path {
     static STORE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     STORE.get_or_init(|| {
         let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("rust-models-e2e-store");
-        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(err) = std::fs::remove_dir_all(&dir) {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::NotFound,
+                "clear prior rust-models-e2e store {}: {err}",
+                dir.display()
+            );
+        }
         std::fs::create_dir_all(&dir).expect("create per-run rust-models-e2e store");
         dir
     })

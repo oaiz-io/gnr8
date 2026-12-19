@@ -342,6 +342,26 @@ runs:
           fi
         fi
 
+        if [[ "$bin" == */* ]]; then
+          if [[ "$bin" != /* ]]; then
+            bin_dir="${bin%/*}"
+            bin_name="${bin##*/}"
+            if [[ -z "$bin_dir" ]]; then
+              bin_dir="."
+            fi
+            if ! bin_dir="$(CDPATH="" cd -- "$bin_dir" && pwd)"; then
+              echo "gnr8 action: binary directory is inaccessible: $bin" >&2
+              exit 2
+            fi
+            bin="$bin_dir/$bin_name"
+          fi
+        else
+          if ! bin="$(command -v "$bin")"; then
+            echo "gnr8 action: binary not found on PATH: $bin" >&2
+            exit 2
+          fi
+        fi
+
         if [[ ! -x "$bin" ]]; then
           echo "gnr8 action: binary is not executable: $bin" >&2
           exit 2
@@ -423,10 +443,14 @@ runs:
 
         for dir in "${dirs[@]}"; do
           echo "::group::gnr8 check $dir"
+          check_status=0
           # EXTRA_ARGS is intentionally shell-split so callers can pass flags like "--json -v".
           # shellcheck disable=SC2086
-          (cd "$dir" && "$GNR8_BIN" check $EXTRA_ARGS)
+          (CDPATH="" cd -- "$dir" && "$GNR8_BIN" check $EXTRA_ARGS) || check_status=$?
           echo "::endgroup::"
+          if [[ "$check_status" -ne 0 ]]; then
+            exit "$check_status"
+          fi
         done
 
     - name: Enforce API change gate
