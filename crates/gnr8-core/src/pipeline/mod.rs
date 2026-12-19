@@ -217,7 +217,8 @@ pub struct PipelineTimings {
     pub emit: Duration,
     /// Whether the built-in emission memo hit (`Some(true)`), missed (`Some(false)`), or was not keyed (`None`).
     pub emission_memo_hit: Option<bool>,
-    /// Cumulative `gofmt` formatting time inside Go SDK emission.
+    /// Cumulative `gofmt` formatting time summed across Go SDK targets (may exceed `emit` wall
+    /// time when multiple Go targets run concurrently).
     pub gofmt: Duration,
     /// Running built-in and custom post-processors.
     pub posts: Duration,
@@ -240,14 +241,17 @@ pub struct PipelineOutcome {
     pub output_anchors: Vec<String>,
     /// Readiness checks declared by every target.
     pub readiness_targets: Vec<ReadinessTarget>,
-    /// Generated contract-test suites declared by every target.
+    /// Generated contract-test suites declared by every target (empty unless
+    /// [`RunOptions::verification_suites`] is set).
     pub contract_test_suites: Vec<ContractTestSuite>,
-    /// Generated CLI help suites from built-in target declarations.
+    /// Generated CLI help suites from built-in target declarations (empty unless
+    /// [`RunOptions::verification_suites`] is set).
     pub cli_help_suites: Vec<crate::verify::CliHelpSuite>,
     /// How many distinct source files contributed a fact to the graph.
     pub source_files: usize,
     /// The models each SDK target leaves out because nothing it emits reaches them, in plan order.
-    /// A target that leaves none out is not listed.
+    /// A target that leaves none out is not listed (empty unless [`RunOptions::unreached_models`]
+    /// is set).
     pub unreached_models: Vec<UnreachedModels>,
     /// Per-phase timing breakdown for this pipeline run.
     pub timings: PipelineTimings,
@@ -345,7 +349,7 @@ pub fn contract_test_suites(
     ir: &ApiGraph,
 ) -> Result<Vec<ContractTestSuite>, CoreError> {
     let adj = plan_schema_adjacency(plan, ir, |spec| {
-        target_has_contract_tests(spec) && builtins::target_needs_schema_adjacency(spec)
+        builtins::target_has_contract_tests(spec) && builtins::target_needs_schema_adjacency(spec)
     });
     contract_test_suites_with_adjacency(plan, ir, adj.as_ref())
 }
@@ -407,19 +411,6 @@ fn plan_schema_adjacency<'a>(
         .iter()
         .any(|stage| matches!(stage, PlanStage::Builtin(spec) if predicate(spec)))
         .then(|| SchemaAdjacency::build(ir))
-}
-
-fn target_has_contract_tests(spec: &BuiltinTarget) -> bool {
-    match spec {
-        BuiltinTarget::GoSdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
-        BuiltinTarget::PySdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
-        BuiltinTarget::TsSdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
-        BuiltinTarget::OpenApi31(_)
-        | BuiltinTarget::OpenApi31Json(_)
-        | BuiltinTarget::StaticFiles(_)
-        | BuiltinTarget::StaticDocs(_)
-        | BuiltinTarget::RustModels(_) => false,
-    }
 }
 
 fn target_has_cli_help(spec: &BuiltinTarget) -> bool {
@@ -649,7 +640,7 @@ fn plan_needs_post_emit_adjacency(plan: &StagePlan, options: RunOptions) -> bool
             matches!(
                 stage,
                 PlanStage::Builtin(spec)
-                    if (target_has_contract_tests(spec) || target_has_cli_help(spec))
+                    if (builtins::target_has_contract_tests(spec) || target_has_cli_help(spec))
                         && builtins::target_needs_schema_adjacency(spec)
             )
         }))
@@ -849,14 +840,16 @@ fn emit(
                 graph_artifact,
             },
             None => Emitted::Running {
-                rendering_graph: std::thread::Builder::new()
-                    .stack_size(8 * 1024 * 1024)
-                    .spawn_scoped(scope, move || {
-                        crate::graph_artifact::GraphArtifact::json_for(graph)
-                    })
-                    .map_err(|err| CoreError::SdkGen {
-                        message: format!("failed to spawn graph artifact worker thread: {err}"),
-                    }),
+                rendering_graph: GraphRenderHandle(Some(
+                    std::thread::Builder::new()
+                        .stack_size(crate::parallel::WORKER_STACK_SIZE)
+                        .spawn_scoped(scope, move || {
+                            crate::graph_artifact::GraphArtifact::json_for(graph)
+                        })
+                        .map_err(|err| CoreError::SdkGen {
+                            message: format!("failed to spawn graph artifact worker thread: {err}"),
+                        }),
+                )),
                 started: crate::parallel::run_ahead(
                     scope,
                     builtin_targets
@@ -912,6 +905,36 @@ fn emit(
     })
 }
 
+/// RAII guard for the background graph-artifact render thread so an early target error inside
+/// `std::thread::scope` joins it cleanly instead of letting a secondary panic unwind the scope.
+struct GraphRenderHandle<'scope>(
+    Option<Result<std::thread::ScopedJoinHandle<'scope, Result<String, CoreError>>, CoreError>>,
+);
+
+impl GraphRenderHandle<'_> {
+    fn join(mut self) -> Result<String, CoreError> {
+        match self.0.take() {
+            Some(Ok(handle)) => handle.join().unwrap_or_else(|_| {
+                Err(CoreError::SdkGen {
+                    message: "a generation worker thread stopped unexpectedly".to_string(),
+                })
+            }),
+            Some(Err(err)) => Err(err),
+            None => Err(CoreError::SdkGen {
+                message: "graph artifact render handle already consumed".to_string(),
+            }),
+        }
+    }
+}
+
+impl Drop for GraphRenderHandle<'_> {
+    fn drop(&mut self) {
+        if let Some(Ok(handle)) = self.0.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Where the built-in targets' output for this run is coming from.
 ///
 /// One or the other, decided once before the block starts: either this generation is running the
@@ -922,8 +945,7 @@ enum Emitted<'scope> {
     /// Running now: each group is taken back as its thread finishes, so a custom target's worker
     /// time overlaps the built-in renders that have not been placed yet.
     Running {
-        rendering_graph:
-            Result<std::thread::ScopedJoinHandle<'scope, Result<String, CoreError>>, CoreError>,
+        rendering_graph: GraphRenderHandle<'scope>,
         started: crate::parallel::Started<'scope, Vec<Artifact>>,
         recorder: emission::Recorder,
     },
@@ -963,17 +985,7 @@ impl Emitted<'_> {
                 rendering_graph,
                 recorder,
                 ..
-            } => {
-                let rendered = match rendering_graph {
-                    Ok(handle) => handle.join().unwrap_or_else(|_| {
-                        Err(CoreError::SdkGen {
-                            message: "a generation worker thread stopped unexpectedly".to_string(),
-                        })
-                    }),
-                    Err(err) => Err(err),
-                };
-                (rendered, Some(recorder))
-            }
+            } => (rendering_graph.join(), Some(recorder)),
             Self::Recorded { graph_artifact, .. } => (Ok(graph_artifact), None),
         }
     }

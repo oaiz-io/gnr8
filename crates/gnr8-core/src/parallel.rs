@@ -20,7 +20,7 @@ use crate::CoreError;
 
 /// Worker stack size matching the typical 8 MiB main-thread stack so parallel generation never
 /// fails with a stack overflow on deeply nested inputs that succeed sequentially.
-const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
+pub(crate) const WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Below this many items the work is smaller than the cost of handing it out.
 const MIN_PARALLEL_ITEMS: usize = 64;
@@ -219,6 +219,18 @@ impl<T> Started<'_, T> {
     }
 }
 
+impl<T> Drop for Started<'_, T> {
+    fn drop(&mut self) {
+        // Drain every unconsumed handle so an early error in the caller never lets a panicking
+        // background worker unwind `std::thread::scope`.
+        while let Some(handle) = self.running.pop_front() {
+            if let Ok(handle) = handle {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
 /// Run two independent computations at once and return both results.
 ///
 /// For the places where a run must read two large, unrelated things before it can decide anything:
@@ -333,5 +345,24 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.to_string().contains("item 3"), "{err}");
+    }
+
+    #[test]
+    fn dropping_started_absorbs_unconsumed_worker_panic_without_unwinding_scope() {
+        let result: Result<(), CoreError> = std::thread::scope(|scope| {
+            let tasks: Vec<Box<dyn FnOnce() -> Result<(), CoreError> + Send>> = vec![
+                Box::new(|| {
+                    Err(CoreError::SdkGen {
+                        message: "first task failed".to_string(),
+                    })
+                }),
+                Box::new(|| panic!("secondary worker panic")),
+            ];
+            let mut started = super::run_ahead(scope, tasks);
+            started.next()?;
+            Ok(())
+        });
+        let err = result.expect_err("first task error must surface instead of secondary panic");
+        assert!(err.to_string().contains("first task failed"), "{err}");
     }
 }

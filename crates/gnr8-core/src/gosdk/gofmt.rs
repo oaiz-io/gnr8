@@ -168,7 +168,7 @@ impl Formatter {
     fn restore(&self, digests: &[[u8; 32]]) -> Option<BTreeMap<[u8; 32], String>> {
         let store = self.store.as_ref()?;
         let key = record_key(&self.identity, digests.iter().copied());
-        let bytes = store.read(Namespace::GofmtMemo, &key)?;
+        let bytes = store.read_bounded(Namespace::GofmtMemo, &key, MAX_GOFMT_MEMO_BYTES)?;
         let refuse = || {
             store.discard(Namespace::GofmtMemo, &key);
             None
@@ -312,7 +312,15 @@ fn is_executable_file(path: &Path) -> bool {
 const MEMO_FILE: &str = "gofmt.memo";
 
 /// Magic + schema version. A record that does not start with this is not one of ours.
-const MEMO_MAGIC: &[u8; 8] = b"GN8FMT01";
+///
+/// `GN8FMT02` adds a leading 32-byte BLAKE3 integrity digest over the payload (formatter digest,
+/// entry count, and formatted contents) so corrupted local or shared records can never be trusted
+/// or sealed into shared emission memos.
+const MEMO_MAGIC: &[u8; 8] = b"GN8FMT02";
+/// Byte length of the leading BLAKE3 integrity digest covering the payload after the magic.
+const MEMO_DIGEST_LEN: usize = 32;
+/// Maximum single `gofmt` memo size accepted on read (256 MiB).
+const MAX_GOFMT_MEMO_BYTES: u64 = 256 * 1024 * 1024;
 
 /// A record of `gofmt` answers, keyed by the source that produced them.
 ///
@@ -333,8 +341,7 @@ pub(crate) struct Memo {
 impl Memo {
     fn load(dir: &Path, formatter: &FormatterIdentity) -> Self {
         Self {
-            entries: fs::read(dir.join(MEMO_FILE))
-                .ok()
+            entries: crate::store::read_bounded_in_path(dir, MEMO_FILE, MAX_GOFMT_MEMO_BYTES)
                 .and_then(|bytes| decode_memo(&bytes, formatter))
                 .unwrap_or_default(),
         }
@@ -346,17 +353,12 @@ impl Memo {
         let Some(bytes) = encode_memo(formatter, entries) else {
             return;
         };
-        if fs::create_dir_all(dir).is_err() {
-            return;
-        }
-        let temp = dir.join(format!(".{MEMO_FILE}-{}.tmp", std::process::id()));
-        if fs::write(&temp, &bytes).is_err() || fs::rename(&temp, dir.join(MEMO_FILE)).is_err() {
-            let _ = fs::remove_file(&temp);
-        }
+        let _ = crate::store::write_atomically_in_path(dir, MEMO_FILE, &bytes);
     }
 }
 
-/// Serialize a set of answers, naming the formatter that produced them.
+/// Serialize a set of answers, naming the formatter that produced them and sealing the payload
+/// with a BLAKE3 integrity digest.
 ///
 /// One encoding for both places a record is kept — the project's `.gnr8/cache` file and the machine
 /// store — so a record written in either can be read from the other.
@@ -364,8 +366,10 @@ fn encode_memo(
     formatter: &FormatterIdentity,
     entries: &BTreeMap<[u8; 32], String>,
 ) -> Option<Vec<u8>> {
+    let payload_offset = MEMO_MAGIC.len() + MEMO_DIGEST_LEN;
     let mut bytes = Vec::new();
     bytes.extend_from_slice(MEMO_MAGIC);
+    bytes.extend_from_slice(&[0u8; MEMO_DIGEST_LEN]);
     bytes.extend_from_slice(&formatter.digest);
     bytes.extend_from_slice(&u32::try_from(entries.len()).ok()?.to_be_bytes());
     for (digest, contents) in entries {
@@ -373,6 +377,8 @@ fn encode_memo(
         bytes.extend_from_slice(&u32::try_from(contents.len()).ok()?.to_be_bytes());
         bytes.extend_from_slice(contents.as_bytes());
     }
+    let digest = blake3::hash(&bytes[payload_offset..]);
+    bytes[MEMO_MAGIC.len()..payload_offset].copy_from_slice(digest.as_bytes());
     Some(bytes)
 }
 
@@ -404,14 +410,18 @@ fn record_key(
     hasher.finalize().to_hex().to_string()
 }
 
-/// Parse a memo written by [`Memo::save`], or `None` for anything this run must not trust.
+/// Parse a memo written by [`Memo::save`], verifying its BLAKE3 integrity digest, or `None` for
+/// anything this run must not trust.
 fn decode_memo(bytes: &[u8], formatter: &FormatterIdentity) -> Option<BTreeMap<[u8; 32], String>> {
-    let mut rest = bytes.strip_prefix(MEMO_MAGIC)?;
-    let (recorded, tail) = rest.split_at_checked(32)?;
-    if recorded != formatter.digest {
+    let rest = bytes.strip_prefix(MEMO_MAGIC)?;
+    let (recorded_digest, payload) = rest.split_at_checked(MEMO_DIGEST_LEN)?;
+    let (recorded_formatter, mut rest) = payload.split_at_checked(32)?;
+    if recorded_formatter != formatter.digest {
         return None;
     }
-    rest = tail;
+    if blake3::hash(payload).as_bytes() != recorded_digest {
+        return None;
+    }
     let (count, tail) = rest.split_at_checked(4)?;
     let count = u32::from_be_bytes(count.try_into().ok()?);
     rest = tail;
@@ -915,5 +925,92 @@ mod tests {
             matches!(err, CoreError::GoToolchainMissing { .. }),
             "expected GoToolchainMissing, got {err:?}"
         );
+    }
+
+    #[test]
+    fn same_length_corruption_and_unverified_v1_gofmt_memos_are_rejected() {
+        if !gofmt_available() {
+            eprintln!("skipping gofmt integrity test: gofmt unavailable");
+            return;
+        }
+        let dir = memo_dir("integrity");
+        let store_root = store_dir("integrity");
+        let store = Store::at(&store_root);
+
+        // First run populates both local gofmt.memo and the shared store.
+        let mut first = Formatter::open(Some(&dir), Some(&store)).unwrap();
+        let clean = first.format(messy_files()).unwrap();
+        first.finish();
+
+        // Flip a single bit inside the formatted package name without changing byte length.
+        let memo_path = dir.join("gofmt.memo");
+        let mut local_bytes = std::fs::read(&memo_path).unwrap();
+        let needle = b"package x";
+        let pos = local_bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("formatted package name present in gofmt.memo");
+        local_bytes[pos + needle.len() - 1] ^= 0x01;
+        std::fs::write(&memo_path, &local_bytes).unwrap();
+
+        let formatter_id = FormatterIdentity::resolve("gofmt").unwrap();
+        assert!(
+            decode_memo(&local_bytes, &formatter_id).is_none(),
+            "same-length payload flip in gofmt.memo must fail integrity check"
+        );
+
+        // Corrupt the shared store entry the same way; Formatter must reject both, discard the
+        // corrupt store entry, and recompute clean Go output via gofmt.
+        let asked: Vec<[u8; 32]> = messy_files()
+            .iter()
+            .map(|file| *blake3::hash(file.contents.as_bytes()).as_bytes())
+            .collect();
+        let key = record_key(&formatter_id, asked.iter().copied());
+        let mut store_bytes = store
+            .read(Namespace::GofmtMemo, &key)
+            .expect("store entry written");
+        let spos = store_bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("formatted package name present in store entry");
+        store_bytes[spos + needle.len() - 1] ^= 0x01;
+        store.publish(Namespace::GofmtMemo, &key, &store_bytes);
+
+        let mut second = Formatter::open(Some(&dir), Some(&store)).unwrap();
+        assert!(second.restore(&asked).is_none());
+        assert!(
+            store.read(Namespace::GofmtMemo, &key).is_none(),
+            "corrupt gofmt store entry must be discarded"
+        );
+        let recovered = second.format(messy_files()).unwrap();
+        second.finish();
+        assert_eq!(
+            recovered
+                .iter()
+                .map(|f| (&f.name, &f.contents))
+                .collect::<Vec<_>>(),
+            clean
+                .iter()
+                .map(|f| (&f.name, &f.contents))
+                .collect::<Vec<_>>(),
+            "formatter must recompute clean Go rather than trusting a corrupted memo"
+        );
+
+        // An unverified GN8FMT01 record (no integrity digest) is rejected as a miss.
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(b"GN8FMT01");
+        v1.extend_from_slice(&formatter_id.digest);
+        v1.extend_from_slice(&1u32.to_be_bytes());
+        v1.extend_from_slice(&asked[0]);
+        let body = b"package corrupted\n";
+        v1.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        v1.extend_from_slice(body);
+        assert!(
+            decode_memo(&v1, &formatter_id).is_none(),
+            "unverified GN8FMT01 records must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(store_root);
     }
 }

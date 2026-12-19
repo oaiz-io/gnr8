@@ -24,17 +24,15 @@
 //!
 //! One entry per built-in target, in plan order, plus the graph artifact — the whole product of the
 //! block this memo stands in for, so a hit reproduces that block's output exactly and the placement
-//! loop below it cannot tell the difference. The record lives in the project's own cache as a
-//! single file that each generation overwrites, so it stays the size of one generation rather than
-//! growing a copy per graph the project ever had.
+//! loop below it cannot tell the difference. Each record is sealed with a BLAKE3 integrity digest
+//! covering its header and payload. It is stored both in the project's own
+//! `.gnr8/cache/emission.memo` (overwritten per generation) and, when sharing is enabled, in the
+//! machine-global [`Store`](crate::store::Store) under `emission/` with bounded entry size and
+//! bounded retention so a fresh checkout emitting the same graph reuses it without re-emitting.
 //!
 //! Artifact text travels beside the JSON rather than inside it, for the reason
 //! [`gnr8::protocol`](gnr8::protocol) already gives: escaping and unescaping megabytes of generated
 //! source is most of the cost of moving it, and none of it is needed.
-
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use gnr8::sdk::stage::PlanStage;
 
@@ -52,8 +50,10 @@ const MAX_EMISSION_MEMO_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_STORE_EMISSION_ENTRIES: usize = 16;
 /// Maximum cumulative bytes retained across shared [`Store`] emission memo entries (512 MiB).
 const MAX_STORE_EMISSION_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
-
-static EMISSION_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// Relative directory segments of the project-local emission cache directory.
+const LOCAL_CACHE_SEGMENTS: [&str; 2] = [crate::lifecycle::WORKSPACE_DIR, "cache"];
+/// File name of the project-local emission memo inside `.gnr8/cache/`.
+const LOCAL_MEMO_FILE: &str = "emission.memo";
 
 /// One generation's built-in emission, as it was recorded.
 pub(crate) struct Emission {
@@ -310,8 +310,12 @@ fn load_with_max_bytes(
     store: Option<&Store>,
     max_bytes: u64,
 ) -> Option<Emission> {
-    let path = record_path(cx);
-    if let Some(bytes) = read_bounded_file(&path, max_bytes) {
+    if let Some(bytes) = crate::store::read_bounded_under(
+        &cx.project_root,
+        &LOCAL_CACHE_SEGMENTS,
+        LOCAL_MEMO_FILE,
+        max_bytes,
+    ) {
         if let Some(emission) = decode(&bytes, key, groups) {
             return Some(emission);
         }
@@ -322,34 +326,13 @@ fn load_with_max_bytes(
         store.discard(Namespace::EmissionMemo, key);
         return None;
     };
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_ok() {
-            write_atomically(&path, &bytes);
-        }
-    }
+    let _ = crate::store::write_atomically_under(
+        &cx.project_root,
+        &LOCAL_CACHE_SEGMENTS,
+        LOCAL_MEMO_FILE,
+        &bytes,
+    );
     Some(emission)
-}
-
-fn read_bounded_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-
-    let link_meta = std::fs::symlink_metadata(path).ok()?;
-    if link_meta.file_type().is_symlink() || !link_meta.is_file() || link_meta.len() > max_bytes {
-        return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > max_bytes {
-        return None;
-    }
-    let limit = max_bytes.saturating_add(1);
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
-    file.take(limit).read_to_end(&mut bytes).ok()?;
-    if u64::try_from(bytes.len()).is_ok_and(|len| len <= max_bytes) {
-        Some(bytes)
-    } else {
-        None
-    }
 }
 
 /// Record `recorder`'s groups as the answer to `key`, replacing whatever this project held before
@@ -370,12 +353,12 @@ pub(crate) fn save(
     if !u64::try_from(bytes.len()).is_ok_and(|len| len <= MAX_EMISSION_MEMO_BYTES) {
         return;
     }
-    let path = record_path(cx);
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_ok() {
-            write_atomically(&path, &bytes);
-        }
-    }
+    let _ = crate::store::write_atomically_under(
+        &cx.project_root,
+        &LOCAL_CACHE_SEGMENTS,
+        LOCAL_MEMO_FILE,
+        &bytes,
+    );
     if let Some(store) = store {
         store.publish_bounded(
             Namespace::EmissionMemo,
@@ -388,57 +371,28 @@ pub(crate) fn save(
     }
 }
 
-fn record_path(cx: &Cx) -> PathBuf {
+#[cfg(test)]
+fn record_path(cx: &Cx) -> std::path::PathBuf {
     cx.project_root
         .join(crate::lifecycle::WORKSPACE_DIR)
         .join("cache")
-        .join("emission.memo")
+        .join(LOCAL_MEMO_FILE)
 }
 
-/// Replace `path` in one step using a unique `create_new(true)` temporary file, so concurrent
-/// writers never collide and readers see either a complete record or the previous one.
-fn write_atomically(path: &Path, bytes: &[u8]) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let name = path
-        .file_name()
-        .map_or_else(|| "entry".to_string(), |name| name.to_string_lossy().into());
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = EMISSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temporary = parent.join(format!(".{name}.{pid}.{seq}.tmp"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(mut file) => {
-                let write_ok = file.write_all(bytes).is_ok() && file.flush().is_ok();
-                drop(file);
-                if !write_ok || std::fs::rename(&temporary, path).is_err() {
-                    let _ = std::fs::remove_file(&temporary);
-                }
-                return;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(_) => return,
-        }
-    }
-}
-
-/// The emission a record holds, if its integrity digest passes and it proves it answers `key` under
-/// a schema this gnr8 reads.
+/// The emission a record holds, if it proves it answers `key` under a schema this gnr8 reads and
+/// its BLAKE3 integrity digest passes.
 fn decode(bytes: &[u8], key: &str, groups: usize) -> Option<Emission> {
     let rest = bytes.strip_prefix(MAGIC)?;
     let (recorded_digest, payload) = rest.split_at_checked(DIGEST_LEN)?;
-    if blake3::hash(payload).as_bytes() != recorded_digest {
-        return None;
-    }
     let (len, rest) = split_len(payload)?;
     let (header, mut rest) = rest.split_at_checked(len)?;
     let header: Header = serde_json::from_slice(header).ok()?;
+    // Reject mismatched keys or target counts before hashing megabytes of stale payload bytes on
+    // changed runs; every accepted record still verifies the full payload digest below.
     if header.key != key || header.groups.len() != groups {
+        return None;
+    }
+    if blake3::hash(payload).as_bytes() != recorded_digest {
         return None;
     }
     let mut groups = header.groups;

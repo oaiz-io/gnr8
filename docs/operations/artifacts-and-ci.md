@@ -189,7 +189,8 @@ What is shared, and nothing else:
 |---|---|---|
 | the built `.gnr8/` worker binary | the build fingerprint above | the fingerprint covers every build input and no path |
 | a Go source analysis | the source cache key above | the key covers the module's build inputs, the extractor binary, the toolchain and the gnr8 version; the stored graph holds only project-relative paths |
-| one `gofmt` call's answers | the resolved `gofmt`'s content hash and the SET of source digests it was asked about | `gofmt` is a pure function of (binary, input bytes) and the key names both; the record is a sorted map of exactly those digests, so it reproduces its own key — which is checked before it is trusted |
+| one `gofmt` call's answers | the resolved `gofmt`'s content hash and the SET of source digests it was asked about | `gofmt` is a pure function of (binary, input bytes) and the key names both; the record is sealed with a BLAKE3 integrity digest and is a sorted map of exactly those digests, so it reproduces its own key — both are checked before it is trusted |
+| built-in target emission (`emission/`) | host binary content hash, built-in target declarations in plan order, `gofmt` content hash (when Go is emitted), and the projected graph | every keyed built-in target is a pure function of the projected graph and its own declaration (`StaticFiles` opts out); each record is sealed with a BLAKE3 integrity digest, bounded in size (256 MiB per entry), and pruned under bounded retention (16 entries / 512 MiB total) |
 
 Each is shared only while its key provably names the same bytes read from any checkout, and a
 derivation that reaches outside the tree its key hashes is simply never shared. A `.gnr8/Cargo.toml`
@@ -217,8 +218,12 @@ an answer, and sharing it would make projects thrash it. What IS shared is one `
 answers, all of them or none, under a key naming the whole source set that call asked about; a
 checkout emitting one different Go file simply misses and runs `gofmt`, which is what it would have
 done anyway. A store hit is folded into the project's own memo on the way through, so the checkout
-ends the run in the state a local `gofmt` would have left it in. `.gnr8/cache/emission.memo` is not
-shared either, for the manifest's reason: it is the record of what THIS checkout last emitted.
+ends the run in the state a local `gofmt` would have left it in. Built-in emissions ARE shared under
+the `emission/` namespace using the exact same key as `.gnr8/cache/emission.memo` (host binary,
+built-in target declarations, `gofmt` identity when applicable, and projected graph), sealed with a
+BLAKE3 integrity digest and capped by bounded entry size and namespace retention so fresh checkouts
+can reuse identical built-in outputs without unbounded disk growth. A store hit populates the local
+`.gnr8/cache/emission.memo`; any corrupt store entry is discarded and recomputed.
 
 The compiled `goextract` sidecar and the cargo and Go build caches were already machine-global and
 are untouched.

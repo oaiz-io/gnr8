@@ -5073,15 +5073,10 @@ fn validate_target_graph(spec: &BuiltinTarget, ir: &ApiGraph) -> Result<(), Core
     }
 }
 
-/// Same as [`target_contract_test_suites`], reusing a precomputed [`SchemaAdjacency`] for `ir`
-/// when available and validating exclusions/model roots without cloning when contract tests are
-/// disabled.
-pub(crate) fn target_contract_test_suites_with_adjacency<'a>(
-    spec: &BuiltinTarget,
-    ir: &'a ApiGraph,
-    adj: Option<&SchemaAdjacency<'a>>,
-) -> Result<Vec<ContractTestSuite>, CoreError> {
-    let enabled = match spec {
+/// Whether `spec` has contract-test suite generation enabled with non-empty dir and module.
+#[must_use]
+pub(crate) fn target_has_contract_tests(spec: &BuiltinTarget) -> bool {
+    match spec {
         BuiltinTarget::GoSdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
         BuiltinTarget::PySdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
         BuiltinTarget::TsSdk(t) => t.contract_tests && !t.dir.is_empty() && !t.module.is_empty(),
@@ -5090,8 +5085,18 @@ pub(crate) fn target_contract_test_suites_with_adjacency<'a>(
         | BuiltinTarget::StaticFiles(_)
         | BuiltinTarget::StaticDocs(_)
         | BuiltinTarget::RustModels(_) => false,
-    };
-    if !enabled {
+    }
+}
+
+/// Same as [`target_contract_test_suites`], reusing a precomputed [`SchemaAdjacency`] for `ir`
+/// when available and validating exclusions/model roots without cloning when contract tests are
+/// disabled.
+pub(crate) fn target_contract_test_suites_with_adjacency<'a>(
+    spec: &BuiltinTarget,
+    ir: &'a ApiGraph,
+    adj: Option<&SchemaAdjacency<'a>>,
+) -> Result<Vec<ContractTestSuite>, CoreError> {
+    if !target_has_contract_tests(spec) {
         validate_target_graph(spec, ir)?;
         return Ok(Vec::new());
     }

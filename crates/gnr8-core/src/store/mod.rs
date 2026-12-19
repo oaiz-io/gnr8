@@ -44,12 +44,19 @@
 //! created, is full, or holds a corrupt entry is a *miss*: the caller derives the fact the one way it
 //! always could. Deleting the whole directory is always safe.
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, OpenOptions};
 
 static STORE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Abandoned store temporary files older than this age are reclaimed during namespace pruning.
+const ABANDONED_TMP_AGE: Duration = Duration::from_secs(3600);
 
 /// Overrides where the store lives, or turns sharing off.
 ///
@@ -91,14 +98,23 @@ pub enum Namespace {
 }
 
 impl Namespace {
-    /// The namespace's directory under a store root.
-    fn dir(self, root: &Path) -> PathBuf {
+    /// Relative directory segments under a store root for this namespace.
+    const fn segments(self) -> &'static [&'static str] {
         match self {
-            Self::Worker => root.join("worker"),
-            Self::GoGinSource => root.join("sources").join("go-gin"),
-            Self::GofmtMemo => root.join("gofmt"),
-            Self::EmissionMemo => root.join("emission"),
+            Self::Worker => &["worker"],
+            Self::GoGinSource => &["sources", "go-gin"],
+            Self::GofmtMemo => &["gofmt"],
+            Self::EmissionMemo => &["emission"],
         }
+    }
+
+    #[cfg(test)]
+    fn dir(self, root: &Path) -> PathBuf {
+        let mut path = root.to_path_buf();
+        for segment in self.segments() {
+            path.push(segment);
+        }
+        path
     }
 
     const fn extension(self) -> &'static str {
@@ -106,6 +122,10 @@ impl Namespace {
             Self::Worker | Self::GoGinSource | Self::GofmtMemo => "json",
             Self::EmissionMemo => "memo",
         }
+    }
+
+    fn entry_file_name(self, key: &str) -> String {
+        format!("{key}.{}", self.extension())
     }
 }
 
@@ -144,53 +164,63 @@ impl Store {
         &self.root
     }
 
-    /// The bytes recorded for `key`, or `None` when nothing is recorded.
+    /// The bytes recorded for `key`, or `None` when nothing is recorded or the path traverses a
+    /// symlink or non-regular file.
     #[must_use]
     pub fn read(&self, namespace: Namespace, key: &str) -> Option<Vec<u8>> {
-        std::fs::read(self.entry_path(namespace, key)?).ok()
+        let shard_str = shard(key)?;
+        let root_dir = self.open_root_dir()?;
+        let ns_dir = open_dir_nofollow_path(&root_dir, namespace.segments())?;
+        let shard_dir = ns_dir.open_dir_nofollow(&shard_str).ok()?;
+        let entry_name = namespace.entry_file_name(key);
+        let mut file = open_readonly_nofollow_nonblock(&shard_dir, &entry_name).ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some(bytes)
     }
 
-    /// The bytes recorded for `key`, or `None` when absent, non-regular, or larger than `max_bytes`.
+    /// The bytes recorded for `key`, or `None` when absent, non-regular, symlinked, or larger than
+    /// `max_bytes`.
     ///
-    /// Inspects `symlink_metadata` before opening (so symlinks and FIFOs are skipped) and reads
-    /// through `Read::take(max_bytes + 1)` so an oversized or concurrently growing file cannot
-    /// exhaust memory.
+    /// Opens namespace, shard, and entry through capability-relative no-follow handles (with
+    /// `O_NOFOLLOW | O_NONBLOCK` on Unix so a concurrent swap to a symlink or FIFO never redirects
+    /// or blocks) and reads through `Read::take(max_bytes + 1)` so an oversized or growing file
+    /// cannot exhaust memory.
     #[must_use]
     pub fn read_bounded(&self, namespace: Namespace, key: &str, max_bytes: u64) -> Option<Vec<u8>> {
-        use std::io::Read;
-
-        let path = self.entry_path(namespace, key)?;
-        let link_meta = std::fs::symlink_metadata(&path).ok()?;
-        if link_meta.file_type().is_symlink() || !link_meta.is_file() || link_meta.len() > max_bytes
-        {
-            return None;
-        }
-        let file = std::fs::File::open(&path).ok()?;
-        let meta = file.metadata().ok()?;
-        if !meta.is_file() || meta.len() > max_bytes {
-            return None;
-        }
-        let limit = max_bytes.saturating_add(1);
-        let mut bytes =
-            Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
-        file.take(limit).read_to_end(&mut bytes).ok()?;
-        if u64::try_from(bytes.len()).is_ok_and(|len| len <= max_bytes) {
-            Some(bytes)
-        } else {
-            None
-        }
+        let shard_str = shard(key)?;
+        let root_dir = self.open_root_dir()?;
+        let ns_dir = open_dir_nofollow_path(&root_dir, namespace.segments())?;
+        let shard_dir = ns_dir.open_dir_nofollow(&shard_str).ok()?;
+        let entry_name = namespace.entry_file_name(key);
+        read_bounded_in_dir(&shard_dir, &entry_name, max_bytes)
     }
 
     /// Record `bytes` for `key`, doing nothing at all if that is not possible.
     pub fn publish(&self, namespace: Namespace, key: &str, bytes: &[u8]) {
-        let Some(path) = self.entry_path(namespace, key) else {
+        let Some(shard_str) = shard(key) else {
             return;
         };
-        let _ = write_atomically(&path, bytes);
+        let Ok(root_dir) = self.ensure_root_dir() else {
+            return;
+        };
+        let Ok(ns_dir) = create_dir_nofollow_path(&root_dir, namespace.segments()) else {
+            return;
+        };
+        let Ok(shard_dir) = create_dir_nofollow_path(&ns_dir, &[shard_str.as_str()]) else {
+            return;
+        };
+        let entry_name = namespace.entry_file_name(key);
+        let _ = write_atomically_in_dir(&shard_dir, &entry_name, bytes);
     }
 
-    /// Record `bytes` for `key` when within `max_entry_bytes`, then prune oldest sibling entries
-    /// in `namespace` if entry count exceeds `max_entries` or total size exceeds `max_total_bytes`.
+    /// Record `bytes` for `key` when within both `max_entry_bytes` and `max_total_bytes`, then
+    /// prune oldest sibling entries in `namespace` if entry count exceeds `max_entries` or total
+    /// size exceeds `max_total_bytes`.
     pub fn publish_bounded(
         &self,
         namespace: Namespace,
@@ -200,19 +230,31 @@ impl Store {
         max_entries: usize,
         max_total_bytes: u64,
     ) {
-        if !u64::try_from(bytes.len()).is_ok_and(|len| len <= max_entry_bytes) {
+        let effective_max = max_entry_bytes.min(max_total_bytes);
+        if max_entries == 0 || !u64::try_from(bytes.len()).is_ok_and(|len| len <= effective_max) {
             return;
         }
-        let Some(path) = self.entry_path(namespace, key) else {
+        let Some(shard_str) = shard(key) else {
             return;
         };
-        if write_atomically(&path, bytes).is_err() {
+        let Ok(root_dir) = self.ensure_root_dir() else {
+            return;
+        };
+        let Ok(ns_dir) = create_dir_nofollow_path(&root_dir, namespace.segments()) else {
+            return;
+        };
+        let Ok(shard_dir) = create_dir_nofollow_path(&ns_dir, &[shard_str.as_str()]) else {
+            return;
+        };
+        let entry_name = namespace.entry_file_name(key);
+        if write_atomically_in_dir(&shard_dir, &entry_name, bytes).is_err() {
             return;
         }
         prune_namespace(
-            &namespace.dir(&self.root),
+            &ns_dir,
             namespace,
-            &path,
+            &shard_str,
+            &entry_name,
             max_entries,
             max_total_bytes,
         );
@@ -220,9 +262,20 @@ impl Store {
 
     /// Delete the entry for `key`, which a caller does when it proved the entry is not usable.
     pub fn discard(&self, namespace: Namespace, key: &str) {
-        if let Some(path) = self.entry_path(namespace, key) {
-            let _ = std::fs::remove_file(path);
-        }
+        let Some(shard_str) = shard(key) else {
+            return;
+        };
+        let Some(root_dir) = self.open_root_dir() else {
+            return;
+        };
+        let Some(ns_dir) = open_dir_nofollow_path(&root_dir, namespace.segments()) else {
+            return;
+        };
+        let Ok(shard_dir) = ns_dir.open_dir_nofollow(&shard_str) else {
+            return;
+        };
+        let entry_name = namespace.entry_file_name(key);
+        let _ = shard_dir.remove_file(&entry_name);
     }
 
     /// Where the blob whose blake3 hex digest is `hash` lives.
@@ -243,16 +296,20 @@ impl Store {
     /// could only produce the same bytes. If it has since been corrupted, the restore that reads it
     /// removes it, and the publish after that build writes it again.
     pub fn publish_blob(&self, hash: &str, source: &Path) {
-        let Some(path) = self.blob_path(hash) else {
+        let Some(shard_str) = shard(hash) else {
             return;
         };
-        if path.is_file() {
-            return;
-        }
-        let Some(parent) = path.parent() else {
+        let Ok(root_dir) = self.ensure_root_dir() else {
             return;
         };
-        if create_dir_all_private(parent).is_err() {
+        let Ok(shard_dir) = create_dir_nofollow_path(&root_dir, &["blobs", shard_str.as_str()])
+        else {
+            return;
+        };
+        if shard_dir
+            .symlink_metadata(hash)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file())
+        {
             return;
         }
         let Ok(mut src) = std::fs::File::open(source) else {
@@ -261,26 +318,53 @@ impl Store {
         let Ok(src_permissions) = src.metadata().map(|meta| meta.permissions()) else {
             return;
         };
-        let Ok((temporary, mut dst)) = create_unique_temporary(&path) else {
+        let Ok((temporary, mut dst)) = create_unique_temporary_in_dir(&shard_dir, hash) else {
             return;
         };
         let write_ok = std::io::copy(&mut src, &mut dst).is_ok()
             && dst.flush().is_ok()
             && dst.set_permissions(src_permissions).is_ok();
         drop(dst);
-        if !write_ok || std::fs::rename(&temporary, &path).is_err() {
-            let _ = std::fs::remove_file(&temporary);
+        if !write_ok || shard_dir.rename(&temporary, &shard_dir, hash).is_err() {
+            let _ = shard_dir.remove_file(&temporary);
         }
     }
 
-    /// The file an entry for `key` is stored in, or `None` when `key` is not a key this store writes.
-    fn entry_path(&self, namespace: Namespace, key: &str) -> Option<PathBuf> {
-        Some(
-            namespace
-                .dir(&self.root)
-                .join(shard(key)?)
-                .join(format!("{key}.{}", namespace.extension())),
-        )
+    fn clean_root_path(&self) -> PathBuf {
+        self.root.components().collect()
+    }
+
+    fn open_root_dir(&self) -> Option<Dir> {
+        let clean = self.clean_root_path();
+        let meta = std::fs::symlink_metadata(&clean).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return None;
+        }
+        Dir::open_ambient_dir(&clean, ambient_authority()).ok()
+    }
+
+    fn ensure_root_dir(&self) -> std::io::Result<Dir> {
+        let clean = self.clean_root_path();
+        match std::fs::symlink_metadata(&clean) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(std::io::Error::other(
+                        "store root is not a real non-symlinked directory",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                create_dir_all_private(&clean)?;
+                let meta = std::fs::symlink_metadata(&clean)?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(std::io::Error::other(
+                        "store root is not a real non-symlinked directory",
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        Dir::open_ambient_dir(&clean, ambient_authority())
     }
 }
 
@@ -297,47 +381,186 @@ fn shard(key: &str) -> Option<String> {
     Some(key.get(..2)?.to_string())
 }
 
-/// Publish `bytes` at `path` so a reader sees either the whole file or no file.
-///
-/// The temporary carries both pid and a per-process monotonic sequence created with
-/// `create_new(true)`, so concurrent writers in the same or separate processes never collide, and
-/// the rename happens inside the destination directory.
-fn write_atomically(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let Some(parent) = path.parent() else {
-        return Err(std::io::Error::other(
-            "a store entry has no parent directory",
-        ));
-    };
-    create_dir_all_private(parent)?;
-    let (temporary, mut file) = create_unique_temporary(path)?;
+fn open_dir_nofollow_path(root: &Dir, segments: &[&str]) -> Option<Dir> {
+    let mut current = root.try_clone().ok()?;
+    for segment in segments {
+        current = current.open_dir_nofollow(segment).ok()?;
+    }
+    Some(current)
+}
+
+fn create_dir_nofollow_path(root: &Dir, segments: &[&str]) -> std::io::Result<Dir> {
+    let mut current = root.try_clone()?;
+    for segment in segments {
+        match current.open_dir_nofollow(segment) {
+            Ok(next) => current = next,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = cap_std::fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use cap_std::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match current.create_dir_with(segment, &builder) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+                current = current.open_dir_nofollow(segment)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(current)
+}
+
+#[cfg(unix)]
+fn open_readonly_nofollow_nonblock(dir: &Dir, name: &str) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{openat, Mode, OFlags};
+
+    // Single atomic openat(2) with O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC:
+    // - O_NOFOLLOW rejects symlinks without a check-then-open race.
+    // - O_NONBLOCK returns immediately on a FIFO instead of blocking for a writer.
+    let owned = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    Ok(std::fs::File::from(owned))
+}
+
+#[cfg(not(unix))]
+fn open_readonly_nofollow_nonblock(dir: &Dir, name: &str) -> std::io::Result<std::fs::File> {
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    dir.open_with(name, &options)
+        .map(cap_std::fs::File::into_std)
+}
+
+/// Read a single regular file `name` inside `dir` up to `max_bytes`, never following symlinks or
+/// blocking on non-regular files (e.g. FIFOs).
+pub(crate) fn read_bounded_in_dir(dir: &Dir, name: &str, max_bytes: u64) -> Option<Vec<u8>> {
+    let file = open_readonly_nofollow_nonblock(dir, name).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(1024 * 1024));
+    file.take(limit).read_to_end(&mut bytes).ok()?;
+    if u64::try_from(bytes.len()).is_ok_and(|len| len <= max_bytes) {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+/// Read `name` under `root/<segments...>` without following symlinks in any segment or the leaf
+/// file, bounded to `max_bytes` and non-blocking on non-regular files.
+pub(crate) fn read_bounded_under(
+    root: &Path,
+    segments: &[&str],
+    name: &str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    let root_dir = Dir::open_ambient_dir(root, ambient_authority()).ok()?;
+    let leaf_dir = open_dir_nofollow_path(&root_dir, segments)?;
+    read_bounded_in_dir(&leaf_dir, name, max_bytes)
+}
+
+/// Read a single file `name` directly inside `dir` (refusing if `dir` itself is a symlink),
+/// bounded to `max_bytes` with atomic no-follow / non-blocking open.
+pub(crate) fn read_bounded_in_path(dir: &Path, name: &str, max_bytes: u64) -> Option<Vec<u8>> {
+    let clean: PathBuf = dir.components().collect();
+    let meta = std::fs::symlink_metadata(&clean).ok()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return None;
+    }
+    let handle = Dir::open_ambient_dir(&clean, ambient_authority()).ok()?;
+    read_bounded_in_dir(&handle, name, max_bytes)
+}
+
+/// Atomically write `bytes` to `name` inside `dir` using a unique `create_new(true)` temporary
+/// file with `FollowSymlinks::No`, so concurrent writers never collide and readers see either a
+/// complete record or the previous one.
+pub(crate) fn write_atomically_in_dir(dir: &Dir, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let (temporary, mut file) = create_unique_temporary_in_dir(dir, name)?;
     if let Err(err) = file.write_all(bytes).and_then(|()| file.flush()) {
         drop(file);
-        let _ = std::fs::remove_file(&temporary);
+        let _ = dir.remove_file(&temporary);
         return Err(err);
     }
     drop(file);
-    if let Err(err) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
+    if let Err(err) = dir.rename(&temporary, dir, name) {
+        let _ = dir.remove_file(&temporary);
         return Err(err);
     }
     Ok(())
 }
 
-/// Create a unique temporary file beside `path` using `create_new(true)`.
-fn create_unique_temporary(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
-    let name = path
-        .file_name()
-        .map_or_else(|| "entry".to_string(), |name| name.to_string_lossy().into());
+/// Atomically write `bytes` to `root/<segments...>/<name>`, creating missing segments safely with
+/// no-follow directory opens so symlinked directories are never written through.
+pub(crate) fn write_atomically_under(
+    root: &Path,
+    segments: &[&str],
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let root_dir = Dir::open_ambient_dir(root, ambient_authority())?;
+    let leaf_dir = create_dir_nofollow_path(&root_dir, segments)?;
+    write_atomically_in_dir(&leaf_dir, name, bytes)
+}
+
+/// Atomically write `bytes` to `dir/<name>`, creating `dir` if missing and refusing if `dir` is a
+/// symlink.
+pub(crate) fn write_atomically_in_path(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let clean: PathBuf = dir.components().collect();
+    match std::fs::symlink_metadata(&clean) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(std::io::Error::other(
+                    "cache directory is not a real non-symlinked directory",
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(&clean)?;
+            let meta = std::fs::symlink_metadata(&clean)?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(std::io::Error::other(
+                    "cache directory is not a real non-symlinked directory",
+                ));
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    let handle = Dir::open_ambient_dir(&clean, ambient_authority())?;
+    write_atomically_in_dir(&handle, name, bytes)
+}
+
+/// Create a unique temporary file beside `name` inside `dir` using `create_new(true)` and
+/// `FollowSymlinks::No`.
+fn create_unique_temporary_in_dir(
+    dir: &Dir,
+    name: &str,
+) -> std::io::Result<(String, std::fs::File)> {
     let pid = std::process::id();
     for _ in 0..32 {
         let seq = STORE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let temporary = path.with_file_name(format!(".{name}.{pid}.{seq}.tmp"));
-        match std::fs::OpenOptions::new()
+        let temporary = format!(".{name}.{pid}.{seq}.tmp");
+        let mut options = OpenOptions::new();
+        options
             .write(true)
             .create_new(true)
-            .open(&temporary)
-        {
-            Ok(file) => return Ok((temporary, file)),
+            .follow(FollowSymlinks::No);
+        match dir.open_with(&temporary, &options) {
+            Ok(file) => return Ok((temporary, file.into_std())),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),
         }
@@ -348,25 +571,54 @@ fn create_unique_temporary(path: &Path) -> std::io::Result<(PathBuf, std::fs::Fi
     ))
 }
 
-/// Best-effort bounded retention for one store namespace: remove oldest entries (never `keep`)
-/// whenever entry count exceeds `max_entries` or total bytes exceeds `max_total_bytes`.
+fn is_shard_temp_file(file_str: &str, shard_str: &str, suffix: &str) -> bool {
+    let Some(rest) = file_str
+        .strip_prefix('.')
+        .and_then(|s| s.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((before_seq, seq_str)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let Some((entry_name, pid_str)) = before_seq.rsplit_once('.') else {
+        return false;
+    };
+    if pid_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || seq_str.is_empty()
+        || !seq_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return false;
+    }
+    entry_name
+        .strip_suffix(suffix)
+        .is_some_and(|key| shard(key).as_deref() == Some(shard_str))
+}
+
+/// Best-effort bounded retention for one store namespace: remove oldest entries (never
+/// `(keep_shard, keep_name)`) whenever entry count exceeds `max_entries` or total bytes exceeds
+/// `max_total_bytes`.
 ///
-/// Traverses ONLY real non-symlinked 2-hex-char shard directories and considers ONLY real
-/// non-symlinked files matching `<valid_hex_key>.<namespace.extension()>` whose shard prefix
-/// matches the containing shard directory, so unrelated files or symlinked directories are never
-/// touched.
+/// Traverses ONLY real non-symlinked 2-hex-char shard directories via capability-relative
+/// `open_dir_nofollow`, considers ONLY real non-symlinked files matching
+/// `<valid_hex_key>.<namespace.extension()>` whose shard prefix matches the containing shard
+/// directory, and reclaims abandoned `.tmp` files older than [`ABANDONED_TMP_AGE`].
 fn prune_namespace(
-    dir: &Path,
+    ns_dir: &Dir,
     namespace: Namespace,
-    keep: &Path,
+    keep_shard: &str,
+    keep_name: &str,
     max_entries: usize,
     max_total_bytes: u64,
 ) {
-    let Ok(shards) = std::fs::read_dir(dir) else {
+    let Ok(shards) = ns_dir.read_dir(".") else {
         return;
     };
     let suffix = format!(".{}", namespace.extension());
-    let mut entries: Vec<(SystemTime, u64, PathBuf)> = Vec::new();
+    let now = SystemTime::now();
+    let mut shard_dirs: Vec<(String, Dir)> = Vec::new();
+    let mut entries: Vec<(SystemTime, u64, usize, String)> = Vec::new();
     let mut total_bytes = 0u64;
     for shard_entry in shards.flatten() {
         let shard_name = shard_entry.file_name();
@@ -376,53 +628,72 @@ fn prune_namespace(
         if shard_str.len() != 2 || !shard_str.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
-        let shard_path = shard_entry.path();
-        let Ok(shard_meta) = std::fs::symlink_metadata(&shard_path) else {
+        let Ok(shard_dir) = ns_dir.open_dir_nofollow(shard_str) else {
             continue;
         };
-        if shard_meta.file_type().is_symlink() || !shard_meta.file_type().is_dir() {
-            continue;
-        }
-        let Ok(files) = std::fs::read_dir(&shard_path) else {
+        let Ok(files) = shard_dir.read_dir(".") else {
             continue;
         };
+        let shard_idx = shard_dirs.len();
+        let mut shard_has_entries = false;
         for file_entry in files.flatten() {
             let file_name = file_entry.file_name();
             let Some(file_str) = file_name.to_str() else {
                 continue;
             };
+            let Ok(meta) = shard_dir.symlink_metadata(file_str) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let modified = meta
+                .modified()
+                .ok()
+                .map_or(SystemTime::UNIX_EPOCH, cap_std::time::SystemTime::into_std);
+            if is_shard_temp_file(file_str, shard_str, &suffix) {
+                if now
+                    .duration_since(modified)
+                    .is_ok_and(|age| age >= ABANDONED_TMP_AGE)
+                {
+                    let _ = shard_dir.remove_file(file_str);
+                }
+                continue;
+            }
             let Some(key) = file_str.strip_suffix(&suffix) else {
                 continue;
             };
             if shard(key).as_deref() != Some(shard_str) {
                 continue;
             }
-            let path = file_entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-                continue;
-            }
             let len = meta.len();
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             total_bytes = total_bytes.saturating_add(len);
-            entries.push((modified, len, path));
+            entries.push((modified, len, shard_idx, file_str.to_string()));
+            shard_has_entries = true;
+        }
+        if shard_has_entries {
+            shard_dirs.push((shard_str.to_string(), shard_dir));
         }
     }
     if entries.len() <= max_entries && total_bytes <= max_total_bytes {
         return;
     }
-    entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.2.cmp(&right.2)));
+    entries.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| shard_dirs[left.2].0.cmp(&shard_dirs[right.2].0))
+            .then_with(|| left.3.cmp(&right.3))
+    });
     let mut remaining_count = entries.len();
-    for (_, len, path) in entries {
+    for (_, len, shard_idx, file_name) in entries {
         if remaining_count <= max_entries && total_bytes <= max_total_bytes {
             break;
         }
-        if path == keep {
+        let (shard_str, shard_dir) = &shard_dirs[shard_idx];
+        if shard_str == keep_shard && file_name == keep_name {
             continue;
         }
-        if std::fs::remove_file(&path).is_ok() {
+        if shard_dir.remove_file(&file_name).is_ok() {
             remaining_count = remaining_count.saturating_sub(1);
             total_bytes = total_bytes.saturating_sub(len);
         }
@@ -868,6 +1139,133 @@ mod tests {
             "symlinked shard directory must not be followed during pruning"
         );
 
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn publish_bounded_rejects_entries_exceeding_total_budget() {
+        let root = temp_store("budget-cap");
+        let store = Store::at(&root);
+        let k_big = format!("05{}", "c".repeat(62));
+        store.publish_bounded(Namespace::EmissionMemo, &k_big, &[9u8; 3], 10, 4, 2);
+        assert_eq!(
+            store.read(Namespace::EmissionMemo, &k_big),
+            None,
+            "entry larger than max_total_bytes must not be published"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_operations_refuse_symlinked_namespace_and_shard_dirs_and_fifos() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_store("nofollow-all");
+        let store = Store::at(root.join("store"));
+        let external = root.join("external");
+        std::fs::create_dir_all(&external).unwrap();
+
+        // Case 1: Symlinked shard directory `emission/bb -> external`.
+        let ns_dir = Namespace::EmissionMemo.dir(store.root());
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let ext_key = format!("bb{}", "4".repeat(62));
+        let ext_file = external.join(format!("{ext_key}.memo"));
+        std::fs::write(&ext_file, b"untouched-external").unwrap();
+        symlink(&external, ns_dir.join("bb")).unwrap();
+
+        assert_eq!(store.read(Namespace::EmissionMemo, &ext_key), None);
+        assert_eq!(
+            store.read_bounded(Namespace::EmissionMemo, &ext_key, 1024),
+            None
+        );
+        store.publish(Namespace::EmissionMemo, &ext_key, b"overwrite");
+        store.publish_bounded(
+            Namespace::EmissionMemo,
+            &ext_key,
+            b"overwrite",
+            1024,
+            1,
+            1024,
+        );
+        store.discard(Namespace::EmissionMemo, &ext_key);
+        assert_eq!(
+            std::fs::read(&ext_file).unwrap(),
+            b"untouched-external",
+            "symlinked shard dir must never be read, overwritten, or deleted through"
+        );
+
+        // Case 2: Symlinked namespace directory `gofmt -> external_ns`.
+        let external_ns = root.join("external-ns");
+        std::fs::create_dir_all(external_ns.join("cc")).unwrap();
+        let ns_key = format!("cc{}", "5".repeat(62));
+        let ns_ext_file = external_ns.join("cc").join(format!("{ns_key}.json"));
+        std::fs::write(&ns_ext_file, b"untouched-ns").unwrap();
+        symlink(&external_ns, Namespace::GofmtMemo.dir(store.root())).unwrap();
+
+        let ns_key_2 = format!("cc{}", "6".repeat(62));
+        assert_eq!(store.read(Namespace::GofmtMemo, &ns_key), None);
+        assert_eq!(
+            store.read_bounded(Namespace::GofmtMemo, &ns_key, 1024),
+            None
+        );
+        store.publish_bounded(Namespace::GofmtMemo, &ns_key_2, b"new", 1024, 1, 1024);
+        store.discard(Namespace::GofmtMemo, &ns_key);
+        assert_eq!(
+            std::fs::read(&ns_ext_file).unwrap(),
+            b"untouched-ns",
+            "symlinked namespace dir must never be read, written, discarded, or pruned through"
+        );
+
+        // Case 3: FIFO at an entry path must return None immediately without blocking.
+        let fifo_shard = ns_dir.join("dd");
+        std::fs::create_dir_all(&fifo_shard).unwrap();
+        let fifo_key = format!("dd{}", "7".repeat(62));
+        let fifo_path = fifo_shard.join(format!("{fifo_key}.memo"));
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo available on Unix");
+        assert!(status.success());
+        assert_eq!(
+            store.read_bounded(Namespace::EmissionMemo, &fifo_key, 1024),
+            None
+        );
+        assert_eq!(store.read(Namespace::EmissionMemo, &fifo_key), None);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prune_namespace_reclaims_abandoned_temporaries_but_keeps_recent_ones() {
+        let root = temp_store("prune-tmp");
+        let store = Store::at(root.join("store"));
+        let k1 = format!("aa{}", "1".repeat(62));
+        let k2 = format!("aa{}", "2".repeat(62));
+        store.publish_bounded(Namespace::EmissionMemo, &k1, b"one", 64, 4, 1024);
+
+        let shard_dir = Namespace::EmissionMemo.dir(store.root()).join("aa");
+        let stale_tmp = shard_dir.join(format!(".{k1}.memo.9999.0.tmp"));
+        let fresh_tmp = shard_dir.join(format!(".{k1}.memo.9999.1.tmp"));
+        std::fs::write(&stale_tmp, b"abandoned").unwrap();
+        std::fs::write(&fresh_tmp, b"in-flight").unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        store.publish_bounded(Namespace::EmissionMemo, &k2, b"two", 64, 4, 1024);
+        assert!(
+            !stale_tmp.exists(),
+            "abandoned temp file older than threshold must be reclaimed"
+        );
+        assert!(
+            fresh_tmp.is_file(),
+            "recent in-flight temp file must not be touched"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

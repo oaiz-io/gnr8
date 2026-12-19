@@ -9,6 +9,21 @@ must move the minor version.
 
 ## Unreleased
 
+### Changed
+
+- **Lazy post-emission planning and `-vv` phase timings.** `gnr8 generate`, `gnr8 check`,
+  `gnr8 changes`, and `gnr8 watch` skip verification-suite planning (`RunOptions::none()`) and only
+  compute unreached-model summaries when outputs change. Passing `-vv` reports per-phase timings
+  (worker, extract, transforms, projection, emit/memo/`gofmt`, posts, verify planning, shutdown, and
+  write planning).
+- **Integrity-checked shared emission and `gofmt` memos.** Built-in emission memos (`GN8EMT02`) and
+  `gofmt` memos (`GN8FMT02`) carry BLAKE3 integrity digests over their payloads; built-in emissions
+  are also shared through the machine-global `Store` (`emission/`) under bounded entry size and
+  retention limits using no-follow, non-blocking directory-relative I/O.
+- **Under-lock no-op fast path.** Identical regenerations whose canonical manifest and on-disk
+  outputs already match skip durable generation-lease creation and manifest rewriting while
+  preserving full recovery and repair checks.
+
 ## 0.26.0 — 2026-12-17
 
 ### Breaking
