@@ -158,8 +158,10 @@ Changes in this iteration:
    above the project root, when a Go workspace (`go.work` / `GOWORK`), external `GOFLAGS`
    (`-overlay`/`-modfile`/`-toolexec`/`-C`), active `GOPACKAGESDRIVER`, concurrent `GOENV` edits,
    suppressed/mismatched `GOMOD` selection (such as `TMPDIR` equal to the module root), non-default
-   cgo/C-compiler commands, wrappers on `PATH`, or flags
-   (`CC`/`CXX`/`AR`/`GCCGO`/`CGO_CFLAGS`/`CGO_CPPFLAGS`/`PKG_CONFIG`/`CPATH` when `CGO_ENABLED != 0`),
+   cgo/C-compiler commands, wrappers or unverifiable compiler provenance on `PATH` (including
+   non-Unix platforms when `CGO_ENABLED != 0`), or flags/env settings
+   (`CC`/`CXX`/`AR`/`GCCGO`/`CGO_CFLAGS`/`CGO_CPPFLAGS`/`PKG_CONFIG`/`CPATH`/`GCC_COMPARE_DEBUG`/`CCC_OVERRIDE_OPTIONS`/`CLANG_CONFIG_PATH`
+   evaluated atomically against a pinned `GOENV` snapshot when `CGO_ENABLED != 0`),
    or cgo/SWIG in any non-`GOROOT` loaded package (main module, local
    replacement, or `GOMODCACHE` dependency) puts unbounded inputs in scope, when `go/packages`
    reports a `source.load.*` failure, or when the module tree cannot be enumerated exactly (an

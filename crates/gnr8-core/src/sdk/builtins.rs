@@ -16392,7 +16392,7 @@ func (s Server) create(c *gin.Context) {
         .expect("write core go.mod");
         std::fs::write(
             core.join("api.go"),
-            "package app\n\nimport _ \"net/http\"\n\ntype PingDTO struct{ OK bool `json:\"ok\"` }\n",
+            "package app\n\nimport _ \"runtime/cgo\"\n\ntype PingDTO struct{ OK bool `json:\"ok\"` }\n",
         )
         .expect("write api.go");
         std::fs::write(
@@ -16425,6 +16425,7 @@ func (s Server) create(c *gin.Context) {
                 ("PATH".to_string(), wrapper_path.clone()),
                 ("GOCACHE".to_string(), root.join(gocache).into_os_string()),
                 ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
             ]);
             src.load(target_cx, st).expect("load under cc wrapper")
         };
@@ -16453,6 +16454,98 @@ func (s Server) create(c *gin.Context) {
         assert!(
             fresh_failed,
             "fresh load must observe #error CONFIG_CHANGED"
+        );
+        assert_eq!(after_failed, fresh_failed);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_gcc_compare_debug_declines_stale_cache_for_stdlib_cgo() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let Some((cc_name, _)) = crate::analyze::helper::test_default_cc_for_host() else {
+            return;
+        };
+        if cc_name != "gcc" {
+            // `GCC_COMPARE_DEBUG` is specific to GCC; unit coverage for the env guard itself runs
+            // cross-platform in `analyze::helper::tests`.
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-gcc-compare-debug-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        for sub in ["core", "unused", "gc-1", "gc-2", "gc-3"] {
+            std::fs::create_dir_all(root.join(sub)).expect("mkdir test dir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let (core, unused) = (root.join("core"), root.join("unused"));
+        let config_h = unused.join("config.h");
+
+        std::fs::write(
+            core.join("go.mod"),
+            "module example.org/app\n\ngo 1.22\n\nreplace example.org/unused => ../unused\n",
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("api.go"),
+            "package app\n\nimport _ \"runtime/cgo\"\n\ntype PingDTO struct{ OK bool `json:\"ok\"` }\n",
+        )
+        .expect("write api.go");
+        std::fs::write(
+            unused.join("go.mod"),
+            "module example.org/unused\n\ngo 1.22\n",
+        )
+        .expect("write unused go.mod");
+        std::fs::write(&config_h, "#define CONFIG_OK 1\n").expect("write valid config.h");
+
+        let compare_debug = format!("-include{}", config_h.display());
+        let store = crate::store::Store::at(root.join("store"));
+        let src = GoGin::new().inputs(["."]);
+        let cx = Cx::new(core.clone());
+
+        let run_load = |gocache: &str, target_cx: &Cx, st: Option<&crate::store::Store>| {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                (
+                    "GCC_COMPARE_DEBUG".to_string(),
+                    std::ffi::OsString::from(&compare_debug),
+                ),
+                ("GOCACHE".to_string(), root.join(gocache).into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            src.load(target_cx, st)
+                .expect("load under GCC_COMPARE_DEBUG")
+        };
+
+        let warm = run_load("gc-1", &cx, Some(&store));
+        assert!(
+            !warm
+                .diagnostics
+                .iter()
+                .any(|d| d.code.starts_with("source.load.")),
+            "valid header under GCC_COMPARE_DEBUG must load cleanly: {:?}",
+            warm.diagnostics
+        );
+        assert_eq!(
+            go_gin_cache_entries(&cx).len(),
+            0,
+            "GCC_COMPARE_DEBUG must decline caching"
+        );
+
+        std::fs::write(&config_h, "#error CONFIG_CHANGED\n").expect("mutate config.h");
+        let has_load_err = |g: &crate::graph::ApiGraph| {
+            g.diagnostics.iter().any(|d| d.code == "source.load.failed")
+        };
+        let after_failed = has_load_err(&run_load("gc-2", &cx, Some(&store)));
+        let fresh_failed = has_load_err(&run_load("gc-3", &Cx::new(core), None));
+        assert!(
+            fresh_failed,
+            "fresh load must observe #error CONFIG_CHANGED under GCC_COMPARE_DEBUG"
         );
         assert_eq!(after_failed, fresh_failed);
 

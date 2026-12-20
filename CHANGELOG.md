@@ -47,9 +47,12 @@ must move the minor version.
   non-cgo template `.go` fixtures; `source.load.*` failures or empty closures; symlinked `vendor`
   trees; active `GOWORK`; external `GOFLAGS` such as `-overlay`/`-modfile`/`-toolexec`/`-C`;
   active `GOPACKAGESDRIVER`; suppressed or mismatched `GOMOD` selection (such as `TMPDIR` equal to
-  the module root or `GO111MODULE=off`); non-default cgo/C-compiler commands, wrappers on `PATH`,
-  and flags such as `CC`/`CXX`/`AR`/`GCCGO`/`CGO_CFLAGS`/`CGO_CPPFLAGS`/`PKG_CONFIG`/`CPATH` when
-  `CGO_ENABLED != 0` (skipping costly cgo flag evaluation when `CGO_ENABLED=0`);
+  the module root or `GO111MODULE=off`); non-default cgo/C-compiler commands, wrappers or
+  unverifiable compiler provenance on `PATH` (including non-Unix platforms when `CGO_ENABLED != 0`),
+  and flags/env settings such as
+  `CC`/`CXX`/`AR`/`GCCGO`/`CGO_CFLAGS`/`CGO_CPPFLAGS`/`PKG_CONFIG`/`CPATH`/`GCC_COMPARE_DEBUG`/`CCC_OVERRIDE_OPTIONS`/`CLANG_CONFIG_PATH`
+  evaluated atomically against a pinned `GOENV` snapshot when `CGO_ENABLED != 0` (skipping costly
+  cgo flag evaluation when `CGO_ENABLED=0`);
   skipped-directory imports; and unbounded/unnormalized patterns),
   brackets pre/post extraction digests before writing to cache or `Store`, verifies every loaded
   non-`GOROOT` / non-`GOMODCACHE` package directory against walked directories, hashes dangling

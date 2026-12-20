@@ -764,9 +764,10 @@ const GO_CGO_COSTLY_GUARD_SETTINGS: [&str; 6] = [
     "PKG_CONFIG",
 ];
 
-/// Process environment variables read directly by C compilers (GCC/Clang) that can alter header
-/// resolution or inject flags during cgo preprocessing without appearing in `go env`.
-const C_COMPILER_INCLUDE_ENV_VARS: [&str; 8] = [
+/// Process environment variables read directly by C compilers (GCC/Clang/Xcode `xcrun`) that can
+/// alter header resolution, inject flags, or select toolchains during cgo preprocessing without
+/// appearing in `go env`.
+const C_COMPILER_INCLUDE_ENV_VARS: [&str; 19] = [
     "CPATH",
     "C_INCLUDE_PATH",
     "CPLUS_INCLUDE_PATH",
@@ -774,7 +775,18 @@ const C_COMPILER_INCLUDE_ENV_VARS: [&str; 8] = [
     "OBJCPLUS_INCLUDE_PATH",
     "COMPILER_PATH",
     "GCC_EXEC_PREFIX",
+    "GCC_COMPARE_DEBUG",
+    "DEPENDENCIES_OUTPUT",
+    "SUNPRO_DEPENDENCIES",
+    "LIBRARY_PATH",
+    "LPATH",
     "CCC_OVERRIDE_OPTIONS",
+    "CLANG_CONFIG_PATH",
+    "CLANG_CONFIG_FILE_USER_DIR",
+    "CLANG_CONFIG_FILE_SYSTEM_DIR",
+    "SDKROOT",
+    "DEVELOPER_DIR",
+    "TOOLCHAINS",
 ];
 
 fn go_default_cc(goos: &str) -> &'static str {
@@ -864,6 +876,7 @@ fn cgo_env_declines_source_cache(
     cgo_costly_flags_decline_source_cache(env_map)
 }
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum PathLookup {
     Found(PathBuf),
@@ -871,66 +884,24 @@ enum PathLookup {
     RelativeEntryPrecedes,
 }
 
+#[cfg(unix)]
 fn find_executable_on_path(name: &str, path_env: &std::ffi::OsStr) -> PathLookup {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for dir in std::env::split_paths(path_env) {
-            if dir.as_os_str().is_empty() || !dir.is_absolute() {
-                return PathLookup::RelativeEntryPrecedes;
-            }
-            let candidate = dir.join(name);
-            if let Ok(meta) = std::fs::metadata(&candidate) {
-                if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                    return PathLookup::Found(candidate);
-                }
+    use std::os::unix::fs::PermissionsExt;
+    for dir in std::env::split_paths(path_env) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return PathLookup::RelativeEntryPrecedes;
+        }
+        let candidate = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return PathLookup::Found(candidate);
             }
         }
-        PathLookup::Missing
     }
-    #[cfg(windows)]
-    {
-        let pathext = std::env::var_os("PATHEXT")
-            .unwrap_or_else(|| std::ffi::OsString::from(".COM;.EXE;.BAT;.CMD"));
-        let exts: Vec<String> = pathext
-            .to_string_lossy()
-            .split(';')
-            .filter(|e| !e.is_empty())
-            .map(|e| {
-                if e.starts_with('.') {
-                    e.to_string()
-                } else {
-                    format!(".{e}")
-                }
-            })
-            .collect();
-        let has_ext = name.contains('.');
-        for dir in std::env::split_paths(path_env) {
-            if dir.as_os_str().is_empty() || !dir.is_absolute() {
-                return PathLookup::RelativeEntryPrecedes;
-            }
-            if has_ext {
-                let exact = dir.join(name);
-                if std::fs::metadata(&exact).is_ok_and(|m| m.is_file()) {
-                    return PathLookup::Found(exact);
-                }
-            }
-            for ext in &exts {
-                let candidate = dir.join(format!("{name}{ext}"));
-                if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
-                    return PathLookup::Found(candidate);
-                }
-            }
-        }
-        PathLookup::Missing
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (name, path_env);
-        PathLookup::Missing
-    }
+    PathLookup::Missing
 }
 
+#[cfg(unix)]
 fn has_known_compiler_wrapper_name(path: &std::path::Path) -> bool {
     let Some(stem) = path.file_stem().and_then(std::ffi::OsStr::to_str) else {
         return true;
@@ -941,6 +912,7 @@ fn has_known_compiler_wrapper_name(path: &std::path::Path) -> bool {
         .any(|wrapper| lower == *wrapper || lower.contains(wrapper))
 }
 
+#[cfg(unix)]
 fn has_native_executable_magic(path: &std::path::Path) -> bool {
     use std::io::Read;
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -960,18 +932,9 @@ fn has_native_executable_magic(path: &std::path::Path) -> bool {
                 | [0xBE | 0xBF, 0xBA, 0xFE, 0xCA]
         )
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         magic == [0x7F, b'E', b'L', b'F']
-    }
-    #[cfg(windows)]
-    {
-        magic[0] == b'M' && magic[1] == b'Z'
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = magic;
-        false
     }
 }
 
@@ -989,7 +952,9 @@ fn is_trusted_system_compiler_root(path: &std::path::Path) -> bool {
     .any(|root| path.starts_with(root))
 }
 
+#[cfg(unix)]
 fn is_verified_system_cgo_tool(candidate: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
     let Some(dir) = candidate.parent() else {
         return false;
     };
@@ -1005,77 +970,50 @@ fn is_verified_system_cgo_tool(candidate: &std::path::Path) -> bool {
     if !has_native_executable_magic(&real) {
         return false;
     }
-    #[cfg(unix)]
+    let Ok(dir_link_meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if dir_link_meta.uid() != 0
+        || (!dir_link_meta.file_type().is_symlink() && (dir_link_meta.mode() & 0o022) != 0)
+        || !is_trusted_system_compiler_root(dir)
     {
-        use std::os::unix::fs::MetadataExt;
-        let Ok(dir_link_meta) = std::fs::symlink_metadata(dir) else {
-            return false;
-        };
-        if dir_link_meta.uid() != 0
-            || (!dir_link_meta.file_type().is_symlink() && (dir_link_meta.mode() & 0o022) != 0)
-            || !is_trusted_system_compiler_root(dir)
-        {
-            return false;
-        }
-        let Ok(canon_dir) = std::fs::canonicalize(dir) else {
-            return false;
-        };
-        let Ok(canon_dir_meta) = std::fs::metadata(&canon_dir) else {
-            return false;
-        };
-        if canon_dir_meta.uid() != 0
-            || (canon_dir_meta.mode() & 0o022) != 0
-            || !is_trusted_system_compiler_root(&canon_dir)
-        {
-            return false;
-        }
-        let Ok(cand_link_meta) = std::fs::symlink_metadata(candidate) else {
-            return false;
-        };
-        if cand_link_meta.uid() != 0 {
-            return false;
-        }
-        let Ok(real_meta) = std::fs::metadata(&real) else {
-            return false;
-        };
-        real_meta.is_file()
-            && real_meta.uid() == 0
-            && (real_meta.mode() & 0o022) == 0
-            && is_trusted_system_compiler_root(&real)
+        return false;
     }
-    #[cfg(windows)]
+    let Ok(canon_dir) = std::fs::canonicalize(dir) else {
+        return false;
+    };
+    let Ok(canon_dir_meta) = std::fs::metadata(&canon_dir) else {
+        return false;
+    };
+    if canon_dir_meta.uid() != 0
+        || (canon_dir_meta.mode() & 0o022) != 0
+        || !is_trusted_system_compiler_root(&canon_dir)
     {
-        let ext_is_script = candidate
-            .extension()
-            .and_then(std::ffi::OsStr::to_str)
-            .is_some_and(|e| {
-                e.eq_ignore_ascii_case("bat")
-                    || e.eq_ignore_ascii_case("cmd")
-                    || e.eq_ignore_ascii_case("ps1")
-            });
-        if ext_is_script {
-            return false;
-        }
-        if let Ok(canon_tmp) = std::fs::canonicalize(std::env::temp_dir()) {
-            if real.starts_with(&canon_tmp) {
-                return false;
-            }
-        }
-        std::fs::metadata(&real).is_ok_and(|m| m.is_file())
+        return false;
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = real;
-        false
+    let Ok(cand_link_meta) = std::fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if cand_link_meta.uid() != 0 {
+        return false;
     }
+    let Ok(real_meta) = std::fs::metadata(&real) else {
+        return false;
+    };
+    real_meta.is_file()
+        && real_meta.uid() == 0
+        && (real_meta.mode() & 0o022) == 0
+        && is_trusted_system_compiler_root(&real)
 }
 
-/// Whether default cgo compiler tools resolved on `PATH` include any user/script/cache wrapper
-/// (for example a `gcc` wrapper script or ELF binary prepended to `PATH` that injects `-include`)
-/// or a relative `PATH` entry preceding the verified system C compiler.
+/// Whether default cgo compiler tools resolved on `PATH` cannot be verified as genuine system
+/// compilers (for example a `gcc` wrapper script or binary prepended to `PATH`, a relative `PATH`
+/// entry preceding the system compiler, or non-Unix platforms such as Windows where C compiler
+/// installation provenance cannot be established without OS ACL checks).
+#[cfg(unix)]
 fn cgo_tools_on_path_decline_cache(target_os: &str, path_env: Option<&std::ffi::OsStr>) -> bool {
     let Some(path_env) = path_env else {
-        return cfg!(unix);
+        return true;
     };
     let cc = go_default_cc(target_os);
     match find_executable_on_path(cc, path_env) {
@@ -1084,9 +1022,7 @@ fn cgo_tools_on_path_decline_cache(target_os: &str, path_env: Option<&std::ffi::
                 return true;
             }
         }
-        PathLookup::RelativeEntryPrecedes => return true,
-        PathLookup::Missing if cfg!(unix) => return true,
-        PathLookup::Missing => {}
+        PathLookup::RelativeEntryPrecedes | PathLookup::Missing => return true,
     }
     for tool in [go_default_cxx(target_os), "gccgo"] {
         if let PathLookup::Found(found) = find_executable_on_path(tool, path_env) {
@@ -1098,31 +1034,40 @@ fn cgo_tools_on_path_decline_cache(target_os: &str, path_env: Option<&std::ffi::
     false
 }
 
-fn probe_costly_cgo_flags_decline_cache(
+#[cfg(not(unix))]
+const fn cgo_tools_on_path_decline_cache(
+    _target_os: &str,
+    _path_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    // Non-Unix targets (including Windows) have no fixed root-owned system C compiler directory
+    // verifiable through Rust's standard library, so fail closed whenever cgo is enabled.
+    true
+}
+
+/// Probe the full set of Go toolchain and cgo settings (including Go's `ExtraEnvVarsCostly`
+/// flags) in one atomic `go env -json` invocation pinned to `pin`. Returns `None` if `go env`
+/// fails (for example malformed quoting in `CGO_CFLAGS` while `CGO_ENABLED != 0`).
+fn probe_full_toolchain_with_pin(
     go_bin: &str,
     target_dir: &str,
-    pin: Option<&TempGoEnvPin>,
-) -> bool {
+    pin: &TempGoEnvPin,
+) -> Option<GoToolchain> {
     let mut cmd = Command::new(go_bin);
     cmd.arg("env")
         .arg("-json")
+        .args(GO_ENV_SETTINGS)
+        .args(GO_HELPER_DOWNLOAD_ENV_SETTINGS)
+        .args(GO_CGO_NONCOSTLY_GUARD_SETTINGS)
         .args(GO_CGO_COSTLY_GUARD_SETTINGS)
+        .arg("GOROOT")
+        .arg("GOWORK")
+        .arg("GOMOD")
+        .arg("GOENV")
         .current_dir(target_dir);
     apply_resolved_tmpdir(&mut cmd);
     apply_test_go_env_isolation(&mut cmd);
-    if let Some(pin) = pin {
-        pin.apply(&mut cmd);
-    }
-    let Ok(output) = cmd.output() else {
-        return true;
-    };
-    if !output.status.success() {
-        return true;
-    }
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&output.stdout) else {
-        return true;
-    };
-    cgo_costly_flags_decline_source_cache(&map)
+    pin.apply(&mut cmd);
+    go_toolchain_with_command(cmd).ok()
 }
 
 #[cfg(test)]
@@ -1244,12 +1189,18 @@ fn apply_test_go_env_isolation(cmd: &mut Command) {
 fn apply_test_go_env_isolation(_cmd: &mut Command) {}
 
 fn ambient_c_compiler_env_declines_cache(cgo_enabled: &str) -> bool {
-    if cgo_enabled == "0" || test_go_env_isolation_active() {
+    if cgo_enabled == "0" {
         return false;
     }
-    C_COMPILER_INCLUDE_ENV_VARS
-        .iter()
-        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+    C_COMPILER_INCLUDE_ENV_VARS.iter().any(|var| {
+        if let Some(overridden) = test_go_env_override(var) {
+            !overridden.is_empty()
+        } else if test_go_env_isolation_active() {
+            false
+        } else {
+            std::env::var_os(var).is_some_and(|v| !v.is_empty())
+        }
+    })
 }
 
 /// Normalize relative ambient temporary directory env vars (`TMPDIR`, `GOTMPDIR`, plus Windows
@@ -1633,6 +1584,21 @@ fn go_toolchain_with_command(mut cmd: Command) -> Result<GoToolchain, CoreError>
     go_toolchain_from_env(&String::from_utf8_lossy(&output.stdout))
 }
 
+fn probe_path_and_ambient_cgo_env_decline(tc: &GoToolchain) -> bool {
+    let cgo_disabled = tc.identity.lines().any(|line| line == "CGO_ENABLED=\"0\"");
+    if cgo_disabled || tc.has_uncacheable_cgo_env {
+        return false;
+    }
+    let path_declines = if let Some(overridden_path) = test_go_env_override("PATH") {
+        cgo_tools_on_path_decline_cache(&tc.target_os, Some(overridden_path.as_os_str()))
+    } else if test_go_env_isolation_active() {
+        false
+    } else {
+        cgo_tools_on_path_decline_cache(&tc.target_os, std::env::var_os("PATH").as_deref())
+    };
+    ambient_c_compiler_env_declines_cache("1") || path_declines
+}
+
 fn go_toolchain_with_pin(
     go_bin: &str,
     target_dir: &str,
@@ -1655,22 +1621,42 @@ fn go_toolchain_with_pin(
         pin.apply(&mut cmd);
     }
     let mut tc = go_toolchain_with_command(cmd)?;
-    let cgo_disabled = tc.identity.lines().any(|line| line == "CGO_ENABLED=\"0\"");
-    if !cgo_disabled && !tc.has_uncacheable_cgo_env {
-        let costly_declines = probe_costly_cgo_flags_decline_cache(go_bin, target_dir, pin);
-        let path_declines = if let Some(overridden_path) = test_go_env_override("PATH") {
-            cgo_tools_on_path_decline_cache(&tc.target_os, Some(overridden_path.as_os_str()))
-        } else if test_go_env_isolation_active() {
-            false
-        } else {
-            cgo_tools_on_path_decline_cache(&tc.target_os, std::env::var_os("PATH").as_deref())
-        };
-        if costly_declines || ambient_c_compiler_env_declines_cache("1") || path_declines {
+    let initial_cgo_disabled = tc.identity.lines().any(|line| line == "CGO_ENABLED=\"0\"");
+
+    let owned_snap_and_pin = pin.is_none().then(|| {
+        let snap = snapshot_goenv_file(&tc.goenv, target_dir);
+        let owned_pin = TempGoEnvPin::from_snapshot(&snap);
+        (snap, owned_pin)
+    });
+    if let Some((snap, owned_pin)) = &owned_snap_and_pin {
+        if !owned_pin.is_pinned() {
+            // An unreadable/oversized/special GOENV file cannot be pinned consistently.
             tc.has_uncacheable_cgo_env = true;
+            tc.goenv_snapshot = snap.clone();
+            return Ok(tc);
         }
     }
-    if pin.is_none() {
-        tc.goenv_snapshot = snapshot_goenv_file(&tc.goenv, target_dir);
+    let active_pin = pin.or_else(|| owned_snap_and_pin.as_ref().map(|(_, p)| p));
+    if !initial_cgo_disabled && !tc.has_uncacheable_cgo_env {
+        if let Some(active_pin) = active_pin {
+            let real_goenv = tc.goenv.clone();
+            if let Some(mut full) = probe_full_toolchain_with_pin(go_bin, target_dir, active_pin) {
+                full.goenv = real_goenv;
+                tc = full;
+            } else {
+                tc.has_uncacheable_cgo_env = true;
+            }
+        }
+    }
+    if probe_path_and_ambient_cgo_env_decline(&tc) {
+        tc.has_uncacheable_cgo_env = true;
+    }
+    if let Some((snap, _)) = owned_snap_and_pin {
+        if snapshot_goenv_file(&tc.goenv, target_dir) != snap {
+            // GOENV mutated concurrently during toolchain probing; decline caching.
+            tc.has_uncacheable_cgo_env = true;
+        }
+        tc.goenv_snapshot = snap;
     }
     Ok(tc)
 }
@@ -5252,6 +5238,120 @@ mod tests {
             );
 
             let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn go_toolchain_atomic_goenv_probe_rejects_split_state_transition() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _iso = super::super::test_isolate_ambient_cgo_env();
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-goenv-split-race-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&root).expect("mkdir root");
+            let root = std::fs::canonicalize(&root).expect("canonicalize root");
+            std::fs::write(root.join("go.mod"), "module example.org/split\n\ngo 1.22\n")
+                .expect("write go.mod");
+
+            let goenv_path = root.join("go.env");
+            let goenv_next = root.join("go.env.next");
+            let marker = root.join("swapped");
+            std::fs::write(
+                &goenv_path,
+                "CGO_ENABLED=1\nCGO_CFLAGS=-include /tmp/unused/config.h\n",
+            )
+            .expect("write initial goenv");
+            std::fs::write(
+                &goenv_next,
+                "CGO_ENABLED=1\nCC=gcc -include /tmp/unused/config.h\n",
+            )
+            .expect("write next goenv");
+
+            let sys_path = std::env::var_os("PATH").unwrap_or_default();
+            let real_go = match super::super::find_executable_on_path("go", &sys_path) {
+                super::super::PathLookup::Found(path) => path,
+                other => {
+                    assert_eq!(
+                        other,
+                        super::super::PathLookup::Found(std::path::PathBuf::new()),
+                        "go binary not found on PATH"
+                    );
+                    return;
+                }
+            };
+            let go_wrapper = root.join("go-wrapper");
+            std::fs::write(
+                &go_wrapper,
+                format!(
+                    "#!/bin/sh\n'{}' \"$@\"\nrc=$?\nif [ ! -f '{}' ]; then\n  : > '{}'\n  mv '{}' '{}'\nfi\nexit $rc\n",
+                    real_go.display(),
+                    marker.display(),
+                    marker.display(),
+                    goenv_next.display(),
+                    goenv_path.display()
+                ),
+            )
+            .expect("write go wrapper");
+            std::fs::set_permissions(&go_wrapper, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod go wrapper");
+
+            let _override = super::super::test_override_go_env(vec![(
+                "GOENV".to_string(),
+                goenv_path.into_os_string(),
+            )]);
+            let tc = super::super::go_toolchain(
+                go_wrapper.to_str().expect("utf8 wrapper"),
+                root.to_str().expect("utf8 root"),
+            )
+            .expect("atomic go_toolchain probe");
+            assert!(
+                tc.has_uncacheable_cgo_env,
+                "swapping GOENV from CGO_CFLAGS to CC between probes must never produce a cacheable hybrid"
+            );
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn ambient_c_compiler_env_guard_covers_gcc_compare_debug_and_clang_configs() {
+            let _iso = super::super::test_isolate_ambient_cgo_env();
+            for (var, val) in [
+                ("GCC_COMPARE_DEBUG", "-include/tmp/unused/config.h"),
+                ("CLANG_CONFIG_PATH", "/tmp/unused/clang.cfg"),
+                ("CCC_OVERRIDE_OPTIONS", "+-include /tmp/unused/config.h"),
+                ("CPATH", "/tmp/unused"),
+                ("DEVELOPER_DIR", "/tmp/fake-xcode"),
+            ] {
+                let _ov = super::super::test_override_go_env(vec![(
+                    var.to_string(),
+                    std::ffi::OsString::from(val),
+                )]);
+                assert!(
+                    super::super::ambient_c_compiler_env_declines_cache("1"),
+                    "{var} must decline caching when cgo is enabled"
+                );
+                assert!(
+                    !super::super::ambient_c_compiler_env_declines_cache("0"),
+                    "{var} must be ignored when cgo is disabled"
+                );
+            }
+        }
+
+        #[test]
+        #[cfg(not(unix))]
+        fn cgo_tools_on_path_declines_without_verified_compiler_provenance() {
+            assert!(
+                super::super::cgo_tools_on_path_decline_cache(
+                    "windows",
+                    std::env::var_os("PATH").as_deref()
+                ),
+                "non-Unix targets must decline cgo caching without verified compiler provenance"
+            );
         }
     }
 }
