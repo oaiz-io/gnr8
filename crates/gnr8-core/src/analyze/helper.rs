@@ -941,10 +941,6 @@ fn find_executable_on_path(name: &str, path_env: &std::ffi::OsStr) -> PathLookup
     if path_env.is_empty() {
         return PathLookup::Missing;
     }
-    let is_exec_file = |candidate: &std::path::Path| {
-        std::fs::metadata(candidate)
-            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
-    };
     for dir in std::env::split_paths(path_env) {
         if dir.as_os_str().is_empty()
             || !dir.is_absolute()
@@ -957,8 +953,19 @@ fn find_executable_on_path(name: &str, path_env: &std::ffi::OsStr) -> PathLookup
         }
         let cleaned = lexical_clean_path(&dir);
         let candidate = cleaned.join(name);
-        if is_exec_file(&candidate) {
-            return PathLookup::Found(candidate);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            let any_exec_bit = (meta.permissions().mode() & 0o111) != 0;
+            let can_exec = rustix::fs::access(&candidate, rustix::fs::Access::EXEC_OK).is_ok();
+            if !meta.is_dir() && (any_exec_bit || can_exec) {
+                if meta.is_file() && any_exec_bit && can_exec {
+                    return PathLookup::Found(candidate);
+                }
+                // Executable non-directory special file (such as an executable FIFO) or
+                // mode/access disagreement (such as `0o001`/`0o010` owned by the current user,
+                // ACL/root-executable `0o644`, or a `noexec` mount): Go's `exec.LookPath` and
+                // `execve` disagree on whether this entry is selected; never skip past or open it.
+                return PathLookup::AmbiguousEntryPrecedes;
+            }
         }
     }
     PathLookup::Missing
@@ -976,11 +983,34 @@ fn has_known_compiler_wrapper_name(path: &std::path::Path) -> bool {
 }
 
 #[cfg(unix)]
-fn has_native_executable_magic(path: &std::path::Path) -> bool {
+fn has_verified_native_executable_magic(
+    real: &std::path::Path,
+    expected_meta: &std::fs::Metadata,
+) -> bool {
+    use rustix::fs::{openat, Mode, OFlags, CWD};
     use std::io::Read;
-    let Ok(mut file) = std::fs::File::open(path) else {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(fd) = openat(
+        CWD,
+        real,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
         return false;
     };
+    let mut file = std::fs::File::from(fd);
+    let Ok(fd_meta) = file.metadata() else {
+        return false;
+    };
+    if !fd_meta.is_file()
+        || fd_meta.dev() != expected_meta.dev()
+        || fd_meta.ino() != expected_meta.ino()
+        || fd_meta.uid() != 0
+        || (fd_meta.mode() & 0o022) != 0
+    {
+        return false;
+    }
     let mut magic = [0u8; 4];
     if file.read_exact(&mut magic).is_err() {
         return false;
@@ -1038,16 +1068,7 @@ fn is_verified_system_cgo_tool(candidate: &std::path::Path) -> bool {
     let Some(dir) = candidate.parent() else {
         return false;
     };
-    if !dir.is_absolute() {
-        return false;
-    }
-    let Ok(real) = std::fs::canonicalize(candidate) else {
-        return false;
-    };
-    if has_known_compiler_wrapper_name(candidate) || has_known_compiler_wrapper_name(&real) {
-        return false;
-    }
-    if !has_native_executable_magic(&real) {
+    if !dir.is_absolute() || !is_trusted_system_compiler_root(dir) {
         return false;
     }
     let Ok(dir_link_meta) = std::fs::symlink_metadata(dir) else {
@@ -1055,7 +1076,6 @@ fn is_verified_system_cgo_tool(candidate: &std::path::Path) -> bool {
     };
     if dir_link_meta.uid() != 0
         || (!dir_link_meta.file_type().is_symlink() && (dir_link_meta.mode() & 0o022) != 0)
-        || !is_trusted_system_compiler_root(dir)
     {
         return false;
     }
@@ -1077,13 +1097,22 @@ fn is_verified_system_cgo_tool(candidate: &std::path::Path) -> bool {
     if cand_link_meta.uid() != 0 {
         return false;
     }
-    let Ok(real_meta) = std::fs::metadata(&real) else {
+    let Ok(real) = std::fs::canonicalize(candidate) else {
         return false;
     };
-    real_meta.is_file()
-        && real_meta.uid() == 0
-        && (real_meta.mode() & 0o022) == 0
-        && is_trusted_system_compiler_root(&real)
+    if has_known_compiler_wrapper_name(candidate)
+        || has_known_compiler_wrapper_name(&real)
+        || !is_trusted_system_compiler_root(&real)
+    {
+        return false;
+    }
+    let Ok(real_meta) = std::fs::symlink_metadata(&real) else {
+        return false;
+    };
+    if !real_meta.file_type().is_file() || real_meta.uid() != 0 || (real_meta.mode() & 0o022) != 0 {
+        return false;
+    }
+    has_verified_native_executable_magic(&real, &real_meta)
 }
 
 #[cfg(unix)]
@@ -1115,8 +1144,11 @@ fn compiler_resolved_subtools_decline_cache(
                 PathLookup::Found(_) | PathLookup::Missing => {}
             }
         } else {
-            let resolved_path = lexical_clean_path(std::path::Path::new(&resolved_os));
-            if !is_verified_system_cgo_tool(&resolved_path) {
+            // Pass the compiler's returned path verbatim (not lexically cleaned) because the
+            // compiler executes it physically via `execve`, so a `symlink/..` cannot collapse
+            // into a trusted system root.
+            let resolved_path = std::path::Path::new(&resolved_os);
+            if !is_verified_system_cgo_tool(resolved_path) {
                 return true;
             }
         }
@@ -1812,6 +1844,71 @@ fn go_toolchain_with_command(mut cmd: Command) -> Result<GoToolchain, CoreError>
     go_toolchain_from_env(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Whether a bare `go` executable command name has an ambiguous `PATH` resolution (relative,
+/// empty, `..`-bearing, or special-file entry preceding it) where Rust's `execvp` and Go's
+/// lexical `exec.LookPath` could select different `go` binaries.
+fn go_executable_on_path_is_ambiguous(go_bin: &str, path_env: Option<&std::ffi::OsStr>) -> bool {
+    let bin_path = std::path::Path::new(go_bin);
+    if bin_path.components().count() != 1
+        || !matches!(
+            bin_path.components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        return false;
+    }
+    let Some(path_env) = path_env else {
+        return true;
+    };
+    if path_env.is_empty() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        !matches!(
+            find_executable_on_path(go_bin, path_env),
+            PathLookup::Found(_)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        use std::path::Component;
+        let pathext = std::env::var_os("PATHEXT")
+            .unwrap_or_else(|| std::ffi::OsString::from(".COM;.EXE;.BAT;.CMD"));
+        let exts: Vec<String> = pathext
+            .to_string_lossy()
+            .split(';')
+            .filter(|e| !e.is_empty())
+            .map(|e| {
+                if e.starts_with('.') {
+                    e.to_string()
+                } else {
+                    format!(".{e}")
+                }
+            })
+            .collect();
+        let has_ext = go_bin.contains('.');
+        for dir in std::env::split_paths(path_env) {
+            if dir.as_os_str().is_empty()
+                || !dir.is_absolute()
+                || dir.components().any(|c| matches!(c, Component::ParentDir))
+            {
+                return true;
+            }
+            if has_ext && dir.join(go_bin).is_file() {
+                return false;
+            }
+            if exts
+                .iter()
+                .any(|ext| dir.join(format!("{go_bin}{ext}")).is_file())
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 fn probe_path_and_ambient_cgo_env_decline(tc: &GoToolchain) -> bool {
     let cgo_disabled = tc.identity.lines().any(|line| line == "CGO_ENABLED=\"0\"");
     if cgo_disabled || tc.has_uncacheable_cgo_env {
@@ -1871,7 +1968,21 @@ fn go_toolchain_with_pin(
         return Ok(tc);
     }
 
-    // 3. Only when effective CGO_ENABLED != "0" (from the pinned reading), probe costly cgo flags
+    // 3. Always verify `go` itself resolves unambiguously on `PATH` (independent of CGO_ENABLED),
+    //    so Rust's `go env` probe and `go/packages` cannot diverge on a `..`-bearing or special
+    //    `PATH` entry.
+    let go_path_ambiguous = if let Some(overridden_path) = test_go_env_override("PATH") {
+        go_executable_on_path_is_ambiguous(go_bin, Some(overridden_path.as_os_str()))
+    } else if test_go_env_isolation_active() {
+        false
+    } else {
+        go_executable_on_path_is_ambiguous(go_bin, std::env::var_os("PATH").as_deref())
+    };
+    if go_path_ambiguous {
+        tc.has_uncacheable_cgo_env = true;
+    }
+
+    // 4. Only when effective CGO_ENABLED != "0" (from the pinned reading), probe costly cgo flags
     //    under the exact same immutable `active_pin` and check ambient compiler env + PATH tools.
     let cgo_disabled = tc.identity.lines().any(|line| line == "CGO_ENABLED=\"0\"");
     if !cgo_disabled && !tc.has_uncacheable_cgo_env {
@@ -1881,7 +1992,7 @@ fn go_toolchain_with_pin(
         }
     }
 
-    // 4. If the user's GOENV file mutated while we were probing, decline caching.
+    // 5. If the user's GOENV file mutated while we were probing, decline caching.
     if let Some((ref real_goenv, ref snap, _)) = owned_pin_state {
         if snapshot_goenv_file(real_goenv, target_dir) != *snap {
             tc.has_uncacheable_cgo_env = true;
@@ -5796,6 +5907,27 @@ mod tests {
                     super::super::cgo_tools_on_path_decline_cache(target_os, Some(&joined)),
                     "uncleaned PATH entry reaching {cc_name} wrapper must decline caching"
                 );
+            }
+
+            // A `0o001` file owned by a non-root user satisfies Go's `mode & 0o111 != 0` check
+            // (so `exec.LookPath` selects it and fails with EACCES) while `execve` skips it.
+            // Verify `go_executable_on_path_is_ambiguous` treats it as ambiguous.
+            if rustix::process::geteuid().as_raw() != 0 {
+                let no_owner_exec_dir = root.join("no-owner-exec");
+                std::fs::create_dir_all(&no_owner_exec_dir).expect("mkdir no-owner-exec");
+                let bad_go = no_owner_exec_dir.join("go");
+                std::fs::write(&bad_go, "#!/bin/sh\nexit 0\n").expect("write bad go");
+                std::fs::set_permissions(&bad_go, std::fs::Permissions::from_mode(0o001))
+                    .expect("chmod 0o001");
+                let joined = std::env::join_paths(
+                    std::iter::once(no_owner_exec_dir).chain(std::env::split_paths(&sys_path)),
+                )
+                .expect("join PATH");
+                assert!(
+                    super::super::go_executable_on_path_is_ambiguous("go", Some(&joined)),
+                    "mode-0o001 go entry must be treated as ambiguous between LookPath and execve"
+                );
+                let _ = std::fs::set_permissions(&bad_go, std::fs::Permissions::from_mode(0o600));
             }
 
             let _ = std::fs::remove_dir_all(&root);

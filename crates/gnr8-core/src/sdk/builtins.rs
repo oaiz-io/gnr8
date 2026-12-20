@@ -2222,7 +2222,9 @@ fn dir_has_gopackagesdriver(dir: &Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        dir.join("gopackagesdriver").is_file()
+        // Match Go's Unix `exec.LookPath` (`!m.IsDir()`), so an executable non-directory special
+        // file such as an executable FIFO declines caching without ever being opened.
+        std::fs::metadata(dir.join("gopackagesdriver")).is_ok_and(|meta| !meta.is_dir())
     }
 }
 
@@ -17259,7 +17261,7 @@ func (s Server) create(c *gin.Context) {
         use std::os::unix::fs::PermissionsExt;
 
         let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
-        let Some((cc_name, real_cc)) = crate::analyze::helper::test_default_cc_for_host() else {
+        let Some((_, real_cc)) = crate::analyze::helper::test_default_cc_for_host() else {
             return;
         };
         let as_out = std::process::Command::new(&real_cc)
@@ -17297,7 +17299,9 @@ func (s Server) create(c *gin.Context) {
                 .any(|d| d.code.starts_with("source.load.")));
         }
 
-        // 2. Prepend a failing assembler wrapper matching the compiler's resolved assembler name.
+        // 2. Prepend a failing assembler wrapper matching the compiler's resolved assembler name
+        //    and compare the pre-warmed load against an uncached control under the exact same
+        //    compiler configuration (works for both GCC and Clang/integrated-assembler setups).
         let fake_as = bin.join(&as_name);
         std::fs::write(&fake_as, "#!/bin/sh\necho AS_WRAPPER_HIT >&2\nexit 1\n")
             .expect("write fake as");
@@ -17308,35 +17312,213 @@ func (s Server) create(c *gin.Context) {
         let wrapped_path =
             std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&sys_path)))
                 .expect("join PATH");
-        {
+        let run_wrapped = |gocache: &str| {
             let _env = crate::analyze::helper::test_override_go_env(vec![
-                ("PATH".to_string(), wrapped_path),
-                ("GOCACHE".to_string(), root.join("gc-1").into_os_string()),
+                ("PATH".to_string(), wrapped_path.clone()),
+                ("GOCACHE".to_string(), root.join(gocache).into_os_string()),
                 ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
                 ("GOFLAGS".to_string(), std::ffi::OsString::new()),
             ]);
-            let loaded = src.load(&cx, None).expect("load under failing assembler");
-            if cc_name == "gcc" {
-                assert!(
-                    loaded
-                        .diagnostics
-                        .iter()
-                        .any(|d| d.code == "source.load.failed"),
-                    "failing {} on PATH must bypass warm cache and observe assembler error",
-                    as_name.to_string_lossy()
-                );
-            }
-            let _ = std::fs::remove_dir_all(core.join(".gnr8"));
-            let _ = src
-                .load(&cx, None)
-                .expect("uncached load under failing assembler");
-            assert_eq!(
-                go_gin_cache_entries(&cx).len(),
-                0,
-                "wrapped {} on PATH must decline caching",
-                as_name.to_string_lossy()
+            src.load(&cx, None).expect("load under failing assembler")
+        };
+        let has_err = |g: &crate::graph::ApiGraph| {
+            g.diagnostics.iter().any(|d| d.code == "source.load.failed")
+        };
+        let warm_failed = has_err(&run_wrapped("gc-1"));
+        let _ = std::fs::remove_dir_all(core.join(".gnr8"));
+        let fresh_failed = has_err(&run_wrapped("gc-2"));
+        assert_eq!(
+            warm_failed,
+            fresh_failed,
+            "warm load under wrapped {} must match uncached load",
+            as_name.to_string_lossy()
+        );
+        assert_eq!(
+            go_gin_cache_entries(&cx).len(),
+            0,
+            "wrapped {} on PATH must decline caching",
+            as_name.to_string_lossy()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_divergent_go_path_declines_store_publication() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let Some(real_go) = crate::analyze::helper::test_find_executable_on_path("go") else {
+            return;
+        };
+        let Some(real_go_dir) = real_go.parent() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-divergent-go-path-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        for sub in ["app", "a/b", "wrap", "store"] {
+            std::fs::create_dir_all(root.join(sub)).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let (app, wrap, store_dir) = (root.join("app"), root.join("wrap"), root.join("store"));
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(app.join("app.go"), "package app\n").expect("write app.go");
+        std::fs::write(
+            app.join("preview.go"),
+            "//go:build preview\n\npackage app\n\ntype PreviewDTO struct { Flag bool `json:\"flag\"` }\n",
+        )
+        .expect("write preview.go");
+
+        let hop = root.join("a/b/hop");
+        symlink("/", &hop).expect("symlink hop -> /");
+        let stripped_go_dir = real_go_dir.strip_prefix("/").expect("abs go dir");
+        let diverging_go_dir = hop.join("..").join(stripped_go_dir);
+
+        let fake_go = wrap.join("go");
+        std::fs::write(
+            &fake_go,
+            format!(
+                "#!/bin/sh\nGOFLAGS=-tags=preview exec '{}' \"$@\"\n",
+                real_go.display()
+            ),
+        )
+        .expect("write go wrapper");
+        std::fs::set_permissions(&fake_go, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod go wrapper");
+
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        let diverging_path = std::env::join_paths(
+            [diverging_go_dir, wrap]
+                .into_iter()
+                .chain(std::env::split_paths(&sys_path)),
+        )
+        .expect("join PATH");
+        let store = crate::store::Store::at(&store_dir);
+        let src = GoGin::new().inputs(["."]);
+
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), diverging_path),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let cx = Cx::new(app.clone());
+            let _ = src.load(&cx, Some(&store)).expect("divergent PATH load");
+            assert_eq!(go_gin_cache_entries(&cx).len(), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(app.join(".gnr8"));
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let ordinary = src
+                .load(&Cx::new(app), Some(&store))
+                .expect("ordinary PATH load");
+            assert!(
+                !ordinary.schemas.iter().any(|s| s.name == "PreviewDTO"),
+                "ordinary PATH must never inherit PreviewDTO published under divergent go PATH"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_fifo_compiler_subtool_and_driver_never_hang_or_serve_stale() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let Some((cc_name, real_cc)) = crate::analyze::helper::test_default_cc_for_host() else {
+            return;
+        };
+        let (root, core, _) = make_stdlib_cgo_unused_replace_fixture("gnr8-go-fifo-guards");
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        let make_fifo = |path: &std::path::Path| {
+            let status = std::process::Command::new("mkfifo")
+                .args(["-m", "755"])
+                .arg(path)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed for {}", path.display());
+        };
+        let prepend = |dir: PathBuf| {
+            std::env::join_paths(std::iter::once(dir).chain(std::env::split_paths(&sys_path)))
+                .expect("join PATH")
+        };
+
+        let src = GoGin::new().inputs(["."]).packages([".", "runtime/cgo"]);
+        let cx = Cx::new(core.clone());
+
+        // Case A: executable FIFO matching compiler's resolved assembler must never block on open.
+        if let Ok(as_out) = std::process::Command::new(&real_cc)
+            .arg("-print-prog-name=as")
+            .output()
+        {
+            let s = String::from_utf8_lossy(&as_out.stdout).trim().to_string();
+            if as_out.status.success() {
+                if let Some(as_name) = std::path::Path::new(&s).file_name() {
+                    let fifo_as_dir = root.join("fifo-as");
+                    std::fs::create_dir_all(&fifo_as_dir).expect("mkdir fifo-as");
+                    make_fifo(&fifo_as_dir.join(as_name));
+                    let _env = crate::analyze::helper::test_override_go_env(vec![
+                        ("PATH".to_string(), prepend(fifo_as_dir)),
+                        ("GOCACHE".to_string(), root.join("gc-1").into_os_string()),
+                        ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                        ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                    ]);
+                    let _ = src.load(&cx, None);
+                    assert_eq!(go_gin_cache_entries(&cx).len(), 0);
+                }
+            }
+        }
+
+        // Case B: pre-warm clean cache, then executable FIFO named `gcc`/`clang` must bypass it.
+        let _ = std::fs::remove_dir_all(core.join(".gnr8"));
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("GOCACHE".to_string(), root.join("gc-base").into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let _ = src.load(&cx, None).expect("warm baseline");
+            assert_eq!(go_gin_cache_entries(&cx).len(), 1);
+        }
+        let fifo_cc_dir = root.join("fifo-cc");
+        std::fs::create_dir_all(&fifo_cc_dir).expect("mkdir fifo-cc");
+        make_fifo(&fifo_cc_dir.join(cc_name));
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), prepend(fifo_cc_dir)),
+                ("GOCACHE".to_string(), root.join("gc-2").into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let loaded = src.load(&cx, None).expect("load with FIFO cc on PATH");
+            assert!(
+                loaded
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "source.load.failed"),
+                "executable FIFO named {cc_name} must bypass warm cache"
+            );
+        }
+
+        // Case C: executable FIFO named `gopackagesdriver` must decline caching without opening.
+        let fifo_drv_dir = root.join("fifo-drv");
+        std::fs::create_dir_all(&fifo_drv_dir).expect("mkdir fifo-drv");
+        make_fifo(&fifo_drv_dir.join("gopackagesdriver"));
+        assert!(super::go_packages_driver_active_from(
+            None,
+            Some(&prepend(fifo_drv_dir)),
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }
