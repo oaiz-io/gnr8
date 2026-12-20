@@ -92,9 +92,14 @@ fn sweep_stale_stores(tmp_root: &Path, prefix: &str, current: &Path) {
             continue;
         };
         if lock_file.try_lock_exclusive().is_ok() {
-            let _ = std::fs::remove_dir_all(&path);
+            let removed = match std::fs::remove_dir_all(&path) {
+                Ok(()) => true,
+                Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+            };
             drop(lock_file);
-            let _ = std::fs::remove_file(&lock_path);
+            if removed {
+                let _ = std::fs::remove_file(&lock_path);
+            }
         }
     }
 }

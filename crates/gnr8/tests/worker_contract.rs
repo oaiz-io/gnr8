@@ -1251,4 +1251,31 @@ fn assert_stdio_conflict_rejected(root: &std::path::Path, out_dir: &std::path::P
         stderr_text.contains("same regular file as stderr"),
         "{stderr_text}"
     );
+
+    // Cross-stream collision (stdout and stderr targeting the same regular file with
+    // `--markdown-output /dev/stderr`) must fail closed with a non-circular message.
+    let shared_log = out_dir.join("shared-stdio.log");
+    let shared_out = std::fs::File::create(&shared_log).unwrap();
+    let shared_err = shared_out.try_clone().unwrap();
+    let cross_collision = Command::new(env!("CARGO_BIN_EXE_gnr8"))
+        .current_dir(root)
+        .args([
+            "--json",
+            "changes",
+            "--base",
+            "HEAD",
+            "--markdown-output",
+            "/dev/stderr",
+        ])
+        .stdout(std::process::Stdio::from(shared_out))
+        .stderr(std::process::Stdio::from(shared_err))
+        .output()
+        .unwrap();
+    assert_eq!(cross_collision.status.code(), Some(2));
+    let shared_text = std::fs::read_to_string(&shared_log).unwrap();
+    assert!(
+        shared_text.contains("stdout and stderr resolve to the same regular file")
+            && !shared_text.contains("use /dev/"),
+        "{shared_text}"
+    );
 }

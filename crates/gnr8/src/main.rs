@@ -508,6 +508,16 @@ fn check_distinct_from_stdio_with(
         }
         if let Some(meta) = stdio_meta.filter(|m| m.file_type().is_file()) {
             if dest_meta.dev() == meta.dev() && dest_meta.ino() == meta.ino() {
+                if matches!(
+                    dest.stream(),
+                    Some(DirectStream::Stdout | DirectStream::Stderr)
+                ) {
+                    bail!(
+                        "{label} ({}) conflicts because stdout and stderr resolve to the same \
+                         regular file; redirect one stream elsewhere or pass a distinct file path",
+                        raw.display()
+                    );
+                }
                 bail!(
                     "{label} ({}) resolves to the same regular file as {stream_name}; pass a \
                      distinct path or use {hint}",
@@ -4200,10 +4210,10 @@ ModuleNotFoundError: No module named 'pydantic'"
                 .expect_err(
                     "/dev/stdout must fail closed when stderr targets the same regular file",
                 );
+                let stdout_msg = stdout_vs_stderr.to_string();
                 assert!(
-                    stdout_vs_stderr
-                        .to_string()
-                        .contains("same regular file as stderr"),
+                    stdout_msg.contains("stdout and stderr resolve to the same regular file")
+                        && !stdout_msg.contains("use /dev/"),
                     "{stdout_vs_stderr:#}"
                 );
 
@@ -4229,10 +4239,10 @@ ModuleNotFoundError: No module named 'pydantic'"
                 .expect_err(
                     "/dev/stderr must fail closed when stdout targets the same regular file",
                 );
+                let stderr_msg = stderr_vs_stdout.to_string();
                 assert!(
-                    stderr_vs_stdout
-                        .to_string()
-                        .contains("same regular file as stdout"),
+                    stderr_msg.contains("stdout and stderr resolve to the same regular file")
+                        && !stderr_msg.contains("use /dev/"),
                     "{stderr_vs_stdout:#}"
                 );
 
