@@ -1208,9 +1208,30 @@ fn normalize_fields(fields: Vec<FieldFact>) -> Vec<FieldFact> {
     fields
 }
 
-/// Normalize the analyzed module root to a trailing-slash-free string for prefix stripping.
+fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(rest) = path.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{rest}"))
+    } else if let Some(rest) = path.strip_prefix(r"\\?\") {
+        std::borrow::Cow::Borrowed(rest)
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
+fn looks_like_windows_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.contains('\\') || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// Normalize the analyzed module root to a trailing-separator-free string for prefix stripping.
 fn normalize_root(module_root: &str) -> String {
-    module_root.trim_end_matches('/').to_string()
+    if looks_like_windows_path(module_root) {
+        strip_windows_verbatim_prefix(module_root)
+            .trim_end_matches(['/', '\\'])
+            .to_string()
+    } else {
+        module_root.trim_end_matches('/').to_string()
+    }
 }
 
 /// Make `file` portable + byte-stable (GRAPH-02): strip the analyzed-module prefix so an absolute
@@ -1220,9 +1241,23 @@ fn normalize_root(module_root: &str) -> String {
 /// The prefix is stripped only on a path-separator boundary, so a sibling directory whose name shares
 /// the root as a string prefix (e.g. `root = "/a/svc"`, `file = "/a/svc-utils/x.go"`) is left absolute
 /// rather than mis-stripped to `-utils/x.go`. An exact match of the root maps to the empty relative path.
+/// On Windows roots (drive-letter, backslash, UNC, or `\\?\` verbatim prefixes), matching backslashes
+/// are normalized to forward slashes so emitted module-relative paths stay portable across OSes.
 fn relativize(file: &str, root: &str) -> String {
     if root.is_empty() {
         return file.to_string();
+    }
+    if looks_like_windows_path(root) {
+        let norm_root = strip_windows_verbatim_prefix(root)
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
+        let norm_file = strip_windows_verbatim_prefix(file).replace('\\', "/");
+        return match norm_file.strip_prefix(&norm_root) {
+            Some("") => String::new(),
+            Some(rest) if rest.starts_with('/') => rest.trim_start_matches('/').to_string(),
+            _ => file.to_string(),
+        };
     }
     match file.strip_prefix(root) {
         Some("") => String::new(),
@@ -1341,6 +1376,43 @@ mod tests {
         #[test]
         fn an_empty_location_is_not_a_location() {
             assert!(!is_module_relative(""));
+        }
+
+        /// Windows drive, verbatim (`\\?\`), and UNC roots must relativize to forward-slash
+        /// module-relative paths while leaving sibling-prefix directories absolute.
+        #[test]
+        fn windows_roots_relativize_to_portable_module_relative_paths() {
+            use super::super::{normalize_root, relativize};
+
+            let drive_root = normalize_root(r"C:\work\bookstore\");
+            assert_eq!(
+                relativize(r"C:\work\bookstore\internal\http.go", &drive_root),
+                "internal/http.go"
+            );
+            assert!(is_module_relative(&relativize(
+                r"C:\work\bookstore\main.go",
+                &drive_root
+            )));
+            assert_eq!(
+                relativize(r"C:\work\bookstore-utils\x.go", &drive_root),
+                r"C:\work\bookstore-utils\x.go"
+            );
+
+            let verbatim_root = normalize_root(r"\\?\C:\work\bookstore");
+            assert_eq!(
+                relativize(r"C:\work\bookstore\models.go", &verbatim_root),
+                "models.go"
+            );
+            assert_eq!(
+                relativize(r"\\?\C:\work\bookstore\sub\a.go", &verbatim_root),
+                "sub/a.go"
+            );
+
+            let unc_root = normalize_root(r"\\?\UNC\server\share\svc\");
+            assert_eq!(
+                relativize(r"\\server\share\svc\pkg\api.go", &unc_root),
+                "pkg/api.go"
+            );
         }
     }
 

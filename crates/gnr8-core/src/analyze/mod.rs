@@ -301,25 +301,24 @@ pub(crate) fn build_go_graph_with_package_scopes(
     route_patterns: &[String],
     schema_patterns: &[String],
 ) -> Result<LoadedGoGraph, crate::CoreError> {
-    let facts =
+    let extracted =
         helper::run_goextract_with_identity(identity, target, route_patterns, schema_patterns)?;
-    let has_load_errors = facts
+    let has_load_errors = extracted
+        .facts
         .diagnostics
         .iter()
-        .any(|diag| diag.code == "source.load.failed");
+        .any(|diag| diag.code.starts_with("source.load."));
     let loaded_modules = if has_load_errors {
         Vec::new()
     } else {
-        facts.loaded_modules.clone()
+        extracted.loaded_modules
     };
-    let loaded_package_dirs = facts.loaded_package_dirs.clone();
-    let loaded_package_paths = facts.loaded_package_paths.clone();
-    let graph = crate::graph::ApiGraph::from_facts(facts, target);
+    let graph = crate::graph::ApiGraph::from_facts(extracted.facts, target);
     Ok(LoadedGoGraph {
         graph,
         loaded_modules,
-        loaded_package_dirs,
-        loaded_package_paths,
+        loaded_package_dirs: extracted.loaded_package_dirs,
+        loaded_package_paths: extracted.loaded_package_paths,
     })
 }
 

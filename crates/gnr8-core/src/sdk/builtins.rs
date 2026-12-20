@@ -444,58 +444,41 @@ impl SourceExec for GoGin {
             scope_surface.as_ref(),
         );
         let active_surface = cache_key.as_ref().and(scope_surface.as_ref());
-        if let (Some(key), Some(surface)) = (cache_key.as_deref(), active_surface) {
-            if let Some(cached) = load_go_gin_cache(cx, key, store, Some(surface)) {
+        if let (Some(key), Some(surface)) = (cache_key.as_ref(), active_surface) {
+            if let Some(cached) = load_go_gin_cache(cx, &key.key, store, Some(surface)) {
                 return Ok(cached);
             }
         }
         let pre_rep_digests = active_surface
             .and_then(|surface| snapshot_external_replacement_digests(surface, &cx.project_root));
-        let pre_pattern_dirs = active_surface.and_then(|_| {
-            relative_pattern_dir_presence_digest(
-                &resolved,
-                &self.route_package_patterns,
-                &self.schema_package_patterns,
-            )
-        });
         let loaded = crate::analyze::build_go_graph_with_package_scopes(
             &target,
             &extractor,
             &self.route_package_patterns,
             &self.schema_package_patterns,
         )?;
-        if let (Some(key), Some(surface), Some(before_pat_dirs)) = (
-            cache_key.as_deref(),
-            active_surface,
-            pre_pattern_dirs.as_deref(),
-        ) {
-            let after_pat_dirs = relative_pattern_dir_presence_digest(
+        if let (Some(key), Some(surface)) = (cache_key.as_ref(), active_surface) {
+            if let Some((resolved_closure, used_replacements)) = verify_go_gin_cache_bracket(
                 &resolved,
+                cx,
+                surface,
+                &key.rel_pattern_dirs,
+                pre_rep_digests.as_ref(),
+                &loaded.loaded_modules,
+                &loaded.loaded_package_dirs,
+                &loaded.loaded_package_paths,
+                &loaded.graph.diagnostics,
                 &self.route_package_patterns,
                 &self.schema_package_patterns,
-            );
-            if after_pat_dirs.as_deref() == Some(before_pat_dirs) {
-                if let Some((resolved_closure, used_replacements)) = verify_go_gin_cache_bracket(
-                    &resolved,
+            ) {
+                save_go_gin_cache_with_replacements(
                     cx,
-                    surface,
-                    pre_rep_digests.as_ref(),
-                    &loaded.loaded_modules,
-                    &loaded.loaded_package_dirs,
-                    &loaded.loaded_package_paths,
-                    &loaded.graph.diagnostics,
-                    &self.route_package_patterns,
-                    &self.schema_package_patterns,
-                ) {
-                    save_go_gin_cache_with_replacements(
-                        cx,
-                        key,
-                        store,
-                        resolved_closure,
-                        &used_replacements,
-                        &loaded.graph,
-                    );
-                }
+                    &key.key,
+                    store,
+                    resolved_closure,
+                    &used_replacements,
+                    &loaded.graph,
+                );
             }
         }
         Ok(loaded.graph)
@@ -513,7 +496,7 @@ fn single_input_cache_root(
 }
 
 /// The envelope schema version for a stored Go source-analysis graph.
-const GO_GIN_SOURCE_CACHE_VERSION: u32 = 4;
+const GO_GIN_SOURCE_CACHE_VERSION: u32 = 5;
 
 /// Relative path segments beneath `project_root` for project-local Go source cache entries.
 const GO_GIN_LOCAL_CACHE_SEGMENTS: [&str; 4] = [
@@ -545,6 +528,11 @@ struct GoGinSourceCacheEntry {
     key: String,
     resolved_closure: bool,
     used_replacements: Vec<RecordedReplacementDigest>,
+    /// Canonical checkout root binding for entries whose graph contains non-portable absolute
+    /// provenance (stored in project-local `.gnr8/cache` only, never in `Store`). `None` for
+    /// checkout-independent entries.
+    #[serde(default)]
+    local_checkout_root: Option<String>,
     graph: ApiGraph,
 }
 
@@ -555,6 +543,8 @@ struct GoGinSourceCacheRecord<'a> {
     key: &'a str,
     resolved_closure: bool,
     used_replacements: &'a [RecordedReplacementDigest],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_checkout_root: Option<&'a str>,
     graph: &'a ApiGraph,
 }
 
@@ -1004,12 +994,16 @@ fn is_go_module_input(name: &str) -> bool {
     )
 }
 
-/// The files, visited directories, vendor-directory presence, unwalked symlinked directory
-/// edges, and dangling symlinks discovered while walking one Go module scope.
+/// The files, relative directories, visited directories, vendor-directory presence, unwalked
+/// symlinked directory edges, and dangling symlinks discovered while walking one Go module scope.
 struct GoScopeWalk {
     canon_scope: PathBuf,
     vendor_dir_present: bool,
     files: Vec<PathBuf>,
+    /// Scope-relative forward-slash paths of every non-root real directory walked under `scope`,
+    /// sorted. Hashing directory structure catches empty directories that shadow packages in
+    /// overlapping replacements or satisfy explicit directory patterns.
+    rel_dirs: Vec<String>,
     /// Symlinked directories encountered under `scope` that were not descended into:
     /// `(link_path, raw_target, canon_target)`.
     unwalked_symlink_dirs: Vec<(PathBuf, PathBuf, PathBuf)>,
@@ -1104,6 +1098,7 @@ fn go_gin_cache_scope_walk(scope: &Path) -> Option<GoScopeWalk> {
     // once. What comes back is a SET, sorted before it is returned, so how the walk was spread
     // cannot reach the digest taken over it.
     let mut files = Vec::new();
+    let mut rel_dirs = Vec::new();
     let mut unwalked_symlink_dirs = Vec::new();
     let mut dangling_symlinks = Vec::new();
     let mut visited_dirs = Vec::new();
@@ -1116,6 +1111,7 @@ fn go_gin_cache_scope_walk(scope: &Path) -> Option<GoScopeWalk> {
                 scope,
                 &canon_scope,
                 &mut files,
+                &mut rel_dirs,
                 &mut unwalked_symlink_dirs,
                 &mut dangling_symlinks,
                 &mut visited_dirs,
@@ -1131,17 +1127,20 @@ fn go_gin_cache_scope_walk(scope: &Path) -> Option<GoScopeWalk> {
     for subtree in subtrees {
         let mut subtree = subtree?;
         files.append(&mut subtree.files);
+        rel_dirs.append(&mut subtree.rel_dirs);
         unwalked_symlink_dirs.append(&mut subtree.unwalked_symlink_dirs);
         dangling_symlinks.append(&mut subtree.dangling_symlinks);
         visited_dirs.append(&mut subtree.visited_dirs);
     }
     files.sort();
+    rel_dirs.sort();
     unwalked_symlink_dirs.sort();
     dangling_symlinks.sort();
     Some(GoScopeWalk {
         canon_scope,
         vendor_dir_present,
         files,
+        rel_dirs,
         unwalked_symlink_dirs,
         dangling_symlinks,
         visited_dirs,
@@ -1160,12 +1159,18 @@ fn read_go_module_dir(
     scope_root: &Path,
     canon_scope: &Path,
     files: &mut Vec<PathBuf>,
+    rel_dirs: &mut Vec<String>,
     unwalked_symlink_dirs: &mut Vec<(PathBuf, PathBuf, PathBuf)>,
     dangling_symlinks: &mut Vec<(PathBuf, PathBuf)>,
     visited_dirs: &mut Vec<PathBuf>,
     deeper: &mut Vec<PathBuf>,
 ) -> Option<()> {
     record_visited_dir_forms(dir, scope_root, canon_scope, visited_dirs);
+    if let Ok(rel) = dir.strip_prefix(scope_root) {
+        if !rel.as_os_str().is_empty() {
+            rel_dirs.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
         let path = entry.path();
@@ -1229,6 +1234,7 @@ fn walk_go_module_subtree(
     canon_scope: &Path,
 ) -> Option<GoScopeWalk> {
     let mut files = Vec::new();
+    let mut rel_dirs = Vec::new();
     let mut unwalked_symlink_dirs = Vec::new();
     let mut dangling_symlinks = Vec::new();
     let mut visited_dirs = Vec::new();
@@ -1239,6 +1245,7 @@ fn walk_go_module_subtree(
             scope_root,
             canon_scope,
             &mut files,
+            &mut rel_dirs,
             &mut unwalked_symlink_dirs,
             &mut dangling_symlinks,
             &mut visited_dirs,
@@ -1249,6 +1256,7 @@ fn walk_go_module_subtree(
         canon_scope: canon_scope.to_path_buf(),
         vendor_dir_present: false,
         files,
+        rel_dirs,
         unwalked_symlink_dirs,
         dangling_symlinks,
         visited_dirs,
@@ -1360,6 +1368,74 @@ fn read_go_import_path<'a>(text: &'a str, pos: &mut usize) -> Option<&'a str> {
     }
 }
 
+fn is_go_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "break"
+            | "case"
+            | "chan"
+            | "const"
+            | "continue"
+            | "default"
+            | "defer"
+            | "else"
+            | "fallthrough"
+            | "for"
+            | "func"
+            | "go"
+            | "goto"
+            | "if"
+            | "import"
+            | "interface"
+            | "map"
+            | "package"
+            | "range"
+            | "return"
+            | "select"
+            | "struct"
+            | "switch"
+            | "type"
+            | "var"
+    )
+}
+
+fn is_valid_go_import_path(path: &str) -> bool {
+    !path.is_empty()
+        && !path.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '!' | '"'
+                        | '#'
+                        | '$'
+                        | '%'
+                        | '&'
+                        | '\''
+                        | '('
+                        | ')'
+                        | '*'
+                        | ','
+                        | ':'
+                        | ';'
+                        | '<'
+                        | '='
+                        | '>'
+                        | '?'
+                        | '['
+                        | '\\'
+                        | ']'
+                        | '^'
+                        | '`'
+                        | '{'
+                        | '|'
+                        | '}'
+                        | '~'
+                        | '\u{FFFD}'
+                )
+        })
+}
+
 fn read_go_import_spec(text: &str, pos: &mut usize, reject_embed: bool) -> Option<()> {
     let b = text.as_bytes();
     let first = *b.get(*pos)?;
@@ -1369,13 +1445,19 @@ fn read_go_import_spec(text: &str, pos: &mut usize, reject_embed: bool) -> Optio
         if first == b'.' {
             *pos += 1;
         } else {
-            read_go_ident(text, pos)?;
+            let alias = read_go_ident(text, pos)?;
+            if is_go_keyword(alias) {
+                return None;
+            }
         }
         if skip_go_ws_comments(text, pos)? {
             return None;
         }
         read_go_import_path(text, pos)?
     };
+    if !is_valid_go_import_path(import_path) {
+        return None;
+    }
     // `import "embed"` makes `go/build` scan the rest of a `*_test.go` file for `//go:embed`
     // directives, and `import "C"` activates cgo scanning (which can also `#include` other files);
     // fail closed whenever either is disallowed.
@@ -1389,8 +1471,9 @@ fn read_go_import_spec(text: &str, pos: &mut usize, reject_embed: bool) -> Optio
 /// (`func`/`type`/`var`/`const`).
 ///
 /// Fail-closed: returns `None` on any invalid UTF-8, NUL byte, unterminated comment/string, missing
-/// or malformed `package`/`import` clause, missing statement separator, `"C"` import (or `"embed"`
-/// when `reject_embed` is true), escaped/CR import literal, or unexpected token.
+/// or malformed `package`/`import` clause (including Go keywords or invalid/empty import paths),
+/// missing statement separator, `"C"` import (or `"embed"` when `reject_embed` is true),
+/// escaped/CR import literal, or unexpected token.
 fn go_file_header_prefix(bytes: &[u8], reject_embed: bool) -> Option<&[u8]> {
     if bytes.contains(&0) {
         return None;
@@ -1410,7 +1493,8 @@ fn go_file_header_prefix(bytes: &[u8], reject_embed: bool) -> Option<&[u8]> {
     if skip_go_ws_comments(text, &mut pos)? {
         return None;
     }
-    if read_go_ident(text, &mut pos)? == "_" {
+    let pkg_name = read_go_ident(text, &mut pos)?;
+    if pkg_name == "_" || is_go_keyword(pkg_name) {
         return None;
     }
 
@@ -1485,12 +1569,50 @@ fn is_go_source_file(path: &Path) -> bool {
         })
 }
 
+fn raw_string_literal_decodes_to_c(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(open) = rest.find('`') {
+        rest = &rest[open + 1..];
+        let Some(close) = rest.find('`') else {
+            return rest.contains('C');
+        };
+        let inner = &rest[..close];
+        if inner.bytes().filter(|&b| b != b'\r').eq(*b"C") {
+            return true;
+        }
+        rest = &rest[close + 1..];
+    }
+    false
+}
+
+/// Whether a non-test `.go` file whose header failed fail-closed parsing could still contain an
+/// `import "C"` literal.
+///
+/// Valid pure-Go source files without `import "C"` are already cleared by `go_file_header_prefix`;
+/// this secondary check prevents template/fixture `.go` files (such as `testdata/tmpl.go` starting
+/// with `package {{.Name}}`) from falsely flagging cgo while failing closed on NUL/non-UTF-8 bytes
+/// or any Go string literal spelling that can decode to `"C"`.
+fn bytes_may_contain_cgo_import(bytes: &[u8]) -> bool {
+    if bytes.contains(&0) {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return true;
+    };
+    text.contains("\"C\"")
+        || text.contains("\\103")
+        || text.contains("\\x43")
+        || text.contains("\\u0043")
+        || text.contains("\\U00000043")
+        || raw_string_literal_decodes_to_c(text)
+}
+
 /// Whether a file name is a SWIG interface that `cmd/go` preprocesses directly (like cgo).
 ///
 /// Standalone `.c`/`.h`/`.cc`/etc. files do NOT trigger cgo in Go (`cmd/go` only invokes cgo when
 /// a non-test `.go` file imports `"C"`, or SWIG when `.swig`/`.swigcxx` files exist); treating
 /// stray `.c`/`.h` files under `testdata/` or `node_modules/` as cgo would falsely disable test
-/// narrowing and replacement caching in pure-Go monorepos.
+/// narrowing and caching in pure-Go monorepos.
 fn is_go_swig_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
@@ -1565,7 +1687,9 @@ fn hash_go_scope_walk(
             return Ok((digest_full_go_bytes(&bytes), false, false));
         }
         let file_has_cgo = is_go_swig_file(path)
-            || (is_go_source_file(path) && go_file_header_prefix(&bytes, false).is_none());
+            || (is_go_source_file(path)
+                && go_file_header_prefix(&bytes, false).is_none()
+                && bytes_may_contain_cgo_import(&bytes));
         Ok((digest_full_go_bytes(&bytes), false, file_has_cgo))
     })
     .ok()?;
@@ -1596,10 +1720,15 @@ fn hash_go_scope_walk(
     let files_digest = hash_file_digests(&sorted, &digests, root);
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"go-scope-walk-v4\0");
+    hasher.update(b"go-scope-walk-v5\0");
     hasher.update(files_digest.as_bytes());
     hasher.update(b"\0vendor\0");
     hasher.update(&[u8::from(walk.vendor_dir_present)]);
+    hasher.update(b"\0dirs\0");
+    for rel_dir in &walk.rel_dirs {
+        hasher.update(rel_dir.as_bytes());
+        hasher.update(b"\0");
+    }
     hasher.update(b"\0unwalked-symlink-dirs\0");
     for (link_path, raw_target, canon_target) in &walk.unwalked_symlink_dirs {
         hasher.update(project_relative_key_path(root, link_path).as_bytes());
@@ -1893,21 +2022,62 @@ fn relative_pattern_dir_presence_digest(
     Some(hasher.finalize().to_hex().to_string())
 }
 
+/// Whether `go/packages` would consult an external `GOPACKAGESDRIVER` binary instead of `go list`.
+fn go_packages_driver_active_from(
+    env_val: Option<&str>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    match env_val {
+        Some("off") => false,
+        Some(v) if !v.is_empty() => true,
+        _ => path_env.is_some_and(|paths| {
+            std::env::split_paths(paths).any(|dir| {
+                if dir.as_os_str().is_empty() {
+                    return false;
+                }
+                if dir.join("gopackagesdriver").is_file() {
+                    return true;
+                }
+                #[cfg(windows)]
+                {
+                    for ext in [".exe", ".bat", ".cmd", ".com"] {
+                        if dir.join(format!("gopackagesdriver{ext}")).is_file() {
+                            return true;
+                        }
+                    }
+                }
+                false
+            })
+        }),
+    }
+}
+
+fn go_packages_driver_active() -> bool {
+    let env_val = std::env::var("GOPACKAGESDRIVER").ok();
+    let path_env = std::env::var_os("PATH");
+    go_packages_driver_active_from(env_val.as_deref(), path_env.as_deref())
+}
+
+/// The computed Go source cache key paired with the exact relative-pattern directory-presence
+/// snapshot embedded inside it, so post-extraction TOCTOU bracketing always validates against the
+/// exact snapshot that produced the key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GoGinCacheKey {
+    key: String,
+    rel_pattern_dirs: String,
+}
+
 fn go_gin_base_cache_key(
     input: &Path,
     route_package_patterns: &[String],
     schema_package_patterns: &[String],
+    rel_pattern_dirs: &str,
     extractor: &ExtractorIdentity,
     cx: &Cx,
     surface: &GoScopeSurface,
-) -> Option<String> {
-    let rel_pattern_dirs = relative_pattern_dir_presence_digest(
-        input,
-        route_package_patterns,
-        schema_package_patterns,
-    )?;
+) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gnr8-go-gin-source-cache-v10\n");
+    hasher.update(b"gnr8-go-gin-source-cache-v11\n");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b"\n");
     hasher.update(b"extractor\n");
@@ -1938,12 +2108,14 @@ fn go_gin_base_cache_key(
     hasher.update(surface.main_digest.as_bytes());
     hasher.update(b"\nreplace-manifests\n");
     hasher.update(surface.replacement_manifests_digest.as_bytes());
-    Some(hasher.finalize().to_hex().to_string())
+    hasher.finalize().to_hex().to_string()
 }
 
 /// Compute the production Go source cache key for one load, returning `None` whenever caching must
 /// be declined (unbounded/escaping package patterns, active `GOWORK` including `go env -w GOWORK`,
-/// external `GOFLAGS` such as `-overlay`/`-modfile`/`-toolexec`, or an unprovable module surface).
+/// external `GOFLAGS` such as `-overlay`/`-modfile`/`-toolexec`/`-C`, active `GOPACKAGESDRIVER`,
+/// production cgo/SWIG in the main module whose `#include` / `CGO_*` inputs cannot be bounded by
+/// the Go module tree, or an unprovable module surface).
 fn go_gin_cache_key_for_load(
     input: &Path,
     route_package_patterns: &[String],
@@ -1951,7 +2123,7 @@ fn go_gin_cache_key_for_load(
     extractor: &ExtractorIdentity,
     cx: &Cx,
     surface: Option<&GoScopeSurface>,
-) -> Option<String> {
+) -> Option<GoGinCacheKey> {
     if route_package_patterns
         .iter()
         .chain(schema_package_patterns.iter())
@@ -1960,18 +2132,31 @@ fn go_gin_cache_key_for_load(
         return None;
     }
     let gowork_active = !extractor.gowork().is_empty() && extractor.gowork() != "off";
-    if gowork_active || extractor.has_uncacheable_goflags() {
+    if gowork_active || extractor.has_uncacheable_goflags() || go_packages_driver_active() {
         return None;
     }
     let surface = surface?;
-    go_gin_base_cache_key(
+    if surface.main_has_cgo {
+        return None;
+    }
+    let rel_pattern_dirs = relative_pattern_dir_presence_digest(
         input,
         route_package_patterns,
         schema_package_patterns,
+    )?;
+    let key = go_gin_base_cache_key(
+        input,
+        route_package_patterns,
+        schema_package_patterns,
+        &rel_pattern_dirs,
         extractor,
         cx,
         surface,
-    )
+    );
+    Some(GoGinCacheKey {
+        key,
+        rel_pattern_dirs,
+    })
 }
 
 fn snapshot_external_replacement_digests(
@@ -2152,28 +2337,19 @@ fn path_has_skipped_go_segment(path: &str) -> bool {
         .any(|seg| matches!(seg, ".git" | ".gnr8"))
 }
 
-fn load_diagnostics_mention_skipped_dir(diagnostics: &[crate::graph::Diagnostic]) -> bool {
-    diagnostics.iter().any(|diag| {
-        diag.code.starts_with("source.load.")
-            && (path_has_skipped_go_segment(&diag.file)
-                || path_has_skipped_go_segment(&diag.span.file)
-                || diag.message.contains(".git")
-                || diag.message.contains(".gnr8"))
-    })
-}
-
 /// Bracket a completed `goextract` run against pre-extraction snapshots before writing to cache or
 /// `Store`.
 ///
-/// Returns `None` if ANY input in `main_digest`, `replacement_manifests_digest`, or any used
-/// external replacement changed while `goextract` was executing (or lacked a pre-extraction
-/// snapshot), preventing a concurrent edit from publishing a graph extracted from state A under
-/// digests computed from state B.
+/// Returns `None` if ANY input in `main_digest`, `replacement_manifests_digest`,
+/// `before_pattern_dirs`, or any used external replacement changed while `goextract` was executing
+/// (or lacked a pre-extraction snapshot), or if loading encountered any `source.load.*` failure,
+/// empty module closure, production cgo/SWIG, or skipped-directory package import.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn verify_go_gin_cache_bracket(
     resolved_input: &Path,
     cx: &Cx,
     before: &GoScopeSurface,
+    before_pattern_dirs: &str,
     pre_rep_digests: Option<&HashMap<(String, String), String>>,
     loaded_modules: &[String],
     loaded_package_dirs: &[String],
@@ -2189,18 +2365,36 @@ fn verify_go_gin_cache_bracket(
     {
         return None;
     }
-    // Decline caching whenever any loaded package import path or package-load diagnostic touches a
-    // directory skipped by the walk (`.git` or `.gnr8`), covering both unresolved imports and
-    // clean-to-ambiguous transitions across overlapping replacements.
-    if loaded_package_paths
-        .iter()
-        .any(|pkg| path_has_skipped_go_segment(pkg))
-        || load_diagnostics_mention_skipped_dir(loaded_diagnostics)
+    // Decline caching whenever `go/packages` reported any loader failure (`source.load.*`) or
+    // failed to resolve a module closure: transient missing dependencies in `GOMODCACHE`, offline
+    // failures, or broken loads must never stick in cache.
+    if loaded_modules.is_empty()
+        || loaded_diagnostics
+            .iter()
+            .any(|diag| diag.code.starts_with("source.load."))
     {
         return None;
     }
+    // Decline caching whenever any loaded package import path touches a directory skipped by the
+    // walk (`.git` or `.gnr8`), preventing clean-to-ambiguous transitions across overlapping
+    // replacements.
+    if loaded_package_paths
+        .iter()
+        .any(|pkg| path_has_skipped_go_segment(pkg))
+    {
+        return None;
+    }
+    let after_pattern_dirs = relative_pattern_dir_presence_digest(
+        resolved_input,
+        route_package_patterns,
+        schema_package_patterns,
+    )?;
+    if after_pattern_dirs != before_pattern_dirs {
+        return None;
+    }
     let after = go_gin_scope_surface(resolved_input, cx)?;
-    if after.main_digest != before.main_digest
+    if after.main_has_cgo
+        || after.main_digest != before.main_digest
         || after.replacement_manifests_digest != before.replacement_manifests_digest
     {
         return None;
@@ -2213,9 +2407,9 @@ fn verify_go_gin_cache_bracket(
         schema_package_patterns,
         &cx.project_root,
     )?;
-    if summary.any_replacement_has_cgo && !after.main_has_cgo {
-        // A used external replacement uses cgo while `main_digest` used header-only `*_test.go`
-        // hashing; decline caching in case the replacement's cgo preamble includes a main test file.
+    if summary.any_replacement_has_cgo {
+        // Production cgo/SWIG preambles can `#include` arbitrary extensions or symlinked headers
+        // and depend on `CGO_*` env flags outside the Go module tree; decline caching cleanly.
         return None;
     }
     let has_unwalked_symlinks =
@@ -2424,6 +2618,9 @@ fn verify_replacement_digests(
     surface: &GoScopeSurface,
     project_root: &Path,
 ) -> bool {
+    if surface.main_has_cgo {
+        return false;
+    }
     let mut by_key: HashMap<(&str, String), &Path> =
         HashMap::with_capacity(surface.external_replacements.len());
     for ext in &surface.external_replacements {
@@ -2474,7 +2671,7 @@ fn verify_replacement_digests(
         ) else {
             return false;
         };
-        if current.digest != recorded.digest {
+        if current.has_cgo || current.digest != recorded.digest {
             return false;
         }
     }
@@ -2590,7 +2787,7 @@ fn load_go_gin_cache(
         &file_name,
         MAX_GO_GIN_SOURCE_CACHE_BYTES,
     ) {
-        match decode_go_gin_cache(&bytes, key, surface, &cx.project_root) {
+        match decode_go_gin_cache(&bytes, key, surface, &cx.project_root, false) {
             CacheDecodeOutcome::Hit(graph) => return Some(*graph),
             CacheDecodeOutcome::ReplacementMismatch => {}
             CacheDecodeOutcome::Invalid => {
@@ -2604,15 +2801,8 @@ fn load_go_gin_cache(
     }
     let store = store?;
     let bytes = store.read_bounded(Namespace::GoGinSource, key, MAX_GO_GIN_SOURCE_CACHE_BYTES)?;
-    match decode_go_gin_cache(&bytes, key, surface, &cx.project_root) {
+    match decode_go_gin_cache(&bytes, key, surface, &cx.project_root, true) {
         CacheDecodeOutcome::Hit(graph) => {
-            if !graph_is_store_portable(
-                &graph,
-                &cx.project_root,
-                surface.map(|s| s.canon_project_root.as_path()),
-            ) {
-                return None;
-            }
             write_go_gin_cache_file(cx, key, &bytes);
             Some(*graph)
         }
@@ -2624,19 +2814,42 @@ fn load_go_gin_cache(
     }
 }
 
-/// The graph an entry holds, if the entry proves it answers `key` under a schema this gnr8 reads
-/// and every local replacement module it depends on still matches on disk.
+/// The graph an entry holds, if the entry proves it answers `key` under a schema this gnr8 reads,
+/// respects checkout-root binding for non-portable provenance, and every local replacement module
+/// it depends on still matches on disk.
 fn decode_go_gin_cache(
     bytes: &[u8],
     key: &str,
     surface: Option<&GoScopeSurface>,
     project_root: &Path,
+    require_portable: bool,
 ) -> CacheDecodeOutcome {
     let Ok(entry) = serde_json::from_slice::<GoGinSourceCacheEntry>(bytes) else {
         return CacheDecodeOutcome::Invalid;
     };
     if entry.version != GO_GIN_SOURCE_CACHE_VERSION || entry.key != key {
         return CacheDecodeOutcome::Invalid;
+    }
+    let canon_root_owned = if surface.is_some() {
+        None
+    } else {
+        std::fs::canonicalize(project_root).ok()
+    };
+    let canon_root = surface
+        .map(|s| s.canon_project_root.as_path())
+        .or(canon_root_owned.as_deref());
+    let portable = graph_is_store_portable(&entry.graph, project_root, canon_root);
+    if require_portable {
+        if entry.local_checkout_root.is_some() || !portable {
+            return CacheDecodeOutcome::ReplacementMismatch;
+        }
+    } else if let Some(recorded_root) = entry.local_checkout_root.as_deref() {
+        let current_root = canon_root.map(|p| p.to_string_lossy());
+        if current_root.as_deref() != Some(recorded_root) {
+            return CacheDecodeOutcome::ReplacementMismatch;
+        }
+    } else if !portable {
+        return CacheDecodeOutcome::ReplacementMismatch;
     }
     if let Some(surface) = surface {
         if !verify_replacement_digests(&entry, surface, project_root) {
@@ -2661,11 +2874,22 @@ fn save_go_gin_cache_with_replacements(
     used_replacements: &[RecordedReplacementDigest],
     graph: &ApiGraph,
 ) {
+    let canon_project_root = std::fs::canonicalize(&cx.project_root).ok();
+    let portable = graph_is_store_portable(graph, &cx.project_root, canon_project_root.as_deref());
+    let local_checkout_root_owned = if portable {
+        None
+    } else {
+        let Some(canon_root) = canon_project_root.as_ref() else {
+            return;
+        };
+        Some(canon_root.to_string_lossy().into_owned())
+    };
     let record = GoGinSourceCacheRecord {
         version: GO_GIN_SOURCE_CACHE_VERSION,
         key,
         resolved_closure,
         used_replacements,
+        local_checkout_root: local_checkout_root_owned.as_deref(),
         graph,
     };
     let Ok(bytes) = serde_json::to_vec(&record) else {
@@ -2675,9 +2899,8 @@ fn save_go_gin_cache_with_replacements(
         return;
     }
     write_go_gin_cache_file(cx, key, &bytes);
-    if let Some(store) = store {
-        let canon_project_root = std::fs::canonicalize(&cx.project_root).ok();
-        if graph_is_store_portable(graph, &cx.project_root, canon_project_root.as_deref()) {
+    if portable {
+        if let Some(store) = store {
             store.publish(Namespace::GoGinSource, key, &bytes);
         }
     }
@@ -7205,6 +7428,7 @@ mod tests {
     ) -> Option<String> {
         let surface = super::go_gin_scope_surface(input, cx);
         super::go_gin_cache_key_for_load(input, routes, schemas, extractor, cx, surface.as_ref())
+            .map(|key| key.key)
     }
 
     /// A stand-in extractor identity for the cache-key tests.
@@ -7547,6 +7771,7 @@ mod tests {
             key: after_editing_manifest.clone().expect("manifest key"),
             resolved_closure: summary.resolved_closure,
             used_replacements: summary.used_replacements,
+            local_checkout_root: None,
             graph: ApiGraph::default(),
         };
         assert!(super::verify_replacement_digests(
@@ -11780,26 +12005,30 @@ func (s Server) create(c *gin.Context) {
         );
         assert_eq!(initial, after_body_edit);
 
-        // 3. Conflicting test package name in `app_test.go` must invalidate cache and match fresh
-        // extraction diagnostics.
+        // 3. Conflicting test package name in `app_test.go` must invalidate the cache key, miss
+        // the cached clean graph, and decline caching the resulting `source.load.failed` graph.
+        let key_clean =
+            go_gin_cache_key(&core, &[], &[], &extractor("h1"), &cx).expect("clean key");
         std::fs::write(
             core.join("pkg/app_test.go"),
             "package wrongname\n\nimport \"testing\"\n\nfunc TestCore(t *testing.T) {}\n",
         )
         .expect("write conflicting test package name");
-        let cached_conflict = src.load(&cx, None).expect("load with conflicting test pkg");
-        assert_eq!(
-            go_gin_cache_entries(&cx).len(),
-            2,
+        assert_ne!(
+            Some(key_clean),
+            go_gin_cache_key(&core, &[], &[], &extractor("h1"), &cx),
             "changing package name in *_test.go must invalidate the cache key"
         );
+        let cached_conflict = src.load(&cx, None).expect("load with conflicting test pkg");
+        assert!(cached_conflict
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "source.load.failed"));
+        assert_eq!(go_gin_cache_entries(&cx), vec![key_before]);
         let _ = std::fs::remove_dir_all(cache_dir(&cx));
-        let fresh_conflict = src
-            .load(&cx, None)
-            .expect("fresh load with conflicting test pkg");
         assert_eq!(
-            cached_conflict, fresh_conflict,
-            "conflicting test package diagnostics must match fresh extraction"
+            cached_conflict,
+            src.load(&cx, None).expect("fresh conflicting test pkg")
         );
 
         // 4. Malformed header in `app_test.go` must invalidate cache and match fresh extraction.
@@ -11808,35 +12037,36 @@ func (s Server) create(c *gin.Context) {
             "package pkg func Broken() {}\n",
         )
         .expect("write malformed test header");
-        let cached_malformed = src
-            .load(&cx, None)
-            .expect("load with malformed test header");
+        let cached_malformed = src.load(&cx, None).expect("load malformed test header");
         let _ = std::fs::remove_dir_all(cache_dir(&cx));
-        let fresh_malformed = src
-            .load(&cx, None)
-            .expect("fresh load with malformed test header");
         assert_eq!(
-            cached_malformed, fresh_malformed,
-            "malformed *_test.go header diagnostics must match fresh extraction"
+            cached_malformed,
+            src.load(&cx, None).expect("fresh malformed test header")
         );
 
-        // 5. Adding a test-only package must invalidate cache and match fresh extraction.
+        // 5. Restore valid `app_test.go`, warm cache, then add a test-only package.
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        std::fs::write(
+            core.join("pkg/app_test.go"),
+            "package pkg\n\nimport \"testing\"\n\nfunc TestCore(t *testing.T) {}\n",
+        )
+        .expect("restore valid app_test.go");
+        let _ = src.load(&cx, None).expect("rewarm clean load");
+        let entries_before_testonly = go_gin_cache_entries(&cx);
+        assert_eq!(entries_before_testonly.len(), 1);
         std::fs::create_dir_all(core.join("testonly")).expect("create testonly dir");
         std::fs::write(
             core.join("testonly/only_test.go"),
             "package testonly\n\nimport \"testing\"\n\nfunc TestOnly(t *testing.T) {}\n",
         )
         .expect("write testonly file");
-        let entries_before_testonly = go_gin_cache_entries(&cx);
         let cached_testonly = src.load(&cx, None).expect("load with test-only pkg");
-        assert_ne!(
-            go_gin_cache_entries(&cx),
-            entries_before_testonly,
-            "adding a test-only package must change the cache key"
-        );
+        assert_ne!(go_gin_cache_entries(&cx), entries_before_testonly);
         let _ = std::fs::remove_dir_all(cache_dir(&cx));
-        let fresh_testonly = src.load(&cx, None).expect("fresh load with test-only pkg");
-        assert_eq!(cached_testonly, fresh_testonly);
+        assert_eq!(
+            cached_testonly,
+            src.load(&cx, None).expect("fresh load with test-only pkg")
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -11969,28 +12199,26 @@ func (s Server) create(c *gin.Context) {
             "editing a newly imported replacement must invalidate and refresh the cache entry"
         );
 
-        // 2. Incomplete load with diagnostics must decline narrowed caching (`resolved_closure =
-        // false`) and record EVERY external replacement.
+        // 2. Loads with `source.load.*` failures (compile/type errors or missing dependencies)
+        // must decline caching completely so transient or broken states never persist.
         std::fs::write(
             core.join("pkg/app.go"),
             "package pkg\n\ntype Broken struct {\n\tMissing UnknownType\n}\n",
         )
         .expect("introduce compile error");
         let _ = std::fs::remove_dir_all(cache_dir(&cx));
-        let _broken = src.load(&cx, None).expect("load with type error");
-        let (_, broken_entry) = read_single_go_gin_cache_entry(&cx);
+        let broken = src.load(&cx, None).expect("load with type error");
         assert!(
-            !broken_entry.resolved_closure,
-            "diagnostic-bearing incomplete load must decline narrowed closure caching"
-        );
-        assert_eq!(
-            broken_entry
-                .used_replacements
+            broken
+                .diagnostics
                 .iter()
-                .map(|r| r.module_path.as_str())
-                .collect::<Vec<_>>(),
-            vec!["example.com/unused", "example.com/used"],
-            "incomplete load must conservatively record every external replacement"
+                .any(|d| d.code == "source.load.failed"),
+            "expected source.load.failed diagnostic: {:?}",
+            broken.diagnostics
+        );
+        assert!(
+            go_gin_cache_entries(&cx).is_empty(),
+            "loads with source.load.* diagnostics must decline caching completely"
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -12033,6 +12261,8 @@ func (s Server) create(c *gin.Context) {
         let (root, core, used, _unused) = make_go_differential_workspace("toctou-bracket");
         let cx = Cx::new(root.clone());
         let before = go_gin_scope_surface(&core, &cx).expect("before surface");
+        let pat_dirs = super::relative_pattern_dir_presence_digest(&core, &[], &[])
+            .expect("empty pattern dirs");
         let pre_reps =
             snapshot_external_replacement_digests(&before, &root).expect("pre replacement digests");
         let loaded_modules = vec![
@@ -12046,6 +12276,7 @@ func (s Server) create(c *gin.Context) {
                 &core,
                 &cx,
                 &before,
+                &pat_dirs,
                 Some(&pre_reps),
                 &loaded_modules,
                 &[],
@@ -12063,6 +12294,7 @@ func (s Server) create(c *gin.Context) {
                 &core,
                 &cx,
                 &before,
+                &pat_dirs,
                 None,
                 &loaded_modules,
                 &[],
@@ -12086,6 +12318,7 @@ func (s Server) create(c *gin.Context) {
                 &core,
                 &cx,
                 &before,
+                &pat_dirs,
                 Some(&pre_reps),
                 &loaded_modules,
                 &[],
@@ -12112,6 +12345,7 @@ func (s Server) create(c *gin.Context) {
                 &core,
                 &cx,
                 &before2,
+                &pat_dirs,
                 Some(&pre_reps2),
                 &loaded_modules,
                 &[],
@@ -13281,6 +13515,7 @@ func (s Server) create(c *gin.Context) {
                 key: "k".to_string(),
                 resolved_closure: summary.resolved_closure,
                 used_replacements: summary.used_replacements,
+                local_checkout_root: None,
                 graph: serde_json::from_value(serde_json::json!({
                     "module": "example.org/svc",
                     "base_path": "/",
@@ -14030,6 +14265,8 @@ func (s Server) create(c *gin.Context) {
         let (root, core, _used, _unused) = make_go_differential_workspace("guards-pin");
         let cx = Cx::new(root.clone());
         let surface = go_gin_scope_surface(&core, &cx).expect("surface");
+        let pat_dirs = super::relative_pattern_dir_presence_digest(&core, &[], &[])
+            .expect("empty pattern dirs");
         let pre_reps = snapshot_external_replacement_digests(&surface, &root)
             .expect("pre replacement digests");
         let loaded_modules = vec!["example.com/core".to_string()];
@@ -14044,6 +14281,7 @@ func (s Server) create(c *gin.Context) {
                 &core,
                 &cx,
                 &surface,
+                &pat_dirs,
                 Some(&pre_reps),
                 &loaded_modules,
                 &[unvisited],
@@ -14055,9 +14293,26 @@ func (s Server) create(c *gin.Context) {
             .is_none(),
             "loaded_package_dirs entry outside visited dirs must decline caching"
         );
+        // A loaded package import path containing `.git` must also decline caching.
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &surface,
+                &pat_dirs,
+                Some(&pre_reps),
+                &loaded_modules,
+                &[],
+                &["example.com/core/.git/foo".to_string()],
+                &[],
+                &[],
+                &[],
+            )
+            .is_none(),
+            "loaded_package_paths containing .git segment must decline caching"
+        );
 
-        // 2. Active `GOWORK` or external `GOFLAGS` (`-overlay`/`-modfile`/`-toolexec`) from
-        // `go env` must decline caching, while empty or `"off"` without external flags still keys.
+        // 2. Active `GOWORK`, external `GOFLAGS`, or `GOPACKAGESDRIVER` must decline caching.
         let tc = "go1.27.0\nlinux\namd64\n\nauto";
         let active_work =
             ExtractorIdentity::for_test_with_env("h1", tc, "/tmp/custom/go.work", false);
@@ -14084,6 +14339,26 @@ func (s Server) create(c *gin.Context) {
                 .is_some(),
             "empty GOWORK must allow caching"
         );
+        let driver_dir = root.join("fake-bin");
+        std::fs::create_dir_all(&driver_dir).expect("mkdir fake-bin");
+        std::fs::write(driver_dir.join("gopackagesdriver"), "#!/bin/sh\n")
+            .expect("write fake driver");
+        assert!(!super::go_packages_driver_active_from(
+            Some("off"),
+            Some(driver_dir.as_os_str()),
+        ));
+        assert!(super::go_packages_driver_active_from(
+            Some("/usr/local/bin/custom-driver"),
+            None,
+        ));
+        assert!(super::go_packages_driver_active_from(
+            None,
+            Some(driver_dir.as_os_str()),
+        ));
+        assert!(!super::go_packages_driver_active_from(
+            None,
+            Some(core.as_os_str()),
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -14098,11 +14373,13 @@ func (s Server) create(c *gin.Context) {
         .expect("write app.go");
         let ext = extractor("helper-v1");
 
+        // Use import-path patterns (which `relative_pattern_dir_presence_digest` skips) so the
+        // route/schema pattern loops and domain separation are exercised directly.
         let default_key =
             go_gin_cache_key(&cx.project_root, &[], &[], &ext, &cx).expect("default key");
         let route_only = go_gin_cache_key(
             &cx.project_root,
-            &["./routes/...".to_string()],
+            &["example.org/app/routes/...".to_string()],
             &[],
             &ext,
             &cx,
@@ -14111,15 +14388,23 @@ func (s Server) create(c *gin.Context) {
         let schema_only = go_gin_cache_key(
             &cx.project_root,
             &[],
-            &["./schemas/...".to_string()],
+            &["example.org/app/schemas/...".to_string()],
             &ext,
             &cx,
         )
         .expect("schema-only key");
+        let route_and_schema = go_gin_cache_key(
+            &cx.project_root,
+            &["example.org/app/routes/...".to_string()],
+            &["example.org/app/schemas/...".to_string()],
+            &ext,
+            &cx,
+        )
+        .expect("route+schema key");
         let swapped = go_gin_cache_key(
             &cx.project_root,
-            &["./schemas/...".to_string()],
-            &["./routes/...".to_string()],
+            &["example.org/app/schemas/...".to_string()],
+            &["example.org/app/routes/...".to_string()],
             &ext,
             &cx,
         )
@@ -14137,8 +14422,9 @@ func (s Server) create(c *gin.Context) {
             route_only, schema_only,
             "route and schema patterns must occupy distinct domains"
         );
-        assert_ne!(route_only, swapped);
-        assert_ne!(schema_only, swapped);
+        assert_ne!(route_only, route_and_schema);
+        assert_ne!(schema_only, route_and_schema);
+        assert_ne!(route_and_schema, swapped);
 
         // Guarded query/skipped/dot-wildcard pattern forms must all decline caching.
         for bad in [
@@ -14162,9 +14448,9 @@ func (s Server) create(c *gin.Context) {
     }
 
     #[test]
-    fn go_gin_cgo_omitted_external_replacement_invalidates_on_header_or_test_edit() {
+    fn go_gin_production_cgo_declines_caching_cleanly() {
         let root = std::env::temp_dir().join(format!(
-            "gnr8-go-cgo-ext-rep-{}-{}",
+            "gnr8-go-cgo-decline-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -14176,12 +14462,7 @@ func (s Server) create(c *gin.Context) {
         std::fs::create_dir_all(&ext).expect("mkdir ext");
         std::fs::write(ext.join("go.mod"), "module example.org/ext\n\ngo 1.22\n")
             .expect("write ext go.mod");
-        std::fs::write(ext.join("config.h"), "#define MAGIC 2\n").expect("write config.h v1");
-        std::fs::write(
-            ext.join("helper_test.go"),
-            "package ext\n\nconst TEST_MAGIC = 2\n",
-        )
-        .expect("write helper_test.go v1");
+        std::fs::write(ext.join("config.inc"), "#define MAGIC 2\n").expect("write config.inc");
         std::fs::write(
             core.join("go.mod"),
             concat!(
@@ -14196,7 +14477,7 @@ func (s Server) create(c *gin.Context) {
             concat!(
                 "package core\n\n",
                 "/*\n",
-                "#include \"../ext/config.h\"\n",
+                "#include \"../ext/config.inc\"\n",
                 "*/\n",
                 "import \"C\"\n\n",
                 "var _ [C.MAGIC - 2]byte\n",
@@ -14205,75 +14486,39 @@ func (s Server) create(c *gin.Context) {
         .expect("write core prod.go");
 
         let cx = Cx::new(root.clone());
-        let surface = go_gin_scope_surface(&core, &cx).expect("surface v1");
+        let surface = go_gin_scope_surface(&core, &cx).expect("surface");
         assert!(surface.main_has_cgo);
+        assert!(
+            go_gin_cache_key(&core, &[], &[], &extractor("h1"), &cx).is_none(),
+            "production cgo in the main module must decline caching so unbounded #include/CGO_* inputs cannot serve stale graphs"
+        );
+        let pat_dirs =
+            super::relative_pattern_dir_presence_digest(&core, &[], &[]).expect("pat dirs");
         let pre_reps =
             snapshot_external_replacement_digests(&surface, &root).expect("pre rep digests");
-        // Go never imported `example.org/ext` as a Go module, only `example.org/core`.
-        let loaded_modules = vec!["example.org/core".to_string()];
-        let (resolved_closure, used_reps) = verify_go_gin_cache_bracket(
-            &core,
-            &cx,
-            &surface,
-            Some(&pre_reps),
-            &loaded_modules,
-            &[],
-            &["example.org/core".to_string()],
-            &[],
-            &[],
-            &[],
-        )
-        .expect("bracket with cgo main");
         assert!(
-            !resolved_closure,
-            "cgo-enabled main module must decline external replacement narrowing"
-        );
-        assert_eq!(
-            used_reps.len(),
-            1,
-            "unimported external replacement must still be retained when main uses cgo"
-        );
-
-        let key = go_gin_cache_key(&core, &[], &[], &extractor("h1"), &cx).expect("key");
-        super::save_go_gin_cache_with_replacements(
-            &cx,
-            &key,
-            None,
-            resolved_closure,
-            &used_reps,
-            &ApiGraph::default(),
-        );
-        assert!(
-            load_go_gin_cache(&cx, &key, None, Some(&surface)).is_some(),
-            "unchanged replacement must hit cache"
-        );
-
-        // Editing the unimported replacement's C header must invalidate the cached entry.
-        std::fs::write(ext.join("config.h"), "#define MAGIC 1\n").expect("write config.h v2");
-        assert!(
-            load_go_gin_cache(&cx, &key, None, Some(&surface)).is_none(),
-            "editing unimported replacement config.h under cgo main must invalidate cache"
-        );
-
-        // Restore config.h, then edit ONLY helper_test.go's body in the replacement:
-        // `allow_test_header_narrowing` must be false because `main_has_cgo` is true.
-        std::fs::write(ext.join("config.h"), "#define MAGIC 2\n").expect("restore config.h");
-        assert!(load_go_gin_cache(&cx, &key, None, Some(&surface)).is_some());
-        std::fs::write(
-            ext.join("helper_test.go"),
-            "package ext\n\nconst TEST_MAGIC = 99\n",
-        )
-        .expect("edit helper_test.go body");
-        assert!(
-            load_go_gin_cache(&cx, &key, None, Some(&surface)).is_none(),
-            "editing replacement *_test.go body under cgo main must invalidate cache"
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &surface,
+                &pat_dirs,
+                Some(&pre_reps),
+                &["example.org/core".to_string()],
+                &[],
+                &["example.org/core".to_string()],
+                &[],
+                &[],
+                &[],
+            )
+            .is_none(),
+            "bracket must also refuse caching when main_has_cgo is true"
         );
 
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn go_gin_standalone_c_or_h_still_caches_and_preserves_test_narrowing() {
+    fn go_gin_standalone_c_h_and_template_go_still_cache_and_preserve_test_narrowing() {
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-cgo-narrow-{}-{}",
             std::process::id(),
@@ -14285,7 +14530,7 @@ func (s Server) create(c *gin.Context) {
         let rep = root.join("rep");
         std::fs::create_dir_all(core.join("node_modules/nan")).expect("mkdir node_modules/nan");
         std::fs::create_dir_all(core.join("testdata")).expect("mkdir testdata");
-        std::fs::create_dir_all(&rep).expect("mkdir rep");
+        std::fs::create_dir_all(rep.join("testdata")).expect("mkdir rep/testdata");
 
         std::fs::write(rep.join("go.mod"), "module example.org/rep\n\ngo 1.22\n")
             .expect("write rep go.mod");
@@ -14294,7 +14539,8 @@ func (s Server) create(c *gin.Context) {
             "package rep\n\ntype RepDTO struct{ Name string `json:\"name\"` }\n",
         )
         .expect("write rep.go");
-        // Standalone `.h`/`.c` files inside both the main module and the used replacement (NO import "C").
+        // Standalone `.h`/`.c` files plus non-cgo template `.go` fixtures (even with CRLF + struct
+        // backtick tags) inside both main and the used replacement must NOT set `has_cgo`.
         std::fs::write(core.join("node_modules/nan/nan.h"), "#define NAN_VER 1\n")
             .expect("write nan.h");
         std::fs::write(
@@ -14302,7 +14548,17 @@ func (s Server) create(c *gin.Context) {
             "int probe(void) { return 0; }\n",
         )
         .expect("write probe.c");
+        std::fs::write(
+            core.join("testdata/tmpl.go"),
+            "package {{.Name}}\r\n\r\ntype {{.Type}} struct { ID string `json:\"id\"` }\r\n",
+        )
+        .expect("write core tmpl.go");
         std::fs::write(rep.join("notes.h"), "#define REP_NOTE 1\n").expect("write notes.h");
+        std::fs::write(
+            rep.join("testdata/tmpl.go"),
+            "package {{.Name}}\r\n\r\ntype Gen struct { Name string `json:\"name\"` }\r\n",
+        )
+        .expect("write rep tmpl.go");
 
         std::fs::write(
             core.join("go.mod"),
@@ -14329,10 +14585,10 @@ func (s Server) create(c *gin.Context) {
         .expect("write app_test.go v1");
 
         let cx = Cx::new(root.clone());
-        let s1 = go_gin_scope_surface(&core, &cx).expect("surface with standalone .c/.h");
+        let s1 = go_gin_scope_surface(&core, &cx).expect("surface with standalone .c/.h and tmpl");
         assert!(
             !s1.main_has_cgo,
-            "standalone .c/.h files without import \"C\" must not set main_has_cgo"
+            "standalone .c/.h and template .go files without import \"C\" must not set main_has_cgo"
         );
         std::fs::write(
             core.join("app_test.go"),
@@ -14342,17 +14598,18 @@ func (s Server) create(c *gin.Context) {
         let s2 = go_gin_scope_surface(&core, &cx).expect("surface after test body edit");
         assert_eq!(
             s1.main_digest, s2.main_digest,
-            "standalone .c/.h files must not defeat *_test.go body narrowing"
+            "standalone .c/.h and template files must not defeat *_test.go body narrowing"
         );
 
-        // Real extraction with a used replacement carrying a standalone `.h` MUST still cache.
+        // Real extraction with a used replacement carrying standalone `.h` and `testdata/tmpl.go`
+        // MUST still cache cleanly.
         let src = GoGin::new().inputs(["core"]);
         let first = src.load(&cx, None).expect("first load");
         assert!(first.diagnostics.is_empty(), "{:?}", first.diagnostics);
         assert_eq!(
             go_gin_cache_entries(&cx).len(),
             1,
-            "pure-Go repo with standalone .c/.h files in main and used replacement must cache"
+            "pure-Go repo with standalone .c/.h and template .go fixtures in main and used replacement must cache"
         );
 
         // Editing standalone `.c`/`.h` still invalidates `main_digest` because it is a Go input.
@@ -14406,12 +14663,15 @@ func (s Server) create(c *gin.Context) {
         let cx = Cx::new(root.clone());
         let surface = go_gin_scope_surface(&core, &cx).expect("surface");
         assert!(!surface.main_has_cgo);
+        let pat_dirs =
+            super::relative_pattern_dir_presence_digest(&core, &[], &[]).expect("pat dirs");
         let pre_reps = snapshot_external_replacement_digests(&surface, &root).expect("pre reps");
         assert!(
             verify_go_gin_cache_bracket(
                 &core,
                 &cx,
                 &surface,
+                &pat_dirs,
                 Some(&pre_reps),
                 &[
                     "example.org/core".to_string(),
@@ -14427,16 +14687,48 @@ func (s Server) create(c *gin.Context) {
                 &[],
             )
             .is_none(),
-            "real import \"C\" in a used replacement while main has no cgo must decline caching"
+            "real import \"C\" in a used replacement must decline caching"
         );
 
-        // A `.swig` interface file DOES trigger cgo/SWIG mode.
-        std::fs::write(core.join("iface.swig"), "%module iface\n").expect("write iface.swig");
-        let swig_surface = go_gin_scope_surface(&core, &cx).expect("swig surface");
+        // Both `.swig` and `.swigcxx` interface files must trigger cgo/SWIG mode.
+        let swig_path = core.join("iface.swig");
+        std::fs::write(&swig_path, "%module iface\n").expect("write iface.swig");
         assert!(
-            swig_surface.main_has_cgo,
+            go_gin_scope_surface(&core, &cx)
+                .expect("swig surface")
+                .main_has_cgo,
             ".swig files must mark the scope as cgo/SWIG-enabled"
         );
+        std::fs::remove_file(&swig_path).expect("remove iface.swig");
+        let swigcxx_path = core.join("iface.swigcxx");
+        std::fs::write(&swigcxx_path, "%module iface\n").expect("write iface.swigcxx");
+        assert!(
+            go_gin_scope_surface(&core, &cx)
+                .expect("swigcxx surface")
+                .main_has_cgo,
+            ".swigcxx files must mark the scope as cgo/SWIG-enabled"
+        );
+        std::fs::remove_file(&swigcxx_path).expect("remove iface.swigcxx");
+
+        // An unreadable non-test `.go` file must fail closed as `has_cgo = true` (when the OS
+        // enforces 0000 permissions for the current UID).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let unreadable = core.join("secret.go");
+            std::fs::write(&unreadable, "package core\n").expect("write secret.go");
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))
+                .expect("chmod 000");
+            if std::fs::read(&unreadable).is_err() {
+                assert!(
+                    go_gin_scope_surface(&core, &cx)
+                        .expect("unreadable surface")
+                        .main_has_cgo,
+                    "unreadable non-test .go file must fail closed as cgo-enabled"
+                );
+            }
+            let _ = std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644));
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -14927,6 +15219,234 @@ func (s Server) create(c *gin.Context) {
             store_entries_after_b.len(),
             1,
             "checkout B must share checkout A's Store entry without writing a duplicate"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_empty_directory_shadowing_overlapping_replace_invalidates_cache() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-empty-shadow-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        let ext = root.join("ext");
+        std::fs::create_dir_all(core.join("sub")).expect("mkdir empty core/sub");
+        std::fs::create_dir_all(&ext).expect("mkdir ext");
+        std::fs::write(ext.join("go.mod"), "module example.org/p/sub\n\ngo 1.22\n")
+            .expect("write ext go.mod");
+        std::fs::write(
+            ext.join("sub.go"),
+            "package sub\n\nvar _ = UndefinedThing\n",
+        )
+        .expect("write broken ext/sub.go");
+        std::fs::write(
+            core.join("go.mod"),
+            concat!(
+                "module example.org/p\n\ngo 1.22\n\n",
+                "require example.org/p/sub v0.0.0\n\n",
+                "replace example.org/p/sub => ../ext\n",
+            ),
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("app.go"),
+            "package p\n\ntype App struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write core/app.go");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new()
+            .inputs(["core"])
+            .packages(["example.org/p/..."]);
+        let first = src.load(&cx, None).expect("first load with empty core/sub");
+        assert!(first.diagnostics.is_empty(), "{:?}", first.diagnostics);
+        assert_eq!(go_gin_cache_entries(&cx).len(), 1);
+
+        // Removing the empty main-module `sub/` directory unshadows `example.org/p/sub => ../ext`.
+        std::fs::remove_dir(core.join("sub")).expect("rmdir core/sub");
+        let second = src
+            .load(&cx, None)
+            .expect("second load after removing empty core/sub");
+        assert!(
+            second
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "source.load.failed"),
+            "removing empty shadowing directory must invalidate cache and expose replacement error: {:?}",
+            second.diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_moved_non_portable_local_cache_reextracts_and_operation_span_blocks_store() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-move-local-cache-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let orig = root.join("checkout-orig");
+        let moved = root.join("checkout-moved");
+        std::fs::create_dir_all(orig.join("sub")).expect("mkdir sub");
+        std::fs::create_dir_all(orig.join("other")).expect("mkdir other");
+        std::fs::write(orig.join("go.mod"), "module example.org/p\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(orig.join("sub/sub.go"), "package sub\n").expect("write sub.go");
+        std::fs::write(
+            orig.join("other/other.go"),
+            "package other\n\ntype OtherDTO struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write other.go");
+
+        let src = GoGin::new()
+            .inputs(["sub"])
+            .packages(["example.org/p/other"]);
+        let cx_orig = Cx::new(orig.clone());
+        let g1 = src.load(&cx_orig, None).expect("load orig");
+        let s1 = g1
+            .schemas
+            .iter()
+            .find(|s| s.name == "OtherDTO")
+            .expect("OtherDTO orig");
+        assert!(s1.provenance.file.contains("checkout-orig"));
+        assert_eq!(go_gin_cache_entries(&cx_orig).len(), 1);
+
+        // Move the entire checkout WITH its `.gnr8/cache` intact to a new directory path.
+        std::fs::rename(&orig, &moved).expect("rename checkout");
+        let cx_moved = Cx::new(moved.clone());
+        let g2 = src.load(&cx_moved, None).expect("load moved");
+        let s2 = g2
+            .schemas
+            .iter()
+            .find(|s| s.name == "OtherDTO")
+            .expect("OtherDTO moved");
+        assert!(
+            s2.provenance.file.contains("checkout-moved")
+                && !s2.provenance.file.contains("checkout-orig"),
+            "moved local cache with non-portable provenance must not serve old checkout paths: {:?}",
+            s2.provenance.file
+        );
+
+        // Also pin `graph_is_store_portable` on Operation::provenance.file.
+        let mut op_graph = ApiGraph::default();
+        op_graph.operations.push(crate::graph::Operation {
+            id: "getItem".to_string(),
+            method: "GET".to_string(),
+            path: "/items".to_string(),
+            handler: "getItem".to_string(),
+            summary: None,
+            description: None,
+            group: None,
+            middleware: Vec::new(),
+            params: Vec::new(),
+            request_body: None,
+            request_body_required: true,
+            request_body_content_type: None,
+            request_body_variants: Vec::new(),
+            responses: Vec::new(),
+            security: Vec::new(),
+            security_overrides_global: false,
+            provenance: crate::graph::SourceSpan {
+                file: "/abs/checkout-a/routes.go".to_string(),
+                start_line: 10,
+                end_line: 10,
+            },
+        });
+        assert!(
+            !super::graph_is_store_portable(&op_graph, &moved, None),
+            "absolute Operation::provenance.file must mark graph non-portable"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_malformed_headers_and_nested_relative_pattern_dir_states() {
+        for bad_src in [
+            "package func\nfunc TestA() {}\n",
+            "package p\nimport \"\"\nfunc TestA() {}\n",
+            "package p\nimport \"bad path\"\nfunc TestA() {}\n",
+            "package p\nimport func \"fmt\"\nfunc TestA() {}\n",
+            "package p\nimport \"a\tb\"\nfunc TestA() {}\n",
+        ] {
+            assert!(
+                go_test_file_header_prefix(bad_src.as_bytes()).is_none(),
+                "malformed Go header must fail closed to full-file hashing: {bad_src:?}"
+            );
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-nested-pat-dir-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        std::fs::create_dir_all(root.join("a")).expect("mkdir a");
+        let pats = vec!["./a/b/...".to_string()];
+        let missing =
+            super::relative_pattern_dir_presence_digest(&root, &pats, &[]).expect("missing b");
+        std::fs::create_dir_all(root.join("a/b")).expect("mkdir a/b");
+        let as_dir = super::relative_pattern_dir_presence_digest(&root, &pats, &[]).expect("dir b");
+        std::fs::remove_dir(root.join("a/b")).expect("rmdir a/b");
+        std::fs::write(root.join("a/b"), "not a dir").expect("write file a/b");
+        let as_file =
+            super::relative_pattern_dir_presence_digest(&root, &pats, &[]).expect("file b");
+
+        assert_ne!(missing, as_dir);
+        assert_ne!(as_dir, as_file);
+        assert_ne!(missing, as_file);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_cache_bracket_rejects_concurrent_pattern_dir_change() {
+        let (root, core, _used, _unused) = make_go_differential_workspace("toctou-pat-dir");
+        let cx = Cx::new(root.clone());
+        let extra_pats = vec![".".to_string(), "./extra/...".to_string()];
+        let before = go_gin_scope_surface(&core, &cx).expect("before surface");
+        let key = super::go_gin_cache_key_for_load(
+            &core,
+            &extra_pats,
+            &[],
+            &extractor("h1"),
+            &cx,
+            Some(&before),
+        )
+        .expect("initial key");
+        let pre_reps =
+            snapshot_external_replacement_digests(&before, &root).expect("pre rep digests");
+        let loaded_modules = vec!["example.com/core".to_string()];
+
+        // Creating `./extra` AFTER key derivation (even before a later snapshot) must fail the
+        // bracket because the bracket validates against the exact `key.rel_pattern_dirs` embedded
+        // in the cache key.
+        std::fs::create_dir_all(core.join("extra")).expect("mkdir extra");
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &before,
+                &key.rel_pattern_dirs,
+                Some(&pre_reps),
+                &loaded_modules,
+                &[],
+                &[],
+                &[],
+                &extra_pats,
+                &[],
+            )
+            .is_none(),
+            "pattern directory created after key derivation must fail the bracket"
         );
 
         let _ = std::fs::remove_dir_all(&root);

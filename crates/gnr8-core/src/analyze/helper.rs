@@ -207,6 +207,54 @@ pub(crate) fn goextract_identity(
     })
 }
 
+/// Parsed output from `goextract`, keeping cache-validation closure metadata host-private while
+/// preserving the public [`facts::GoFacts`] struct surface unchanged.
+#[derive(Debug)]
+pub(crate) struct GoExtractOutput {
+    pub(crate) facts: facts::GoFacts,
+    pub(crate) loaded_modules: Vec<String>,
+    pub(crate) loaded_package_dirs: Vec<String>,
+    pub(crate) loaded_package_paths: Vec<String>,
+}
+
+/// Host-private wire mirror for `goextract --include-loaded-modules` stdout.
+///
+/// Mirrors [`facts::GoFacts`] plus the three cache-closure fields requested by the host while
+/// preserving `#[serde(deny_unknown_fields)]` and zero-DOM single-pass deserialization.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoExtractWire {
+    module: String,
+    #[serde(default)]
+    extractor_toolchain: String,
+    #[serde(default)]
+    loaded_modules: Vec<String>,
+    #[serde(default)]
+    loaded_package_dirs: Vec<String>,
+    #[serde(default)]
+    loaded_package_paths: Vec<String>,
+    routes: Vec<facts::RouteFact>,
+    schemas: Vec<facts::SchemaFact>,
+    diagnostics: Vec<facts::DiagnosticFact>,
+}
+
+impl From<GoExtractWire> for GoExtractOutput {
+    fn from(wire: GoExtractWire) -> Self {
+        Self {
+            facts: facts::GoFacts {
+                module: wire.module,
+                extractor_toolchain: wire.extractor_toolchain,
+                routes: wire.routes,
+                schemas: wire.schemas,
+                diagnostics: wire.diagnostics,
+            },
+            loaded_modules: wire.loaded_modules,
+            loaded_package_dirs: wire.loaded_package_dirs,
+            loaded_package_paths: wire.loaded_package_paths,
+        }
+    }
+}
+
 /// Run the `goextract` helper against `target_dir` and return the parsed facts.
 ///
 /// # Errors
@@ -220,7 +268,7 @@ pub(crate) fn run_goextract(target_dir: &str) -> Result<facts::GoFacts, CoreErro
     // Library entrypoints do not read ambient store env vars directly (see `store::Store::from_env`
     // contract); CLI/pipeline callers pass `Option<&Store>` explicitly into `goextract_identity`.
     let identity = goextract_identity(target_dir, None)?;
-    run_goextract_with_identity(&identity, target_dir, &[], &[])
+    Ok(run_goextract_with_identity(&identity, target_dir, &[], &[])?.facts)
 }
 
 fn build_goextract_invocation(
@@ -263,7 +311,7 @@ pub(crate) fn run_goextract_with_identity(
     target_dir: &str,
     route_patterns: &[String],
     schema_patterns: &[String],
-) -> Result<facts::GoFacts, CoreError> {
+) -> Result<GoExtractOutput, CoreError> {
     let parsed = match run_goextract_command(build_goextract_invocation(
         &identity.binary,
         target_dir,
@@ -304,10 +352,13 @@ pub(crate) fn run_goextract_with_identity(
     // only the language version the helper was built with; a helper that is behind the module
     // reports every package gated on the newer release as a load error and still exits 0, so
     // without this the pipeline succeeds and writes a graph that describes nothing.
-    if extractor_is_behind_module(&identity.toolchain.version, &parsed.extractor_toolchain) {
+    if extractor_is_behind_module(
+        &identity.toolchain.version,
+        &parsed.facts.extractor_toolchain,
+    ) {
         return Err(CoreError::GoToolchainSkew {
             module_toolchain: identity.toolchain.version.clone(),
-            helper_toolchain: parsed.extractor_toolchain,
+            helper_toolchain: parsed.facts.extractor_toolchain,
             selection: identity.toolchain.selection.clone(),
             helper_path: identity.binary.display().to_string(),
         });
@@ -319,7 +370,7 @@ pub(crate) fn run_goextract_with_identity(
 ///
 /// The single place a helper spawn failure, a non-zero exit, and malformed stdout each map to
 /// their typed error — there is no second categorization path to drift from it.
-fn run_goextract_command(mut cmd: Command) -> Result<facts::GoFacts, CoreError> {
+fn run_goextract_command(mut cmd: Command) -> Result<GoExtractOutput, CoreError> {
     let dir = checked_sidecar_dir("goextract", goextract_dir()?)?;
     cmd.current_dir(dir);
     let output = cmd
@@ -334,9 +385,9 @@ fn run_goextract_command(mut cmd: Command) -> Result<facts::GoFacts, CoreError> 
         });
     }
 
-    let parsed: facts::GoFacts = serde_json::from_slice(&output.stdout)
+    let wire: GoExtractWire = serde_json::from_slice(&output.stdout)
         .map_err(|source| CoreError::FactsParse { source })?;
-    Ok(parsed)
+    Ok(wire.into())
 }
 
 /// The Go toolchain that will type-check the TARGET module.
@@ -3515,7 +3566,7 @@ mod tests {
             let expected_hash = identity.binary_hash.clone();
             let facts = run_goextract_with_identity(&identity, fixture, &[], &[])
                 .expect("PermissionDenied on Store helper must stage verified copy to local temp");
-            assert!(!facts.routes.is_empty());
+            assert!(!facts.facts.routes.is_empty());
             assert_eq!(identity.binary_hash, expected_hash);
 
             let _ =
@@ -3815,7 +3866,46 @@ mod tests {
             assert!(goflags_declines_source_cache("-modfile=../alt.mod"));
             assert!(goflags_declines_source_cache("--modfile ../alt.mod"));
             assert!(goflags_declines_source_cache("-toolexec=/bin/wrap"));
+            assert!(goflags_declines_source_cache("-C=/tmp/other"));
+            assert!(goflags_declines_source_cache("-C /tmp/other"));
             assert!(goflags_declines_source_cache("'-overlay=/unterminated"));
+
+            // Also verify `GoExtractWire` parses host-private closure metadata without adding
+            // required fields to the public `gnr8::facts::GoFacts` struct literal.
+            let public_literal = gnr8::facts::GoFacts {
+                module: "example.org/p".to_string(),
+                extractor_toolchain: "go1.26.2".to_string(),
+                routes: Vec::new(),
+                schemas: Vec::new(),
+                diagnostics: Vec::new(),
+            };
+            assert_eq!(public_literal.module, "example.org/p");
+
+            let wire_json = r#"{
+                "module": "example.org/p",
+                "extractor_toolchain": "go1.26.2",
+                "loaded_modules": ["example.org/p"],
+                "loaded_package_dirs": ["/work/p"],
+                "loaded_package_paths": ["example.org/p"],
+                "routes": [],
+                "schemas": [],
+                "diagnostics": []
+            }"#;
+            let decoded: super::super::GoExtractOutput =
+                serde_json::from_str::<super::super::GoExtractWire>(wire_json)
+                    .expect("decode GoExtractWire")
+                    .into();
+            assert_eq!(decoded.facts.module, "example.org/p");
+            assert_eq!(decoded.loaded_modules, vec!["example.org/p"]);
+            assert_eq!(decoded.loaded_package_dirs, vec!["/work/p"]);
+            assert_eq!(decoded.loaded_package_paths, vec!["example.org/p"]);
+            assert!(
+                serde_json::from_str::<super::super::GoExtractWire>(
+                    r#"{"module":"x","routes":[],"schemas":[],"diagnostics":[],"unexpected":1}"#,
+                )
+                .is_err(),
+                "GoExtractWire must retain deny_unknown_fields"
+            );
 
             // Also confirm `go_toolchain_from_env` wires `GOFLAGS` into `has_uncacheable_goflags`.
             let overlay_json = r#"{
