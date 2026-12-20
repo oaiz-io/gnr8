@@ -243,6 +243,7 @@ pub(crate) struct GoExtractOutput {
     pub(crate) loaded_package_dirs: Vec<String>,
     pub(crate) loaded_package_paths: Vec<String>,
     pub(crate) loaded_has_cgo: bool,
+    pub(crate) loaded_has_adjusted_positions: bool,
     pub(crate) env_bracket_valid: bool,
 }
 
@@ -264,6 +265,8 @@ struct GoExtractWire {
     loaded_package_paths: Vec<String>,
     #[serde(default)]
     loaded_has_cgo: bool,
+    #[serde(default)]
+    loaded_has_adjusted_positions: bool,
     routes: Vec<facts::RouteFact>,
     schemas: Vec<facts::SchemaFact>,
     diagnostics: Vec<facts::DiagnosticFact>,
@@ -283,6 +286,7 @@ impl From<GoExtractWire> for GoExtractOutput {
             loaded_package_dirs: wire.loaded_package_dirs,
             loaded_package_paths: wire.loaded_package_paths,
             loaded_has_cgo: wire.loaded_has_cgo,
+            loaded_has_adjusted_positions: wire.loaded_has_adjusted_positions,
             env_bracket_valid: false,
         }
     }
@@ -4150,6 +4154,7 @@ mod tests {
             ));
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(&root).expect("mkdir root");
+            let root = std::fs::canonicalize(&root).expect("canonicalize scratch root");
             let target_str = root.to_str().expect("utf8 scratch dir");
             std::fs::write(
                 root.join("go.mod"),
@@ -4251,10 +4256,12 @@ mod tests {
             ));
             let rel_tmp_dir = root.join("rel-tmp");
             std::fs::create_dir_all(&rel_tmp_dir).expect("mkdir rel-tmp");
+            let canon_rel_tmp_dir =
+                std::fs::canonicalize(&rel_tmp_dir).expect("canonicalize rel-tmp");
             let cwd = std::env::current_dir().expect("cwd");
             let rel_tmp = {
                 let cwd_comps: Vec<_> = cwd.components().collect();
-                let dst_comps: Vec<_> = rel_tmp_dir.components().collect();
+                let dst_comps: Vec<_> = canon_rel_tmp_dir.components().collect();
                 if cwd_comps.first() == dst_comps.first() {
                     let common = cwd_comps
                         .iter()

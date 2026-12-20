@@ -936,3 +936,68 @@ func TestLoadedHasCgoOfUnit(t *testing.T) {
 		t.Fatalf("non-GOROOT dependency with .swigcxx must return true")
 	}
 }
+
+func TestLoadedHasAdjustedPositionsDetectsLineDirectives(t *testing.T) {
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatalf("go env GOROOT: %v", err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+
+	pureDir, err := filepath.Abs("../examples/bookstore")
+	if err != nil {
+		t.Fatalf("bookstore path: %v", err)
+	}
+	pureTmp, err := os.CreateTemp(t.TempDir(), "pure-line-*.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pureTmp.Close()
+	if err := run(pureDir, packageScopes{includeLoadedModules: true, compact: true, goroot: goroot}, pureTmp); err != nil {
+		t.Fatalf("run pure bookstore: %v", err)
+	}
+	pureRaw, err := os.ReadFile(pureTmp.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pureDoc facts.GoFacts
+	if err := json.Unmarshal(pureRaw, &pureDoc); err != nil {
+		t.Fatalf("unmarshal pure doc: %v", err)
+	}
+	if pureDoc.LoadedHasAdjustedPositions {
+		t.Fatalf("pure-Go bookstore without //line directives must report LoadedHasAdjustedPositions=false")
+	}
+
+	// File containing a Go //line directive — even pointing to the exact same file, line, and
+	// column — must report LoadedHasAdjustedPositions=true via go/token FileSet metadata.
+	root := t.TempDir()
+	aDir := filepath.Join(root, "a")
+	if err := os.MkdirAll(aDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aDir, "go.mod"), []byte("module example.org/lineapp\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(aDir, "api.go"), []byte("package lineapp\n//line ../a/api.go:3:1\ntype Item struct{ ID string `json:\"id\"` }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lineTmp, err := os.CreateTemp(t.TempDir(), "line-dir-*.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lineTmp.Close()
+	if err := run(aDir, packageScopes{includeLoadedModules: true, compact: true, goroot: goroot}, lineTmp); err != nil {
+		t.Fatalf("run line-directive module: %v", err)
+	}
+	lineRaw, err := os.ReadFile(lineTmp.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lineDoc facts.GoFacts
+	if err := json.Unmarshal(lineRaw, &lineDoc); err != nil {
+		t.Fatalf("unmarshal line doc: %v", err)
+	}
+	if !lineDoc.LoadedHasAdjustedPositions {
+		t.Fatalf("module with //line directive must report LoadedHasAdjustedPositions=true")
+	}
+}

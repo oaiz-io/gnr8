@@ -51,9 +51,10 @@ must move the minor version.
   non-`GOROOT` / non-`GOMODCACHE` package directory against walked directories, hashes dangling
   symlinks outside `vendor` and handles unwalked directory symlinks (such as `node_modules` / pnpm
   trees) without descending while preserving cross-checkout `Store` sharing for portable graphs
-  and relative symlinks (binding non-portable absolute provenance in project-local `.gnr8/cache`
-  to its canonical checkout root, `GOROOT`, and `GOMODCACHE` and keeping it out of `Store`),
-  normalizes Windows drive/verbatim/UNC roots in `ApiGraph` provenance relativization, and uses
+  and relative symlinks (binding non-portable absolute provenance and `//line`-adjusted position
+  graphs in project-local `.gnr8/cache` to their canonical checkout root, `GOROOT`, and
+  `GOMODCACHE` and keeping them out of `Store`), normalizes Windows drive/verbatim/UNC roots in
+  `ApiGraph` provenance relativization without misclassifying POSIX backslash paths, and uses
   bounded no-follow atomic I/O for local cache entries.
 - **Persisted integrity-checked `goextract` helper binaries and normalized `GOFLAGS` cache identity.**
   `goextract` helper binaries are persisted under `helpers/goextract/` in `GNR8_CACHE_STORE` under

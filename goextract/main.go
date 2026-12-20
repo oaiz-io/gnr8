@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
@@ -160,15 +161,17 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 	schemas = append(schemas, syntheticSchemas...)
 
 	var (
-		loadedModules      []string
-		loadedPackageDirs  []string
-		loadedPackagePaths []string
-		loadedHasCgo       bool
+		loadedModules              []string
+		loadedPackageDirs          []string
+		loadedPackagePaths         []string
+		loadedHasCgo               bool
+		loadedHasAdjustedPositions bool
 	)
 	if scopes.includeLoadedModules {
 		loadedPackageDirs = loadedPackageDirsOf(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
 		loadedPackagePaths = loadedPackagePathsOf(routeRes, schemaRes)
 		loadedHasCgo = loadedHasCgoOf(scopes.goroot, routeRes, schemaRes)
+		loadedHasAdjustedPositions = loadedHasAdjustedPositionsOf(scopes.goroot, routeRes, schemaRes)
 		if len(routeRes.Errors) == 0 && len(schemaRes.Errors) == 0 {
 			loadedModules = loadedModulesOf(routeRes, schemaRes)
 		}
@@ -179,17 +182,18 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		// The toolchain this binary was COMPILED with, which is not necessarily the one
 		// `go/packages` shells out to: go/types admits only the language version the
 		// application was built with, so a helper older than the module it reads reports
-		// every package gated on the newer release as a load error. The host compares this
-		// against the toolchain the analyzed module selects and refuses to publish facts
-		// from a helper that cannot type-check them.
-		ExtractorToolchain: runtime.Version(),
-		LoadedModules:      loadedModules,
-		LoadedPackageDirs:  loadedPackageDirs,
-		LoadedPackagePaths: loadedPackagePaths,
-		LoadedHasCgo:       loadedHasCgo,
-		Routes:             routeFacts,
-		Schemas:            schemas,
-		Diagnostics:        diags.Items(),
+		// every package gated on the newer release as a load error while still exiting 0.
+		// Reporting the toolchain lets the host compare the two and refuse the facts
+		// rather than publish an extraction it knows is incomplete.
+		ExtractorToolchain:         runtime.Version(),
+		LoadedModules:              loadedModules,
+		LoadedPackageDirs:          loadedPackageDirs,
+		LoadedPackagePaths:         loadedPackagePaths,
+		LoadedHasCgo:               loadedHasCgo,
+		LoadedHasAdjustedPositions: loadedHasAdjustedPositions,
+		Routes:                     routeFacts,
+		Schemas:                    schemas,
+		Diagnostics:                diags.Items(),
 	}
 
 	if scopes.compact {
@@ -461,6 +465,103 @@ func loadedHasCgoOf(goroot string, results ...*load.Result) bool {
 		}
 	}
 	return found
+}
+
+// loadedHasAdjustedPositionsOf reports whether any non-GOROOT token.File in the loaded FileSets
+// carries position-adjustment entries (registered by Go's own parser for native //line or /*line*/
+// directives). Inspects only Go's standard go/token FileSet metadata — never comment contents.
+//
+// Files with adjusted positions can produce relative provenance spans in one checkout and absolute
+// spans in another checkout (for example `//line ../a/generated/api.go:33`), so the host binds
+// such entries to the local checkout rather than sharing them via Store.
+func loadedHasAdjustedPositionsOf(goroot string, results ...*load.Result) bool {
+	cleanGoroot := ""
+	evalGoroot := ""
+	if goroot != "" {
+		cleanGoroot = filepath.Clean(goroot)
+		if resolved, err := filepath.EvalSymlinks(cleanGoroot); err == nil {
+			evalGoroot = filepath.Clean(resolved)
+		}
+	}
+	isPathInGoroot := func(p string) bool {
+		if cleanGoroot == "" || p == "" {
+			return false
+		}
+		clean := filepath.Clean(p)
+		if isPathUnderDir(clean, cleanGoroot) {
+			return true
+		}
+		return evalGoroot != "" && isPathUnderDir(clean, evalGoroot)
+	}
+
+	for _, res := range results {
+		if res == nil || res.Fset == nil {
+			continue
+		}
+		gorootBases := map[int]bool{}
+		visited := map[*packages.Package]bool{}
+		var collectGoroot func(*packages.Package)
+		collectGoroot = func(pkg *packages.Package) {
+			if pkg == nil || visited[pkg] {
+				return
+			}
+			visited[pkg] = true
+			if isPathInGoroot(pkg.Dir) {
+				for _, sf := range pkg.Syntax {
+					if tf := res.Fset.File(sf.Pos()); tf != nil {
+						gorootBases[tf.Base()] = true
+					}
+				}
+			}
+			for _, imp := range pkg.Imports {
+				collectGoroot(imp)
+			}
+		}
+		for _, pkg := range res.Packages {
+			collectGoroot(pkg)
+		}
+
+		adjusted := false
+		if err := res.Fset.Write(func(v any) error {
+			rv := reflect.ValueOf(v)
+			if rv.Kind() == reflect.Pointer {
+				rv = rv.Elem()
+			}
+			if rv.Kind() != reflect.Struct {
+				adjusted = true
+				return nil
+			}
+			files := rv.FieldByName("Files")
+			if !files.IsValid() || files.Kind() != reflect.Slice {
+				adjusted = true
+				return nil
+			}
+			for i := 0; i < files.Len(); i++ {
+				f := files.Index(i)
+				baseField := f.FieldByName("Base")
+				nameField := f.FieldByName("Name")
+				infosField := f.FieldByName("Infos")
+				if !baseField.IsValid() || !nameField.IsValid() || !infosField.IsValid() || infosField.Kind() != reflect.Slice {
+					adjusted = true
+					return nil
+				}
+				if gorootBases[int(baseField.Int())] || isPathInGoroot(nameField.String()) {
+					continue
+				}
+				if infosField.Len() > 0 {
+					adjusted = true
+					return nil
+				}
+			}
+			return nil
+		}); err != nil {
+			return true
+		}
+		if adjusted {
+			return true
+		}
+	}
+	return false
 }
 
 // addLoadDiagnostics turns each per-package loader error into a diagnostic, naming the

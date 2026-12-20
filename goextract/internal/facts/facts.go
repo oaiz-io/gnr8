@@ -31,15 +31,16 @@ import (
 // by design: any sidecar may report the toolchain identity it runs under, and one that
 // does not simply omits it.
 type GoFacts struct {
-	Module             string           `json:"module"`
-	ExtractorToolchain string           `json:"extractor_toolchain,omitempty"`
-	LoadedModules      []string         `json:"loaded_modules,omitempty"`
-	LoadedPackageDirs  []string         `json:"loaded_package_dirs,omitempty"`
-	LoadedPackagePaths []string         `json:"loaded_package_paths,omitempty"`
-	LoadedHasCgo       bool             `json:"loaded_has_cgo,omitempty"`
-	Routes             []RouteFact      `json:"routes"`
-	Schemas            []SchemaFact     `json:"schemas"`
-	Diagnostics        []DiagnosticFact `json:"diagnostics"`
+	Module                     string           `json:"module"`
+	ExtractorToolchain         string           `json:"extractor_toolchain,omitempty"`
+	LoadedModules              []string         `json:"loaded_modules,omitempty"`
+	LoadedPackageDirs          []string         `json:"loaded_package_dirs,omitempty"`
+	LoadedPackagePaths         []string         `json:"loaded_package_paths,omitempty"`
+	LoadedHasCgo               bool             `json:"loaded_has_cgo,omitempty"`
+	LoadedHasAdjustedPositions bool             `json:"loaded_has_adjusted_positions,omitempty"`
+	Routes                     []RouteFact      `json:"routes"`
+	Schemas                    []SchemaFact     `json:"schemas"`
+	Diagnostics                []DiagnosticFact `json:"diagnostics"`
 }
 
 // RouteFact describes one HTTP route, derived PURELY from source code. There is

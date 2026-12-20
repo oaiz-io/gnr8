@@ -125,7 +125,7 @@ func TestEmptySlicesMarshalAsArrays(t *testing.T) {
 // fails INSIDE 01-01 rather than surfacing as a deny_unknown_fields rejection in 01-02.
 var canonicalFieldNames = []string{
 	// GoFacts
-	"module", "extractor_toolchain", "loaded_modules", "loaded_package_dirs", "loaded_package_paths", "loaded_has_cgo", "routes", "schemas", "diagnostics",
+	"module", "extractor_toolchain", "loaded_modules", "loaded_package_dirs", "loaded_package_paths", "loaded_has_cgo", "loaded_has_adjusted_positions", "routes", "schemas", "diagnostics",
 	// RouteFact ("description" is shared with FieldFact below; "summary" is route-only)
 	"method", "path", "handler", "operation_id", "summary", "group", "middleware", "params",
 	"request_body", "request_body_required", "request_body_content_type", "request_body_variants", "responses", "span",
@@ -229,8 +229,9 @@ func fullyPopulatedDoc() facts.GoFacts {
 		ExtractorToolchain: "go1.26.2",
 		LoadedModules:      []string{"github.com/acme/svc"},
 		LoadedPackageDirs:  []string{"/tmp/svc"},
-		LoadedPackagePaths: []string{"github.com/acme/svc"},
-		LoadedHasCgo:       true,
+		LoadedPackagePaths:         []string{"github.com/acme/svc"},
+		LoadedHasCgo:               true,
+		LoadedHasAdjustedPositions: true,
 		Routes: []facts.RouteFact{
 			{
 				Method: "PUT", Path: "/{uuid}", Handler: "updateGoal", OperationID: "updateGoal",

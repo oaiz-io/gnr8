@@ -489,6 +489,7 @@ impl SourceExec for GoGin {
                         resolved_closure,
                         &used_replacements,
                         local_binding.as_ref(),
+                        loaded.loaded_has_adjusted_positions,
                         &loaded.graph,
                     );
                 }
@@ -1530,36 +1531,34 @@ fn is_go_keyword(ident: &str) -> bool {
 
 fn is_valid_go_import_path(path: &str) -> bool {
     !path.is_empty()
-        && !path.chars().any(|ch| {
-            ch.is_control()
-                || ch.is_whitespace()
-                || matches!(
-                    ch,
-                    '!' | '"'
-                        | '#'
-                        | '$'
-                        | '%'
-                        | '&'
-                        | '\''
-                        | '('
-                        | ')'
-                        | '*'
-                        | ','
-                        | ':'
-                        | ';'
-                        | '<'
-                        | '='
-                        | '>'
-                        | '?'
-                        | '['
-                        | '\\'
-                        | ']'
-                        | '^'
-                        | '`'
-                        | '{'
-                        | '|'
-                        | '}'
-                        | '\u{FFFD}'
+        && path.bytes().all(|b| {
+            b.is_ascii_graphic()
+                && !matches!(
+                    b,
+                    b'!' | b'"'
+                        | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'('
+                        | b')'
+                        | b'*'
+                        | b','
+                        | b':'
+                        | b';'
+                        | b'<'
+                        | b'='
+                        | b'>'
+                        | b'?'
+                        | b'['
+                        | b'\\'
+                        | b']'
+                        | b'^'
+                        | b'`'
+                        | b'{'
+                        | b'|'
+                        | b'}'
                 )
         })
 }
@@ -3094,9 +3093,10 @@ fn decode_go_gin_cache(
 
 #[cfg(test)]
 fn save_go_gin_cache(cx: &Cx, key: &str, store: Option<&Store>, graph: &ApiGraph) {
-    save_go_gin_cache_with_replacements(cx, key, store, true, &[], None, graph);
+    save_go_gin_cache_with_replacements(cx, key, store, true, &[], None, false, graph);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_go_gin_cache_with_replacements(
     cx: &Cx,
     key: &str,
@@ -3104,15 +3104,17 @@ fn save_go_gin_cache_with_replacements(
     resolved_closure: bool,
     used_replacements: &[RecordedReplacementDigest],
     local_binding: Option<&LocalProvenanceBinding>,
+    force_local_binding: bool,
     graph: &ApiGraph,
 ) {
     let canon_project_root = std::fs::canonicalize(&cx.project_root).ok();
-    let portable = graph_is_store_portable(
-        graph,
-        &cx.project_root,
-        canon_project_root.as_deref(),
-        local_binding,
-    );
+    let portable = !force_local_binding
+        && graph_is_store_portable(
+            graph,
+            &cx.project_root,
+            canon_project_root.as_deref(),
+            local_binding,
+        );
     let recorded_binding = if portable {
         None
     } else {
@@ -15845,6 +15847,7 @@ func (s Server) create(c *gin.Context) {
             true,
             &[],
             Some(&binding_a),
+            false,
             &graph,
         );
 
@@ -16179,7 +16182,8 @@ func (s Server) create(c *gin.Context) {
             go_test_file_header_prefix(b"package app; import \"fmt\"; func TestA() {}\n").is_some()
         );
 
-        // Malformed extra/leading semicolons and invalid identifier characters must fail closed.
+        // Malformed extra/leading semicolons, invalid identifiers, and non-graphic Unicode import
+        // characters (such as U+200B zero-width space or U+FEFF) must fail closed.
         for bad in [
             "package app\nimport ( ; \"fmt\" )\nfunc TestA() {}\n",
             "package app\nimport ( ; )\nfunc TestA() {}\n",
@@ -16189,11 +16193,86 @@ func (s Server) create(c *gin.Context) {
             "package app\n; import \"fmt\"\nfunc TestA() {}\n",
             "package p\u{00B2}\nfunc TestA() {}\n",
             "package \u{2160}\nfunc TestA() {}\n",
+            "package app\nimport _ \"example.org/\u{200b}foo\"\nfunc TestA() {}\n",
+            "package app\nimport _ \"example.org/\u{feff}foo\"\nfunc TestA() {}\n",
         ] {
             assert!(
                 go_test_file_header_prefix(bad.as_bytes()).is_none(),
                 "malformed Go header must fail closed: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn go_gin_line_directive_stays_bound_locally_and_never_shares_across_checkouts() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-line-directive-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let checkout_a = root.join("a");
+        let checkout_b = root.join("b");
+        let store_dir = root.join("store");
+        std::fs::create_dir_all(&checkout_a).expect("mkdir a");
+        std::fs::create_dir_all(&checkout_b).expect("mkdir b");
+
+        let prod_src = concat!(
+            "package app\n\n",
+            "//line ../a/generated/api.go:33\n",
+            "type LineDTO struct{ ID string `json:\"id\"` }\n",
+        );
+        for (dir, test_body) in [(&checkout_a, "1"), (&checkout_b, "2")] {
+            std::fs::write(dir.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+                .expect("write go.mod");
+            std::fs::write(dir.join("api.go"), prod_src).expect("write api.go");
+            std::fs::write(
+                dir.join("api_test.go"),
+                format!("package app\n\nfunc testVal() int {{ return {test_body} }}\n"),
+            )
+            .expect("write api_test.go");
+        }
+
+        let store = crate::store::Store::at(&store_dir);
+        let src = GoGin::new().inputs(["."]);
+
+        let cx_a = Cx::new(checkout_a.clone());
+        let g_a = src.load(&cx_a, Some(&store)).expect("load checkout a");
+        let s_a = g_a
+            .schemas
+            .iter()
+            .find(|s| s.name == "LineDTO")
+            .expect("LineDTO in a");
+        assert_eq!(s_a.provenance.file, "generated/api.go");
+        let entries_a = go_gin_cache_entries(&cx_a);
+        assert_eq!(entries_a.len(), 1);
+        let raw_a = std::fs::read(&entries_a[0]).expect("read a entry");
+        let entry_a: GoGinSourceCacheEntry = serde_json::from_slice(&raw_a).expect("decode a");
+        assert!(
+            entry_a.local_binding.is_some(),
+            "//line-adjusted entry must record LocalProvenanceBinding"
+        );
+        assert!(
+            store
+                .read(crate::store::Namespace::GoGinSource, &entry_a.key)
+                .is_none(),
+            "//line-adjusted entry must never be published to shared Store"
+        );
+
+        let cx_b = Cx::new(checkout_b.clone());
+        let g_b = src.load(&cx_b, Some(&store)).expect("load checkout b");
+        let s_b = g_b
+            .schemas
+            .iter()
+            .find(|s| s.name == "LineDTO")
+            .expect("LineDTO in b");
+        assert!(
+            !crate::graph::is_module_relative(&s_b.provenance.file),
+            "checkout b must not receive checkout a's relative provenance from Store: {:?}",
+            s_b.provenance.file
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
