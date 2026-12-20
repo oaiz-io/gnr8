@@ -1057,7 +1057,15 @@ fn probe_goenv_path(
     target_dir: &str,
 ) -> Result<Option<std::ffi::OsString>, CoreError> {
     let mut cmd = Command::new(go_bin);
-    cmd.arg("env").arg("GOENV").current_dir(target_dir);
+    cmd.args([
+        "env",
+        "-json=false",
+        "-changed=false",
+        "-u=false",
+        "-w=false",
+        "GOENV",
+    ])
+    .current_dir(target_dir);
     apply_resolved_tmpdir(&mut cmd);
     apply_test_go_env_isolation(&mut cmd);
     let output = cmd
@@ -1101,8 +1109,7 @@ fn probe_noncostly_toolchain(
     pin: Option<&TempGoEnvPin>,
 ) -> Result<GoToolchain, CoreError> {
     let mut cmd = Command::new(go_bin);
-    cmd.arg("env")
-        .arg("-json")
+    cmd.args(["env", "-json", "-changed=false", "-u=false", "-w=false"])
         .args(GO_ENV_SETTINGS)
         .args(GO_HELPER_DOWNLOAD_ENV_SETTINGS)
         .args(GO_CGO_NONCOSTLY_GUARD_SETTINGS)
@@ -1128,8 +1135,7 @@ fn probe_costly_cgo_flags_decline_cache(
     pin: Option<&TempGoEnvPin>,
 ) -> bool {
     let mut cmd = Command::new(go_bin);
-    cmd.arg("env")
-        .arg("-json")
+    cmd.args(["env", "-json", "-changed=false", "-u=false", "-w=false"])
         .args(GO_CGO_COSTLY_GUARD_SETTINGS)
         .current_dir(target_dir);
     apply_resolved_tmpdir(&mut cmd);
@@ -1222,7 +1228,7 @@ pub(crate) fn test_find_executable_on_path(name: &str) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-fn test_go_env_override(key: &str) -> Option<std::ffi::OsString> {
+pub(crate) fn test_go_env_override(key: &str) -> Option<std::ffi::OsString> {
     TEST_GO_ENV_OVERRIDES.with(|cell| {
         cell.borrow()
             .iter()
@@ -1233,7 +1239,7 @@ fn test_go_env_override(key: &str) -> Option<std::ffi::OsString> {
 }
 
 #[cfg(not(test))]
-fn test_go_env_override(_key: &str) -> Option<std::ffi::OsString> {
+pub(crate) fn test_go_env_override(_key: &str) -> Option<std::ffi::OsString> {
     None
 }
 
@@ -5549,6 +5555,55 @@ mod tests {
                 "pinned non-UTF-8 GOENV must propagate GOFLAGS=-tags=preview: {}",
                 tc.identity
             );
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn probe_goenv_and_toolchain_ignore_goflags_env_formatting_flags() {
+            let _iso = super::super::test_isolate_ambient_cgo_env();
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-goenv-goflags-fmt-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            let app = root.join("app");
+            std::fs::create_dir_all(&app).expect("mkdir app");
+            let root = std::fs::canonicalize(&root).expect("canonicalize root");
+            let app = root.join("app");
+            std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+                .expect("write go.mod");
+            let app_str = app.to_str().expect("utf8 app");
+            let goenv_path = root.join("review.env");
+
+            for flags in [
+                "-changed -tags=preview",
+                "-json -tags=preview",
+                "-changed -json -u -w -tags=preview",
+            ] {
+                let body = format!("CGO_ENABLED=0\nGOFLAGS={flags}\n");
+                std::fs::write(&goenv_path, body.as_bytes()).expect("write review.env");
+                let _ov = super::super::test_override_go_env(vec![
+                    ("GOENV".to_string(), goenv_path.as_os_str().to_os_string()),
+                    ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ]);
+                let tc = super::super::go_toolchain("go", app_str)
+                    .expect("probe toolchain with go env flags in GOFLAGS");
+                assert_eq!(
+                    tc.goenv_snapshot,
+                    super::super::GoEnvSnapshot::Bytes(body.into_bytes()),
+                    "GOFLAGS={flags:?} must not corrupt GOENV discovery into Off"
+                );
+                assert!(
+                    tc.identity
+                        .lines()
+                        .any(|line| line == format!("GOFLAGS={flags:?}")),
+                    "toolchain identity must retain GOFLAGS={flags:?}: {}",
+                    tc.identity
+                );
+            }
 
             let _ = std::fs::remove_dir_all(&root);
         }

@@ -2213,11 +2213,11 @@ fn relative_pattern_dir_presence_digest(
 
 /// Whether `go/packages` would consult an external `GOPACKAGESDRIVER` binary instead of `go list`.
 fn go_packages_driver_active_from(
-    env_val: Option<&str>,
+    env_val: Option<&std::ffi::OsStr>,
     path_env: Option<&std::ffi::OsStr>,
 ) -> bool {
     match env_val {
-        Some("off") => false,
+        Some(v) if v == std::ffi::OsStr::new("off") => false,
         Some(v) if !v.is_empty() => true,
         _ => path_env.is_some_and(|paths| {
             std::env::split_paths(paths).any(|dir| {
@@ -2242,8 +2242,10 @@ fn go_packages_driver_active_from(
 }
 
 fn go_packages_driver_active() -> bool {
-    let env_val = std::env::var("GOPACKAGESDRIVER").ok();
-    let path_env = std::env::var_os("PATH");
+    let env_val = crate::analyze::helper::test_go_env_override("GOPACKAGESDRIVER")
+        .or_else(|| std::env::var_os("GOPACKAGESDRIVER"));
+    let path_env =
+        crate::analyze::helper::test_go_env_override("PATH").or_else(|| std::env::var_os("PATH"));
     go_packages_driver_active_from(env_val.as_deref(), path_env.as_deref())
 }
 
@@ -14608,11 +14610,11 @@ func (s Server) create(c *gin.Context) {
         std::fs::write(driver_dir.join("gopackagesdriver"), "#!/bin/sh\n")
             .expect("write fake driver");
         assert!(!super::go_packages_driver_active_from(
-            Some("off"),
+            Some(std::ffi::OsStr::new("off")),
             Some(driver_dir.as_os_str()),
         ));
         assert!(super::go_packages_driver_active_from(
-            Some("/usr/local/bin/custom-driver"),
+            Some(std::ffi::OsStr::new("/usr/local/bin/custom-driver")),
             None,
         ));
         assert!(super::go_packages_driver_active_from(
@@ -16799,6 +16801,150 @@ func (s Server) create(c *gin.Context) {
             !after.schemas.iter().any(|s| s.name == "PreviewDTO"),
             "dropping -tags=preview from non-UTF-8 GOENV must drop PreviewDTO"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_goenv_with_changed_and_json_goflags_preserves_extraction() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-goflags-changed-json-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        std::fs::create_dir_all(root.join("app")).expect("mkdir app");
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let app = root.join("app");
+        let store = crate::store::Store::at(root.join("store"));
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(app.join("app.go"), "package app\n").expect("write app.go");
+        std::fs::write(
+            app.join("preview.go"),
+            "//go:build preview\n\npackage app\n\ntype PreviewDTO struct { Flag bool `json:\"flag\"` }\n",
+        )
+        .expect("write preview.go");
+
+        let goenv_path = root.join("review.env");
+        let src = GoGin::new().inputs(["."]);
+        let cx = Cx::new(app);
+
+        // `-changed -tags=preview`: valid for `go list`, must extract `PreviewDTO` cold and warm.
+        std::fs::write(
+            &goenv_path,
+            "CGO_ENABLED=0\nGOFLAGS=-changed -tags=preview\n",
+        )
+        .expect("write review.env");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("GOENV".to_string(), goenv_path.as_os_str().to_os_string()),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let cold = src.load(&cx, Some(&store)).expect("cold -changed load");
+            assert!(
+                cold.schemas.iter().any(|s| s.name == "PreviewDTO"),
+                "GOFLAGS=-changed -tags=preview in GOENV must preserve PreviewDTO: {:?}",
+                cold.schemas
+            );
+            assert_eq!(cold.diagnostics.len(), 0);
+            let warm = src.load(&cx, Some(&store)).expect("warm -changed load");
+            assert_eq!(warm, cold);
+        }
+
+        // `-json -tags=preview`: invalid for `go/packages`'s internal `go list -f`, so `GOENV`
+        // must remain active and propagate Go's error instead of silently pinning `GOENV=off`.
+        std::fs::write(&goenv_path, "CGO_ENABLED=0\nGOFLAGS=-json -tags=preview\n")
+            .expect("write -json review.env");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("GOENV".to_string(), goenv_path.as_os_str().to_os_string()),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let err = src
+                .load(&cx, Some(&store))
+                .expect_err("GOFLAGS=-json in GOENV must propagate go list error, not drop GOENV");
+            assert!(
+                err.to_string().contains("-json"),
+                "expected go list -json conflict error, got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn go_gin_non_utf8_gopackagesdriver_declines_stale_cache() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-nonutf8-driver-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        std::fs::create_dir_all(root.join("app")).expect("mkdir app");
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let app = root.join("app");
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            app.join("app.go"),
+            "package app\n\ntype PreviewDTO struct { Flag bool `json:\"flag\"` }\n",
+        )
+        .expect("write app.go");
+
+        let driver = root.join(std::ffi::OsStr::from_bytes(b"driver-\xff"));
+        assert!(super::go_packages_driver_active_from(
+            Some(driver.as_os_str()),
+            None,
+        ));
+        std::fs::write(
+            &driver,
+            "#!/bin/sh\ncat >/dev/null\necho '{\"Roots\":[],\"Packages\":[]}'\n",
+        )
+        .expect("write driver");
+        std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod driver");
+
+        let src = GoGin::new().inputs(["."]);
+        let cx = Cx::new(app);
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                (
+                    "GOPACKAGESDRIVER".to_string(),
+                    std::ffi::OsString::from("off"),
+                ),
+            ]);
+            let warm = src.load(&cx, None).expect("warm load without driver");
+            assert!(warm.schemas.iter().any(|s| s.name == "PreviewDTO"));
+            assert_eq!(go_gin_cache_entries(&cx).len(), 1);
+        }
+
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                (
+                    "GOPACKAGESDRIVER".to_string(),
+                    driver.as_os_str().to_os_string(),
+                ),
+            ]);
+            let with_driver = src.load(&cx, None).expect("load with non-utf8 driver");
+            assert_eq!(
+                with_driver.schemas.len(),
+                0,
+                "non-UTF-8 GOPACKAGESDRIVER must bypass warm cache and invoke driver"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
