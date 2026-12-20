@@ -8,11 +8,19 @@
 package load
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
+	"io"
+	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 
 	"golang.org/x/tools/go/packages"
@@ -31,15 +39,6 @@ const loadMode = packages.NeedName |
 	packages.NeedTypesSizes |
 	packages.NeedSyntax |
 	packages.NeedTypesInfo |
-	packages.NeedModule |
-	packages.NeedEmbedFiles |
-	packages.NeedEmbedPatterns
-
-const metadataLoadMode = packages.NeedName |
-	packages.NeedFiles |
-	packages.NeedCompiledGoFiles |
-	packages.NeedImports |
-	packages.NeedDeps |
 	packages.NeedModule |
 	packages.NeedEmbedFiles |
 	packages.NeedEmbedPatterns
@@ -109,24 +108,272 @@ type Result struct {
 // is not a module); per-package type/parse errors are returned in Result.Errors
 // for the caller to diagnose without aborting (GO-06).
 func Load(targetDir string, patterns ...string) (*Result, error) {
-	return loadInternal(targetDir, loadMode, false, patterns...)
+	return loadInternal(targetDir, nil, loadMode, false, patterns...)
 }
 
 // LoadWithHashes behaves like Load, and additionally records the SHA-256 digest of the exact raw
 // source bytes passed to go/parser for every parsed Go file so callers can verify that external
 // and local dependencies did not change between parsing and post-load verification.
 func LoadWithHashes(targetDir string, patterns ...string) (*Result, error) {
-	return loadInternal(targetDir, loadMode, true, patterns...)
+	return loadInternal(targetDir, nil, loadMode, true, patterns...)
 }
 
-// LoadMetadata loads package metadata and transitive dependency closure without parsing or
-// type-checking source files (used to capture implicit `runtime` closure for zero-import main
-// packages without repeating full type analysis).
-func LoadMetadata(targetDir string, patterns ...string) (*Result, error) {
-	return loadInternal(targetDir, metadataLoadMode, false, patterns...)
+// LoadWithEnv loads packages using an explicit environment slice (single source of truth matching
+// the host-resolved toolchain settings) and optionally records parsed-file SHA-256 digests.
+func LoadWithEnv(targetDir string, env []string, recordHashes bool, patterns ...string) (*Result, error) {
+	return loadInternal(targetDir, env, loadMode, recordHashes, patterns...)
 }
 
-func loadInternal(targetDir string, mode packages.LoadMode, recordHashes bool, patterns ...string) (*Result, error) {
+// QueryBuildContext asks `cmd/go` directly for its active `build.Context` settings (GOOS, GOARCH,
+// CgoEnabled, Compiler, InstallSuffix, BuildTags, ToolTags, ReleaseTags) under `env` so in-memory
+// `go/build.ImportDir` verification matches cross-compilation (`GOARCH=arm`, `GOAMD64=v3`,
+// `GOEXPERIMENT=...`) and `GOFLAGS` (`-tags`, `-race`, `-compiler`, ...) identically to `cmd/go`.
+func QueryBuildContext(targetDir string, env []string) (build.Context, error) {
+	const format = "{{printf \"GOOS %q\\n\" context.GOOS}}" +
+		"{{printf \"GOARCH %q\\n\" context.GOARCH}}" +
+		"{{printf \"CGO %t\\n\" context.CgoEnabled}}" +
+		"{{printf \"COMPILER %q\\n\" context.Compiler}}" +
+		"{{printf \"SUFFIX %q\\n\" context.InstallSuffix}}" +
+		"{{range context.BuildTags}}{{printf \"BTAG %q\\n\" .}}{{end}}" +
+		"{{range context.ToolTags}}{{printf \"TTAG %q\\n\" .}}{{end}}" +
+		"{{range context.ReleaseTags}}{{printf \"RTAG %q\\n\" .}}{{end}}"
+	cmd := exec.Command("go", "list", "-e", "-f", format, "unsafe")
+	cmd.Dir = targetDir
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return build.Context{}, err
+	}
+	ctx := build.Default
+	ctx.BuildTags = nil
+	ctx.ToolTags = nil
+	ctx.ReleaseTags = nil
+	ctx.UseAllFiles = false
+	var sawGOOS, sawGOARCH, sawCGO, sawCompiler bool
+	for _, rawLine := range strings.Split(string(out), "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if line == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(line, " ")
+		if !ok {
+			return build.Context{}, errors.New("malformed go list context line")
+		}
+		switch key {
+		case "GOOS":
+			s, uerr := strconv.Unquote(val)
+			if uerr != nil || s == "" {
+				return build.Context{}, errors.New("invalid GOOS in go list context")
+			}
+			ctx.GOOS = s
+			sawGOOS = true
+		case "GOARCH":
+			s, uerr := strconv.Unquote(val)
+			if uerr != nil || s == "" {
+				return build.Context{}, errors.New("invalid GOARCH in go list context")
+			}
+			ctx.GOARCH = s
+			sawGOARCH = true
+		case "CGO":
+			b, perr := strconv.ParseBool(val)
+			if perr != nil {
+				return build.Context{}, perr
+			}
+			ctx.CgoEnabled = b
+			sawCGO = true
+		case "COMPILER":
+			s, uerr := strconv.Unquote(val)
+			if uerr != nil || s == "" {
+				return build.Context{}, errors.New("invalid COMPILER in go list context")
+			}
+			ctx.Compiler = s
+			sawCompiler = true
+		case "SUFFIX":
+			s, uerr := strconv.Unquote(val)
+			if uerr != nil {
+				return build.Context{}, uerr
+			}
+			ctx.InstallSuffix = s
+		case "BTAG":
+			s, uerr := strconv.Unquote(val)
+			if uerr != nil {
+				return build.Context{}, uerr
+			}
+			ctx.BuildTags = append(ctx.BuildTags, s)
+		case "TTAG":
+			s, uerr := strconv.Unquote(val)
+			if uerr != nil {
+				return build.Context{}, uerr
+			}
+			ctx.ToolTags = append(ctx.ToolTags, s)
+		case "RTAG":
+			s, uerr := strconv.Unquote(val)
+			if uerr != nil {
+				return build.Context{}, uerr
+			}
+			ctx.ReleaseTags = append(ctx.ReleaseTags, s)
+		}
+	}
+	if !sawGOOS || !sawGOARCH || !sawCGO || !sawCompiler {
+		return build.Context{}, errors.New("incomplete go list build context")
+	}
+	return ctx, nil
+}
+
+type goListModuleJSON struct {
+	Path      string            `json:"Path"`
+	Version   string            `json:"Version"`
+	Main      bool              `json:"Main"`
+	Dir       string            `json:"Dir"`
+	GoMod     string            `json:"GoMod"`
+	GoVersion string            `json:"GoVersion"`
+	Replace   *goListModuleJSON `json:"Replace"`
+}
+
+func (m *goListModuleJSON) toPackagesModule() *packages.Module {
+	if m == nil {
+		return nil
+	}
+	return &packages.Module{
+		Path:      m.Path,
+		Version:   m.Version,
+		Main:      m.Main,
+		Dir:       m.Dir,
+		GoMod:     m.GoMod,
+		GoVersion: m.GoVersion,
+		Replace:   m.Replace.toPackagesModule(),
+	}
+}
+
+type goListErrorJSON struct {
+	Pos string `json:"Pos"`
+	Err string `json:"Err"`
+}
+
+type goListPackageJSON struct {
+	ImportPath        string            `json:"ImportPath"`
+	Name              string            `json:"Name"`
+	Dir               string            `json:"Dir"`
+	GoFiles           []string          `json:"GoFiles"`
+	CgoFiles          []string          `json:"CgoFiles"`
+	OtherFiles        []string          `json:"OtherFiles"`
+	CFiles            []string          `json:"CFiles"`
+	CXXFiles          []string          `json:"CXXFiles"`
+	MFiles            []string          `json:"MFiles"`
+	HFiles            []string          `json:"HFiles"`
+	FFiles            []string          `json:"FFiles"`
+	SFiles            []string          `json:"SFiles"`
+	SwigFiles         []string          `json:"SwigFiles"`
+	SwigCXXFiles      []string          `json:"SwigCXXFiles"`
+	SysoFiles         []string          `json:"SysoFiles"`
+	IgnoredGoFiles    []string          `json:"IgnoredGoFiles"`
+	IgnoredOtherFiles []string          `json:"IgnoredOtherFiles"`
+	EmbedPatterns     []string          `json:"EmbedPatterns"`
+	EmbedFiles        []string          `json:"EmbedFiles"`
+	Module            *goListModuleJSON `json:"Module"`
+	Error             *goListErrorJSON  `json:"Error"`
+}
+
+// LoadImplicitMainDeps queries `go list -e -deps=true -test=false -json` directly for `package main`
+// targets using the exact same effective environment, capturing every linker-implicit dependency
+// that `cmd/go` itself loads (such as `runtime`, `math` on soft-float ARM, `runtime/cgo` under
+// external linking, or instrumentation runtimes) without hardcoding package lists.
+func LoadImplicitMainDeps(targetDir string, env []string, mainPatterns []string) (*Result, error) {
+	if len(mainPatterns) == 0 {
+		return &Result{}, nil
+	}
+	args := []string{
+		"list",
+		"-e",
+		"-deps=true",
+		"-test=false",
+		"-json=ImportPath,Name,Dir,GoFiles,CgoFiles,OtherFiles,CFiles,CXXFiles,MFiles,HFiles,FFiles,SFiles,SwigFiles,SwigCXXFiles,SysoFiles,IgnoredGoFiles,IgnoredOtherFiles,EmbedPatterns,EmbedFiles,Module,Error",
+		"--",
+	}
+	args = append(args, mainPatterns...)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = targetDir
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	joinFiles := func(dir string, lists ...[]string) []string {
+		var res []string
+		for _, list := range lists {
+			for _, f := range list {
+				if f == "" {
+					continue
+				}
+				if filepath.IsAbs(f) || dir == "" {
+					res = append(res, filepath.Clean(f))
+				} else {
+					res = append(res, filepath.Join(dir, f))
+				}
+			}
+		}
+		return res
+	}
+	var pkgs []*packages.Package
+	var loadErrs []LoadError
+	dec := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var raw goListPackageJSON
+		if err := dec.Decode(&raw); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+		if raw.Error != nil {
+			loadErrs = append(loadErrs, LoadError{
+				Pkg:  raw.ImportPath,
+				Pos:  raw.Error.Pos,
+				Msg:  raw.Error.Err,
+				Kind: "list",
+			})
+		}
+		goFiles := joinFiles(raw.Dir, raw.GoFiles, raw.CgoFiles)
+		otherFiles := joinFiles(
+			raw.Dir,
+			raw.OtherFiles,
+			raw.CFiles,
+			raw.CXXFiles,
+			raw.MFiles,
+			raw.HFiles,
+			raw.FFiles,
+			raw.SFiles,
+			raw.SwigFiles,
+			raw.SwigCXXFiles,
+			raw.SysoFiles,
+		)
+		ignoredFiles := joinFiles(raw.Dir, raw.IgnoredGoFiles, raw.IgnoredOtherFiles)
+		embedFiles := joinFiles(raw.Dir, raw.EmbedFiles)
+		pkgs = append(pkgs, &packages.Package{
+			ID:              raw.ImportPath,
+			Name:            raw.Name,
+			PkgPath:         raw.ImportPath,
+			Dir:             raw.Dir,
+			GoFiles:         goFiles,
+			CompiledGoFiles: goFiles,
+			OtherFiles:      otherFiles,
+			IgnoredFiles:    ignoredFiles,
+			EmbedPatterns:   raw.EmbedPatterns,
+			EmbedFiles:      embedFiles,
+			Module:          raw.Module.toPackagesModule(),
+		})
+	}
+	return &Result{
+		Packages: pkgs,
+		Errors:   loadErrs,
+	}, nil
+}
+
+func loadInternal(targetDir string, env []string, mode packages.LoadMode, recordHashes bool, patterns ...string) (*Result, error) {
 	fset := token.NewFileSet()
 	var (
 		hashMu        sync.Mutex
@@ -140,6 +387,7 @@ func loadInternal(targetDir string, mode packages.LoadMode, recordHashes bool, p
 	}
 	cfg := &packages.Config{
 		Dir:   targetDir,
+		Env:   env,
 		Mode:  mode,
 		Tests: false,
 		Fset:  fset,

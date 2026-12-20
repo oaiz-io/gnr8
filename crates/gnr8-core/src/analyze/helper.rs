@@ -710,18 +710,36 @@ struct PipeDrain {
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
     handle: Option<std::thread::JoinHandle<()>>,
     buf: Option<Vec<u8>>,
+    #[cfg(target_os = "linux")]
+    bytes_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 impl PipeDrain {
     fn spawn<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::io::Result<Self> {
         let (tx, rx) = std::sync::mpsc::channel();
+        #[cfg(target_os = "linux")]
+        let bytes_read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(target_os = "linux")]
+        let counter = std::sync::Arc::clone(&bytes_read);
         let handle = std::thread::Builder::new()
             .name("gnr8-pipe-drain".to_string())
             .spawn(move || {
                 let mut buf = Vec::new();
                 if let Some(mut reader) = pipe {
-                    let _ = reader.read_to_end(&mut buf);
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        match reader.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                buf.extend_from_slice(&chunk[..n]);
+                                #[cfg(target_os = "linux")]
+                                counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(_) => break,
+                        }
+                    }
                 }
                 let _ = tx.send(buf);
             })?;
@@ -729,7 +747,14 @@ impl PipeDrain {
             rx,
             handle: Some(handle),
             buf: None,
+            #[cfg(target_os = "linux")]
+            bytes_read,
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn bytes_read(&self) -> usize {
+        self.bytes_read.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn poll_done(&mut self, timeout: Option<Duration>) -> bool {
@@ -814,12 +839,14 @@ fn collect_descendants_from_ppid_map(
 const fn fifo_guard_sleep_ms(has_observed: bool, poll_count: u32) -> u64 {
     if has_observed {
         15
-    } else if poll_count < 5 {
-        2
-    } else if poll_count < 15 {
+    } else if poll_count < 4 {
         5
-    } else {
+    } else if poll_count < 10 {
         15
+    } else if poll_count < 20 {
+        30
+    } else {
+        50
     }
 }
 
@@ -849,9 +876,34 @@ fn parse_linux_stat_state_and_ppid(bytes: &[u8]) -> Option<(u8, u32)> {
 }
 
 #[cfg(target_os = "linux")]
+fn parse_linux_stat_cpu_ticks(bytes: &[u8]) -> Option<u64> {
+    // After the last `)`: [0]=state, [1]=ppid, [2..=10]=pgrp..cmajflt, [11]=utime, [12]=stime.
+    let rparen = bytes.iter().rposition(|&b| b == b')')?;
+    let after = bytes.get(rparen + 1..)?;
+    let mut fields = after
+        .split(u8::is_ascii_whitespace)
+        .filter(|tok| !tok.is_empty());
+    let utime = std::str::from_utf8(fields.nth(11)?)
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    let stime = std::str::from_utf8(fields.next()?)
+        .ok()?
+        .parse::<u64>()
+        .ok()?;
+    Some(utime.saturating_add(stime))
+}
+
+#[cfg(target_os = "linux")]
 fn linux_proc_state_and_ppid(pid: u32) -> Option<(u8, u32)> {
     let bytes = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     parse_linux_stat_state_and_ppid(&bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_cpu_ticks(pid: u32) -> Option<u64> {
+    let bytes = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_stat_cpu_ticks(&bytes)
 }
 
 #[cfg(target_os = "linux")]
@@ -1014,10 +1066,12 @@ fn collect_linux_self_inherited_fifos() -> std::collections::BTreeSet<(u32, u64,
 }
 
 #[cfg(target_os = "linux")]
-fn linux_proc_holds_any_pipe(pid: u32, pipe_ids: &[std::ffi::OsString]) -> bool {
+fn linux_proc_holds_pipe_write_end(pid: u32, pipe_ids: &[std::ffi::OsString]) -> bool {
     if pipe_ids.is_empty() {
         return false;
     }
+    let accmode = rustix::fs::OFlags::ACCMODE.bits();
+    let rdonly = rustix::fs::OFlags::RDONLY.bits();
     let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
         return false;
     };
@@ -1025,9 +1079,20 @@ fn linux_proc_holds_any_pipe(pid: u32, pipe_ids: &[std::ffi::OsString]) -> bool 
         let Ok(target) = std::fs::read_link(entry.path()) else {
             continue;
         };
-        if pipe_ids
+        if !pipe_ids
             .iter()
             .any(|id| target.as_os_str() == id.as_os_str())
+        {
+            continue;
+        }
+        let Some(fd_name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        // Only the child process and its descendants hold the WRITE end (`O_WRONLY`/`O_RDWR`) of
+        // our stdout/stderr pipes; a sibling thread's transient `fork()`->`exec()` window can only
+        // inherit our parent's READ end (`O_RDONLY`) and must never be matched or signaled.
+        if linux_fdinfo_flags(&format!("/proc/{pid}/fdinfo/{fd_name}"))
+            .is_some_and(|flags| (flags & accmode) != rdonly)
         {
             return true;
         }
@@ -1040,6 +1105,7 @@ fn collect_linux_pipe_holder_pids(
     pipe_ids: &[std::ffi::OsString],
     self_pid: u32,
     owner_uid: u32,
+    skip_pids: &std::collections::BTreeSet<u32>,
 ) -> Vec<u32> {
     use std::os::unix::fs::MetadataExt as _;
 
@@ -1058,7 +1124,7 @@ fn collect_linux_pipe_holder_pids(
         else {
             continue;
         };
-        if pid == self_pid {
+        if pid == self_pid || skip_pids.contains(&pid) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -1067,7 +1133,7 @@ fn collect_linux_pipe_holder_pids(
         if meta.uid() != owner_uid {
             continue;
         }
-        if linux_proc_holds_any_pipe(pid, pipe_ids) {
+        if linux_proc_holds_pipe_write_end(pid, pipe_ids) {
             holders.push(pid);
         }
     }
@@ -1149,16 +1215,27 @@ fn collect_linux_descendants_from_roots(roots: &[u32], owner_uid: u32) -> Vec<u3
 }
 
 #[cfg(target_os = "linux")]
+struct LinuxFifoScan {
+    indicators: std::collections::BTreeSet<LinuxFifoIndicator>,
+    /// Monitored processes that have a sleeping (`S`) thread whose `wchan` is unreadable/`"0"` and
+    /// whose `/proc/<pid>/task/<tid>/syscall` returned `EPERM` (e.g. a reparented pipe-write orphan
+    /// under Yama `ptrace_scope=1`), mapped to their current process CPU ticks (`utime + stime`).
+    inaccessible_sleeping_pids: std::collections::BTreeMap<u32, u64>,
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_lines)]
 fn find_linux_fifo_indicators(
     pids: &[u32],
     self_inherited_fifos: &std::collections::BTreeSet<(u32, u64, u64, u32)>,
     allow_wchan: bool,
-) -> std::collections::BTreeSet<LinuxFifoIndicator> {
+) -> LinuxFifoScan {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 
     let accmode = rustix::fs::OFlags::ACCMODE.bits();
     let mut indicators = std::collections::BTreeSet::new();
+    let mut inaccessible_sleeping_pids = std::collections::BTreeMap::new();
     for &pid in pids {
         // 1. Detect already-opened named FIFOs (e.g. idle writer `exec 3<>blocked.go`, where
         //    `open()` completes immediately and Go waits in `ep_poll` for data).
@@ -1207,10 +1284,14 @@ fn find_linux_fifo_indicators(
         }
 
         // 2. Detect threads blocked inside `fifo_open` (`wait_for_partner` / `fifo_open`), or when
-        //    `wchan` is unreadable/`"0"`, interruptible sleep (`S`) stuck in `open`/`openat`/`openat2`.
+        //    `wchan` is unreadable/`"0"`, interruptible sleep (`S`) stuck in `open`/`openat`/`openat2`
+        //    (or returning `EPERM` on `syscall`, as happens for reparented orphans under Yama
+        //    `ptrace_scope=1`).
         let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
             continue;
         };
+        let mut has_running_task = false;
+        let mut has_inaccessible_sleep = false;
         for entry in tasks.flatten() {
             let Some(tid) = entry
                 .file_name()
@@ -1230,29 +1311,47 @@ fn find_linux_fifo_indicators(
                 continue;
             }
             if wchan_trimmed.is_empty() || wchan_trimmed == "0" {
-                if linux_task_state(pid, tid) != Some(b'S') {
-                    continue;
+                match linux_task_state(pid, tid) {
+                    Some(b'R') => {
+                        has_running_task = true;
+                        continue;
+                    }
+                    Some(b'S') => {}
+                    _ => continue,
                 }
-                let Ok(syscall_text) = std::fs::read_to_string(entry.path().join("syscall")) else {
-                    continue;
-                };
-                if let Some((nr, arg0, arg1, sp, pc)) =
-                    parse_linux_open_syscall_signature(&syscall_text)
-                {
-                    indicators.insert(LinuxFifoIndicator::OpenSyscall {
-                        pid,
-                        tid,
-                        nr,
-                        arg0,
-                        arg1,
-                        sp,
-                        pc,
-                    });
+                match std::fs::read_to_string(entry.path().join("syscall")) {
+                    Ok(syscall_text) => {
+                        if let Some((nr, arg0, arg1, sp, pc)) =
+                            parse_linux_open_syscall_signature(&syscall_text)
+                        {
+                            indicators.insert(LinuxFifoIndicator::OpenSyscall {
+                                pid,
+                                tid,
+                                nr,
+                                arg0,
+                                arg1,
+                                sp,
+                                pc,
+                            });
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                        has_inaccessible_sleep = true;
+                    }
+                    Err(_) => {}
                 }
             }
         }
+        if has_inaccessible_sleep && !has_running_task {
+            if let Some(cpu_ticks) = linux_proc_cpu_ticks(pid) {
+                inaccessible_sleeping_pids.insert(pid, cpu_ticks);
+            }
+        }
     }
-    indicators
+    LinuxFifoScan {
+        indicators,
+        inaccessible_sleeping_pids,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1266,7 +1365,7 @@ fn linux_pid_is_owned(
     if pid == self_pid {
         return false;
     }
-    if root_pid == Some(pid) || linux_proc_holds_any_pipe(pid, pipe_ids) {
+    if root_pid == Some(pid) || linux_proc_holds_pipe_write_end(pid, pipe_ids) {
         return true;
     }
     linux_proc_state_and_ppid(pid).is_some_and(|(_, ppid)| owned_set.contains(&ppid))
@@ -1281,29 +1380,36 @@ fn terminate_linux_process_trees(
     owner_uid: u32,
 ) {
     let root_pid = (!child_reaped).then_some(child.id());
+    let empty_skip = std::collections::BTreeSet::new();
     let collect_owned = || {
         let mut roots = Vec::new();
         if let Some(rp) = root_pid {
             roots.push(rp);
         }
         roots.extend(collect_linux_pipe_holder_pids(
-            pipe_ids, self_pid, owner_uid,
+            pipe_ids,
+            self_pid,
+            owner_uid,
+            &empty_skip,
         ));
         collect_linux_descendants_from_roots(&roots, owner_uid)
     };
 
-    // Freeze all owned trees (direct descendants + any reparented pipe holders) top-down before
-    // sending SIGKILL bottom-up so no process can fork untracked children during teardown.
-    let mut stopped = std::collections::BTreeSet::new();
+    // Freeze all owned trees (direct descendants + verified pipe write-end holders) top-down
+    // before sending SIGKILL bottom-up, and always send SIGCONT to any stopped PID that was not
+    // killed so teardown can never strand a stopped process.
+    let mut visited_stop = std::collections::BTreeSet::new();
+    let mut actually_stopped = std::collections::BTreeSet::new();
     for _ in 0..4 {
         let owned = collect_owned();
         let owned_set: std::collections::BTreeSet<u32> = owned.iter().copied().collect();
         let mut added = false;
         for &pid in &owned {
-            if stopped.insert(pid) {
+            if visited_stop.insert(pid) {
                 added = true;
                 if linux_pid_is_owned(pid, root_pid, pipe_ids, &owned_set, self_pid) {
                     signal_unix_pid(pid, rustix::process::Signal::STOP);
+                    actually_stopped.insert(pid);
                 }
             }
         }
@@ -1313,17 +1419,25 @@ fn terminate_linux_process_trees(
     }
     let owned = collect_owned();
     let owned_set: std::collections::BTreeSet<u32> = owned.iter().copied().collect();
+    let mut killed = std::collections::BTreeSet::new();
     for &pid in owned.iter().rev() {
         if root_pid == Some(pid) {
             continue;
         }
         if linux_pid_is_owned(pid, root_pid, pipe_ids, &owned_set, self_pid) {
             signal_unix_pid(pid, rustix::process::Signal::KILL);
+            killed.insert(pid);
         }
     }
-    if !child_reaped {
+    if let Some(rp) = root_pid {
         let _ = child.kill();
         let _ = child.wait();
+        killed.insert(rp);
+    }
+    for pid in actually_stopped {
+        if !killed.contains(&pid) {
+            signal_unix_pid(pid, rustix::process::Signal::CONT);
+        }
     }
 }
 
@@ -1335,26 +1449,36 @@ fn finish_linux_drains_after_kill(
     self_pid: u32,
     owner_uid: u32,
 ) {
+    let empty_skip = std::collections::BTreeSet::new();
     for _ in 0..50 {
         let out_done = stdout_drain.poll_done(Some(Duration::from_millis(5)));
         let err_done = stderr_drain.poll_done(Some(Duration::from_millis(5)));
         if out_done && err_done {
             return;
         }
-        let stragglers = collect_linux_pipe_holder_pids(pipe_ids, self_pid, owner_uid);
+        let stragglers = collect_linux_pipe_holder_pids(pipe_ids, self_pid, owner_uid, &empty_skip);
         if stragglers.is_empty() {
             continue;
         }
         let all = collect_linux_descendants_from_roots(&stragglers, owner_uid);
         let all_set: std::collections::BTreeSet<u32> = all.iter().copied().collect();
+        let mut actually_stopped = std::collections::BTreeSet::new();
         for &pid in &all {
             if linux_pid_is_owned(pid, None, pipe_ids, &all_set, self_pid) {
                 signal_unix_pid(pid, rustix::process::Signal::STOP);
+                actually_stopped.insert(pid);
             }
         }
+        let mut killed = std::collections::BTreeSet::new();
         for &pid in all.iter().rev() {
             if linux_pid_is_owned(pid, None, pipe_ids, &all_set, self_pid) {
                 signal_unix_pid(pid, rustix::process::Signal::KILL);
+                killed.insert(pid);
+            }
+        }
+        for pid in actually_stopped {
+            if !killed.contains(&pid) {
+                signal_unix_pid(pid, rustix::process::Signal::CONT);
             }
         }
     }
@@ -1415,6 +1539,10 @@ fn run_command_with_linux_fifo_guard_inner(
     let mut exit_status: Option<std::process::ExitStatus> = None;
     let mut streaks: std::collections::BTreeMap<LinuxFifoIndicator, u8> =
         std::collections::BTreeMap::new();
+    let mut reparented_stalls: std::collections::BTreeMap<u32, (u64, usize, std::time::Instant)> =
+        std::collections::BTreeMap::new();
+    let mut cached_pipe_holders: Vec<u32> = Vec::new();
+    let mut last_pipe_scan = std::time::Instant::now();
     let mut poll_count: u32 = 0;
 
     loop {
@@ -1454,20 +1582,46 @@ fn run_command_with_linux_fifo_guard_inner(
             let _ = stderr_drain.poll_done(None);
         }
 
-        let mut roots = Vec::new();
-        if exit_status.is_none() {
-            roots.push(child.id());
+        let direct_descendants = if exit_status.is_none() {
+            collect_linux_descendants_from_roots(&[child.id()], owner_uid)
+        } else {
+            Vec::new()
+        };
+        let direct_set: std::collections::BTreeSet<u32> =
+            direct_descendants.iter().copied().collect();
+
+        // While the direct child is running, throttle full `/proc` scans for reparented pipe
+        // write-end holders to once per 500ms (skipping direct descendants already tracked above)
+        // so normal builds pay negligible CPU; once the direct child exits with open pipes, scan
+        // immediately so orphaned writers are caught without delay.
+        let pipe_scan_interval = if exit_status.is_some() {
+            if cached_pipe_holders.is_empty() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(100)
+            }
+        } else {
+            Duration::from_millis(500)
+        };
+        if last_pipe_scan.elapsed() >= pipe_scan_interval {
+            cached_pipe_holders =
+                collect_linux_pipe_holder_pids(&pipe_ids, self_pid, owner_uid, &direct_set);
+            last_pipe_scan = std::time::Instant::now();
         }
-        if exit_status.is_some() || poll_count >= 3 {
-            roots.extend(collect_linux_pipe_holder_pids(
-                &pipe_ids, self_pid, owner_uid,
-            ));
+        let mut monitored = direct_descendants;
+        if !cached_pipe_holders.is_empty() {
+            let orphan_tree = collect_linux_descendants_from_roots(&cached_pipe_holders, owner_uid);
+            for pid in orphan_tree {
+                if !direct_set.contains(&pid) {
+                    monitored.push(pid);
+                }
+            }
         }
-        let monitored = collect_linux_descendants_from_roots(&roots, owner_uid);
-        let current = find_linux_fifo_indicators(&monitored, &self_inherited_fifos, allow_wchan);
+
+        let scan = find_linux_fifo_indicators(&monitored, &self_inherited_fifos, allow_wchan);
         let mut next_streaks = std::collections::BTreeMap::new();
         let mut triggered = false;
-        for ind in current {
+        for ind in scan.indicators {
             let count = streaks.get(&ind).copied().unwrap_or(0).saturating_add(1);
             if count >= ind.required_consecutive_polls() {
                 triggered = true;
@@ -1475,6 +1629,33 @@ fn run_command_with_linux_fifo_guard_inner(
             next_streaks.insert(ind, count);
         }
         streaks = next_streaks;
+
+        // Under Yama `ptrace_scope=1` without readable `wchan`, a reparented pipe-write orphan
+        // blocked in `fifo_open` returns `EPERM` on `/proc/<pid>/task/<tid>/syscall` while staying
+        // in state `S` with zero CPU progress and zero stdout/stderr bytes produced.
+        let total_pipe_bytes = stdout_drain
+            .bytes_read()
+            .wrapping_add(stderr_drain.bytes_read());
+        let mut next_stalls = std::collections::BTreeMap::new();
+        for (pid, cpu_ticks) in scan.inaccessible_sleeping_pids {
+            let is_reparented = exit_status.is_some() || !direct_set.contains(&pid);
+            if !is_reparented {
+                continue;
+            }
+            let first_seen = match reparented_stalls.get(&pid) {
+                Some(&(prev_ticks, prev_bytes, started))
+                    if prev_ticks == cpu_ticks && prev_bytes == total_pipe_bytes =>
+                {
+                    if started.elapsed() >= Duration::from_millis(250) {
+                        triggered = true;
+                    }
+                    started
+                }
+                _ => std::time::Instant::now(),
+            };
+            next_stalls.insert(pid, (cpu_ticks, total_pipe_bytes, first_seen));
+        }
+        reparented_stalls = next_stalls;
 
         if triggered {
             terminate_linux_process_trees(
@@ -1495,7 +1676,7 @@ fn run_command_with_linux_fifo_guard_inner(
         }
 
         std::thread::sleep(Duration::from_millis(fifo_guard_sleep_ms(
-            !streaks.is_empty(),
+            !streaks.is_empty() || !reparented_stalls.is_empty(),
             poll_count,
         )));
         poll_count = poll_count.saturating_add(1);
@@ -1535,35 +1716,45 @@ fn parse_freebsd_ps_output(
 fn parse_freebsd_procstat_named_fifos(bytes: &[u8]) -> Vec<(u32, u32, Vec<u8>, Vec<u8>)> {
     // Parse `/usr/bin/procstat -h -f <pids...>` raw lines:
     //   PID COMM FD T V FLAGS REF OFFSET PRO NAME
-    // Scanning for `<fd:digits> v f <flags> <ref> <off> <pro> /...` avoids breaking on spaces or
-    // non-UTF-8 bytes inside COMM or NAME, and preserves FLAGS (`r-------` vs `rw------`) so an
-    // inherited O_RDWR fd never masks a child's O_RDONLY open on the same fd number.
+    // FreeBSD `procstat` reports FIFO descriptors as `T="f" V="-"` (and vnode FIFOs as `v f`).
+    // Scanning for `<fd:digits> (f - | v f) <flags> <ref> <off> <pro> /...` avoids breaking on
+    // spaces or non-UTF-8 bytes inside COMM or NAME and preserves FLAGS (`r-------` vs `rw------`).
     let mut out = Vec::new();
     for line in bytes.split(|&b| b == b'\n') {
         let tokens: Vec<&[u8]> = line
             .split(u8::is_ascii_whitespace)
             .filter(|tok| !tok.is_empty())
             .collect();
-        if tokens.len() < 9 {
+        if tokens.len() < 10 {
             continue;
         }
-        let Some(pid) = std::str::from_utf8(tokens[0])
-            .ok()
+        let Some(pid) = tokens
+            .first()
+            .and_then(|tok| std::str::from_utf8(tok).ok())
             .and_then(|s| s.parse::<u32>().ok())
         else {
             continue;
         };
-        for idx in 2..tokens.len().saturating_sub(6) {
-            if tokens[idx + 1] != b"v" || tokens[idx + 2] != b"f" {
+        for idx in 2..tokens.len().saturating_sub(7) {
+            let (Some(&fd_tok), Some(&t_tok), Some(&v_tok), Some(&flags), Some(&name_tok)) = (
+                tokens.get(idx),
+                tokens.get(idx + 1),
+                tokens.get(idx + 2),
+                tokens.get(idx + 3),
+                tokens.get(idx + 7),
+            ) else {
+                continue;
+            };
+            let is_fifo_type = (t_tok == b"f" && v_tok == b"-") || (t_tok == b"v" && v_tok == b"f");
+            if !is_fifo_type {
                 continue;
             }
-            let Some(fd) = std::str::from_utf8(tokens[idx])
+            let Some(fd) = std::str::from_utf8(fd_tok)
                 .ok()
                 .and_then(|s| s.parse::<u32>().ok())
             else {
                 continue;
             };
-            let flags = tokens[idx + 3];
             let valid_flags = !flags.is_empty()
                 && flags.iter().all(|b| {
                     matches!(
@@ -1574,9 +1765,11 @@ fn parse_freebsd_procstat_named_fifos(bytes: &[u8]) -> Vec<(u32, u32, Vec<u8>, V
             if !valid_flags {
                 continue;
             }
-            let name_tok = tokens[idx + 7];
             if name_tok.starts_with(b"/") {
-                out.push((pid, fd, flags.to_vec(), name_tok.to_vec()));
+                let name = tokens
+                    .get(idx + 7..)
+                    .map_or_else(|| name_tok.to_vec(), |tail| tail.join(&b' '));
+                out.push((pid, fd, flags.to_vec(), name));
                 break;
             }
         }
@@ -1585,29 +1778,42 @@ fn parse_freebsd_procstat_named_fifos(bytes: &[u8]) -> Vec<(u32, u32, Vec<u8>, V
 }
 
 #[cfg(any(target_os = "freebsd", test))]
-fn parse_freebsd_fstat_pipe_pairs(text: &str) -> Vec<(u32, u32, String, String)> {
+fn parse_freebsd_fstat_pipe_pairs(text: &str) -> Vec<(u32, u32, String, String, String)> {
     // Parse `/usr/bin/fstat` pipe lines:
-    //   USER CMD PID FD pipe <local_addr> <-> <peer_addr> ...
+    //   USER CMD PID FD pipe <local_addr> <-> <peer_addr> <count> <mode>
     let mut out = Vec::new();
     for line in text.lines() {
         let tokens: Vec<&str> = line.split_whitespace().collect();
         for idx in 3..tokens.len().saturating_sub(3) {
-            if tokens[idx] != "pipe" || tokens[idx + 2] != "<->" {
+            let (
+                Some(&pid_tok),
+                Some(&fd_tok),
+                Some(&pipe_tok),
+                Some(&local_tok),
+                Some(&arrow_tok),
+                Some(&peer_tok),
+            ) = (
+                tokens.get(idx - 2),
+                tokens.get(idx - 1),
+                tokens.get(idx),
+                tokens.get(idx + 1),
+                tokens.get(idx + 2),
+                tokens.get(idx + 3),
+            )
+            else {
+                continue;
+            };
+            if pipe_tok != "pipe" || arrow_tok != "<->" {
                 continue;
             }
-            let Ok(pid) = tokens[idx - 2].parse::<u32>() else {
+            let Ok(pid) = pid_tok.parse::<u32>() else {
                 continue;
             };
-            let fd_str = tokens[idx - 1].trim_end_matches('*');
-            let Ok(fd) = fd_str.parse::<u32>() else {
+            let Ok(fd) = fd_tok.trim_end_matches('*').parse::<u32>() else {
                 continue;
             };
-            out.push((
-                pid,
-                fd,
-                tokens[idx + 1].to_string(),
-                tokens[idx + 3].to_string(),
-            ));
+            let mode = tokens.get(idx + 5).copied().unwrap_or("").to_string();
+            out.push((pid, fd, local_tok.to_string(), peer_tok.to_string(), mode));
             break;
         }
     }
@@ -1655,25 +1861,23 @@ fn freebsd_procstat_named_fifos(pids: &[u32]) -> Vec<(u32, u32, Vec<u8>, Vec<u8>
 }
 
 #[cfg(target_os = "freebsd")]
-fn freebsd_pipe_holder_pids(
-    expected_peer_pairs: &[(String, String)],
-    self_pid: u32,
-    owner_uid: u32,
-) -> Vec<u32> {
+fn freebsd_pipe_holder_pids(expected_peer_pairs: &[(String, String)], self_pid: u32) -> Vec<u32> {
     if expected_peer_pairs.is_empty() {
         return Vec::new();
     }
-    let Ok(out) = Command::new("/usr/bin/fstat")
-        .args(["-u", &owner_uid.to_string()])
-        .output()
-    else {
+    // FreeBSD `fstat -u` expects a login name rather than a numeric UID, so invoke `/usr/bin/fstat`
+    // without `-u` and match our exact swapped kernel pipe write-end `(peer_addr, local_addr)`.
+    let Ok(out) = Command::new("/usr/bin/fstat").output() else {
         return Vec::new();
     };
     let mut holders = std::collections::BTreeSet::new();
-    for (pid, _, local_addr, peer_addr) in
+    for (pid, _, local_addr, peer_addr, mode) in
         parse_freebsd_fstat_pipe_pairs(&String::from_utf8_lossy(&out.stdout))
     {
+        let writable = mode.is_empty() || mode.contains('w');
         if pid != self_pid
+            && local_addr != peer_addr
+            && writable
             && expected_peer_pairs
                 .iter()
                 .any(|(want_local, want_peer)| local_addr == *want_local && peer_addr == *want_peer)
@@ -1690,24 +1894,24 @@ fn terminate_freebsd_process_trees(
     child_reaped: bool,
     expected_peer_pairs: &[(String, String)],
     self_pid: u32,
-    owner_uid: u32,
 ) {
     let root_pid = (!child_reaped).then_some(child.id());
-    let mut stopped = std::collections::BTreeSet::new();
+    let mut visited_stop = std::collections::BTreeSet::new();
+    let mut actually_stopped = std::collections::BTreeSet::new();
     for _ in 0..4 {
         let (ppid_map, _) = freebsd_ps_snapshot();
         let mut roots = Vec::new();
         if let Some(rp) = root_pid {
             roots.push(rp);
         }
-        let holders = freebsd_pipe_holder_pids(expected_peer_pairs, self_pid, owner_uid);
+        let holders = freebsd_pipe_holder_pids(expected_peer_pairs, self_pid);
         roots.extend(holders.iter().copied());
         let owned = collect_descendants_from_ppid_map(&roots, &ppid_map);
         let owned_set: std::collections::BTreeSet<u32> = owned.iter().copied().collect();
         let holder_set: std::collections::BTreeSet<u32> = holders.into_iter().collect();
         let mut added = false;
         for &pid in &owned {
-            if pid != self_pid && stopped.insert(pid) {
+            if pid != self_pid && visited_stop.insert(pid) {
                 added = true;
                 if root_pid == Some(pid)
                     || holder_set.contains(&pid)
@@ -1716,6 +1920,7 @@ fn terminate_freebsd_process_trees(
                         .is_some_and(|parent_id| owned_set.contains(parent_id))
                 {
                     signal_unix_pid(pid, rustix::process::Signal::STOP);
+                    actually_stopped.insert(pid);
                 }
             }
         }
@@ -1728,11 +1933,12 @@ fn terminate_freebsd_process_trees(
     if let Some(rp) = root_pid {
         roots.push(rp);
     }
-    let holders = freebsd_pipe_holder_pids(expected_peer_pairs, self_pid, owner_uid);
+    let holders = freebsd_pipe_holder_pids(expected_peer_pairs, self_pid);
     roots.extend(holders.iter().copied());
     let owned = collect_descendants_from_ppid_map(&roots, &ppid_map);
     let owned_set: std::collections::BTreeSet<u32> = owned.iter().copied().collect();
     let holder_set: std::collections::BTreeSet<u32> = holders.into_iter().collect();
+    let mut killed = std::collections::BTreeSet::new();
     for &pid in owned.iter().rev() {
         if pid == self_pid || root_pid == Some(pid) {
             continue;
@@ -1743,11 +1949,18 @@ fn terminate_freebsd_process_trees(
                 .is_some_and(|parent_id| owned_set.contains(parent_id))
         {
             signal_unix_pid(pid, rustix::process::Signal::KILL);
+            killed.insert(pid);
         }
     }
-    if !child_reaped {
+    if let Some(rp) = root_pid {
         let _ = child.kill();
         let _ = child.wait();
+        killed.insert(rp);
+    }
+    for pid in actually_stopped {
+        if !killed.contains(&pid) {
+            signal_unix_pid(pid, rustix::process::Signal::CONT);
+        }
     }
 }
 
@@ -1759,7 +1972,6 @@ fn run_command_with_freebsd_fifo_guard(
     use std::os::fd::AsRawFd;
 
     let self_pid = std::process::id();
-    let owner_uid = store::current_euid();
     let self_inherited_fifos: std::collections::BTreeSet<(u32, Vec<u8>, Vec<u8>)> =
         freebsd_procstat_named_fifos(&[self_pid])
             .into_iter()
@@ -1792,7 +2004,7 @@ fn run_command_with_freebsd_fifo_guard(
         .map_or_else(Vec::new, |out| {
             parse_freebsd_fstat_pipe_pairs(&String::from_utf8_lossy(&out.stdout))
                 .into_iter()
-                .filter_map(|(pid, fd, local_addr, peer_addr)| {
+                .filter_map(|(pid, fd, local_addr, peer_addr, _)| {
                     (pid == self_pid && pipe_fds.contains(&fd)).then_some((peer_addr, local_addr))
                 })
                 .collect()
@@ -1801,13 +2013,7 @@ fn run_command_with_freebsd_fifo_guard(
     let mut stdout_drain = match PipeDrain::spawn(child.stdout.take()) {
         Ok(drain) => drain,
         Err(source) => {
-            terminate_freebsd_process_trees(
-                &mut child,
-                false,
-                &expected_peer_pairs,
-                self_pid,
-                owner_uid,
-            );
+            terminate_freebsd_process_trees(&mut child, false, &expected_peer_pairs, self_pid);
             return Err(CoreError::Io {
                 message: format!("failed to spawn stdout drain thread for Go subprocess: {source}"),
             });
@@ -1816,13 +2022,7 @@ fn run_command_with_freebsd_fifo_guard(
     let mut stderr_drain = match PipeDrain::spawn(child.stderr.take()) {
         Ok(drain) => drain,
         Err(source) => {
-            terminate_freebsd_process_trees(
-                &mut child,
-                false,
-                &expected_peer_pairs,
-                self_pid,
-                owner_uid,
-            );
+            terminate_freebsd_process_trees(&mut child, false, &expected_peer_pairs, self_pid);
             let _ = stdout_drain.finish_blocking();
             return Err(CoreError::Io {
                 message: format!("failed to spawn stderr drain thread for Go subprocess: {source}"),
@@ -1833,6 +2033,8 @@ fn run_command_with_freebsd_fifo_guard(
     let mut exit_status: Option<std::process::ExitStatus> = None;
     let mut observed: std::collections::BTreeSet<FreeBsdFifoIndicator> =
         std::collections::BTreeSet::new();
+    let mut cached_pipe_holders: Vec<u32> = Vec::new();
+    let mut last_pipe_scan = std::time::Instant::now();
     let mut poll_count: u32 = 0;
 
     loop {
@@ -1845,7 +2047,6 @@ fn run_command_with_freebsd_fifo_guard(
                         false,
                         &expected_peer_pairs,
                         self_pid,
-                        owner_uid,
                     );
                     let _ = stdout_drain.poll_done(Some(Duration::from_millis(50)));
                     let _ = stderr_drain.poll_done(Some(Duration::from_millis(50)));
@@ -1873,13 +2074,11 @@ fn run_command_with_freebsd_fifo_guard(
         if exit_status.is_none() {
             roots.push(child.id());
         }
-        if exit_status.is_some() || poll_count >= 3 {
-            roots.extend(freebsd_pipe_holder_pids(
-                &expected_peer_pairs,
-                self_pid,
-                owner_uid,
-            ));
+        if exit_status.is_some() || last_pipe_scan.elapsed() >= Duration::from_millis(500) {
+            cached_pipe_holders = freebsd_pipe_holder_pids(&expected_peer_pairs, self_pid);
+            last_pipe_scan = std::time::Instant::now();
         }
+        roots.extend(cached_pipe_holders.iter().copied());
         let monitored = collect_descendants_from_ppid_map(&roots, &ppid_map);
         let mut current = std::collections::BTreeSet::new();
         for &pid in &monitored {
@@ -1898,7 +2097,6 @@ fn run_command_with_freebsd_fifo_guard(
                 exit_status.is_some(),
                 &expected_peer_pairs,
                 self_pid,
-                owner_uid,
             );
             for _ in 0..25 {
                 if stdout_drain.poll_done(Some(Duration::from_millis(5)))
@@ -2131,8 +2329,73 @@ fn macos_lsof_for_pids(pids: &[u32]) -> Vec<MacOsLsofRecord> {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MacOsInheritedFifo {
+    fd: u32,
+    access: Vec<u8>,
+    inode: Option<u64>,
+    name: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct MacOsOpenFifo {
+    pid: u32,
+    fd: u32,
+    inode: Option<u64>,
+    name: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacOsPipeEndpoint {
+    device: Vec<u8>,
+    peer: Vec<u8>,
+}
+
+#[cfg(target_os = "macos")]
+struct MacOsSampleReportFile {
+    path: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl MacOsSampleReportFile {
+    fn create_private() -> Option<Self> {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let base_dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let path = base_dir.join(format!("gnr8-sample-{pid}-{seq}-{nanos}.txt"));
+            if std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .is_ok()
+            {
+                return Some(Self { path });
+            }
+        }
+        None
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacOsSampleReportFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn macos_pipe_holder_pids(
-    self_pipe_endpoints: &[(Vec<u8>, Vec<u8>)],
+    self_pipe_endpoints: &[MacOsPipeEndpoint],
     self_pid: u32,
     owner_uid: u32,
 ) -> Vec<u32> {
@@ -2144,7 +2407,7 @@ fn macos_pipe_holder_pids(
             "-n",
             "-P",
             "-F",
-            "pftdn",
+            "pftdan",
             "-a",
             "-u",
             &owner_uid.to_string(),
@@ -2155,13 +2418,13 @@ fn macos_pipe_holder_pids(
     };
     let mut holders = std::collections::BTreeSet::new();
     for rec in parse_macos_lsof_records(&out.stdout) {
-        if rec.pid == self_pid || rec.file_type != b"PIPE" {
+        if rec.pid == self_pid || rec.file_type != b"PIPE" || rec.access == b"r" {
             continue;
         }
         let rec_peer = rec.name.strip_prefix(b"->").unwrap_or(&[]);
-        let matches_ours = self_pipe_endpoints.iter().any(|(our_dev, our_peer)| {
-            (!our_dev.is_empty() && rec_peer == our_dev.as_slice())
-                || (!our_peer.is_empty() && rec.device == *our_peer)
+        let matches_ours = self_pipe_endpoints.iter().any(|endpoint| {
+            (!endpoint.device.is_empty() && rec_peer == endpoint.device.as_slice())
+                || (!endpoint.peer.is_empty() && rec.device == endpoint.peer)
         });
         if matches_ours {
             holders.insert(rec.pid);
@@ -2174,12 +2437,13 @@ fn macos_pipe_holder_pids(
 fn terminate_macos_process_trees(
     child: &mut std::process::Child,
     child_reaped: bool,
-    self_pipe_endpoints: &[(Vec<u8>, Vec<u8>)],
+    self_pipe_endpoints: &[MacOsPipeEndpoint],
     self_pid: u32,
     owner_uid: u32,
 ) {
     let root_pid = (!child_reaped).then_some(child.id());
-    let mut stopped = std::collections::BTreeSet::new();
+    let mut visited_stop = std::collections::BTreeSet::new();
+    let mut actually_stopped = std::collections::BTreeSet::new();
     for _ in 0..4 {
         let (ppid_map, _) = macos_ps_snapshot();
         let mut roots = Vec::new();
@@ -2193,7 +2457,7 @@ fn terminate_macos_process_trees(
         let holder_set: std::collections::BTreeSet<u32> = holders.into_iter().collect();
         let mut added = false;
         for &pid in &owned {
-            if pid != self_pid && stopped.insert(pid) {
+            if pid != self_pid && visited_stop.insert(pid) {
                 added = true;
                 if root_pid == Some(pid)
                     || holder_set.contains(&pid)
@@ -2202,6 +2466,7 @@ fn terminate_macos_process_trees(
                         .is_some_and(|parent_id| owned_set.contains(parent_id))
                 {
                     signal_unix_pid(pid, rustix::process::Signal::STOP);
+                    actually_stopped.insert(pid);
                 }
             }
         }
@@ -2219,6 +2484,7 @@ fn terminate_macos_process_trees(
     let owned = collect_descendants_from_ppid_map(&roots, &ppid_map);
     let owned_set: std::collections::BTreeSet<u32> = owned.iter().copied().collect();
     let holder_set: std::collections::BTreeSet<u32> = holders.into_iter().collect();
+    let mut killed = std::collections::BTreeSet::new();
     for &pid in owned.iter().rev() {
         if pid == self_pid || root_pid == Some(pid) {
             continue;
@@ -2229,11 +2495,18 @@ fn terminate_macos_process_trees(
                 .is_some_and(|parent_id| owned_set.contains(parent_id))
         {
             signal_unix_pid(pid, rustix::process::Signal::KILL);
+            killed.insert(pid);
         }
     }
-    if !child_reaped {
+    if let Some(rp) = root_pid {
         let _ = child.kill();
         let _ = child.wait();
+        killed.insert(rp);
+    }
+    for pid in actually_stopped {
+        if !killed.contains(&pid) {
+            signal_unix_pid(pid, rustix::process::Signal::CONT);
+        }
     }
 }
 
@@ -2244,12 +2517,18 @@ fn run_command_with_macos_fifo_guard(mut cmd: Command) -> Result<std::process::O
 
     let self_pid = std::process::id();
     let owner_uid = store::current_euid();
-    let self_inherited_fifos: std::collections::BTreeSet<(u32, Vec<u8>, Option<u64>, Vec<u8>)> =
+    let self_inherited_fifos: std::collections::BTreeSet<MacOsInheritedFifo> =
         macos_lsof_for_pids(&[self_pid])
             .into_iter()
             .filter_map(|rec| {
-                (rec.fd >= 3 && rec.file_type == b"FIFO" && rec.name.starts_with(b"/"))
-                    .then_some((rec.fd, rec.access, rec.inode, rec.name))
+                (rec.fd >= 3 && rec.file_type == b"FIFO" && rec.name.starts_with(b"/")).then_some(
+                    MacOsInheritedFifo {
+                        fd: rec.fd,
+                        access: rec.access,
+                        inode: rec.inode,
+                        name: rec.name,
+                    },
+                )
             })
             .collect();
 
@@ -2272,7 +2551,7 @@ fn run_command_with_macos_fifo_guard(mut cmd: Command) -> Result<std::process::O
             pipe_fds.push(fd);
         }
     }
-    let self_pipe_endpoints: Vec<(Vec<u8>, Vec<u8>)> = macos_lsof_for_pids(&[self_pid])
+    let self_pipe_endpoints: Vec<MacOsPipeEndpoint> = macos_lsof_for_pids(&[self_pid])
         .into_iter()
         .filter_map(|rec| {
             (rec.file_type == b"PIPE" && pipe_fds.contains(&rec.fd)).then(|| {
@@ -2280,7 +2559,10 @@ fn run_command_with_macos_fifo_guard(mut cmd: Command) -> Result<std::process::O
                     .name
                     .strip_prefix(b"->")
                     .map_or_else(Vec::new, <[u8]>::to_vec);
-                (rec.device, peer)
+                MacOsPipeEndpoint {
+                    device: rec.device,
+                    peer,
+                }
             })
         })
         .collect();
@@ -2318,10 +2600,12 @@ fn run_command_with_macos_fifo_guard(mut cmd: Command) -> Result<std::process::O
     };
 
     let mut exit_status: Option<std::process::ExitStatus> = None;
-    let mut observed_fifos: std::collections::BTreeSet<(u32, u32, Option<u64>, Vec<u8>)> =
+    let mut observed_fifos: std::collections::BTreeSet<MacOsOpenFifo> =
         std::collections::BTreeSet::new();
     let mut last_cpu: std::collections::BTreeMap<u32, (String, u32)> =
         std::collections::BTreeMap::new();
+    let mut cached_pipe_holders: Vec<u32> = Vec::new();
+    let mut last_pipe_scan = std::time::Instant::now();
     let mut poll_count: u32 = 0;
 
     loop {
@@ -2362,27 +2646,30 @@ fn run_command_with_macos_fifo_guard(mut cmd: Command) -> Result<std::process::O
         if exit_status.is_none() {
             roots.push(child.id());
         }
-        if exit_status.is_some() || poll_count >= 3 {
-            roots.extend(macos_pipe_holder_pids(
-                &self_pipe_endpoints,
-                self_pid,
-                owner_uid,
-            ));
+        if exit_status.is_some() || last_pipe_scan.elapsed() >= Duration::from_millis(500) {
+            cached_pipe_holders = macos_pipe_holder_pids(&self_pipe_endpoints, self_pid, owner_uid);
+            last_pipe_scan = std::time::Instant::now();
         }
+        roots.extend(cached_pipe_holders.iter().copied());
         let monitored = collect_descendants_from_ppid_map(&roots, &ppid_map);
 
         let mut current_fifos = std::collections::BTreeSet::new();
         for rec in macos_lsof_for_pids(&monitored) {
-            if rec.file_type == b"FIFO"
-                && rec.name.starts_with(b"/")
-                && !self_inherited_fifos.contains(&(
-                    rec.fd,
-                    rec.access,
-                    rec.inode,
-                    rec.name.clone(),
-                ))
-            {
-                current_fifos.insert((rec.pid, rec.fd, rec.inode, rec.name));
+            if rec.file_type == b"FIFO" && rec.name.starts_with(b"/") {
+                let inherited_key = MacOsInheritedFifo {
+                    fd: rec.fd,
+                    access: rec.access,
+                    inode: rec.inode,
+                    name: rec.name.clone(),
+                };
+                if !self_inherited_fifos.contains(&inherited_key) {
+                    current_fifos.insert(MacOsOpenFifo {
+                        pid: rec.pid,
+                        fd: rec.fd,
+                        inode: rec.inode,
+                        name: rec.name,
+                    });
+                }
             }
         }
 
@@ -2408,13 +2695,21 @@ fn run_command_with_macos_fifo_guard(mut cmd: Command) -> Result<std::process::O
                 }
             }
             for pid in stalled_pids {
-                if let Ok(out) = Command::new("/usr/bin/sample")
-                    .args([&pid.to_string(), "1", "-mayDie"])
-                    .output()
-                {
-                    if macos_sample_indicates_blocking_open(&String::from_utf8_lossy(&out.stdout)) {
-                        triggered = true;
-                        break;
+                if let Some(report) = MacOsSampleReportFile::create_private() {
+                    if Command::new("/usr/bin/sample")
+                        .arg(pid.to_string())
+                        .args(["1", "-mayDie", "-file"])
+                        .arg(&report.path)
+                        .output()
+                        .is_ok()
+                    {
+                        if let Ok(raw) = std::fs::read(&report.path) {
+                            if macos_sample_indicates_blocking_open(&String::from_utf8_lossy(&raw))
+                            {
+                                triggered = true;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -8325,33 +8620,59 @@ mod tests {
             assert!(fb_wchan.contains(&201));
             assert!(!fb_wchan.contains(&202));
 
-            // FreeBSD `procstat -h -f` with spaces and non-UTF-8 bytes in COMM
+            // FreeBSD `procstat -h -f`: both real `f -` and vnode `v f` formats, spaces & non-UTF-8
+            // in COMM, plus truncated 8/9-token fixtures that must never panic.
             let mut procstat_line =
-                b"  200 bad \xff comm   3 v f r-------   1       0 -   /var/tmp/blocked.go\n"
+                b"  200 bad \xff comm   3 f - r-------   1       0 -   /var/tmp/blocked.go\n"
                     .to_vec();
+            procstat_line.extend_from_slice(
+                b"  201 cat           4 v f rw------   1       0 -   /var/tmp/vnode fifo.go\n",
+            );
             procstat_line
                 .extend_from_slice(b"  200 cat           1 p - rw------   2       0 -   -\n");
+            procstat_line.extend_from_slice(b"  202 cat 3 f - r------- 1 0 -\n");
+            procstat_line.extend_from_slice(b"  203 cat 3 f - r------- 1 0\n");
             let fb_fifos = super::super::parse_freebsd_procstat_named_fifos(&procstat_line);
             assert_eq!(
                 fb_fifos,
-                vec![(
-                    200,
-                    3,
-                    b"r-------".to_vec(),
-                    b"/var/tmp/blocked.go".to_vec()
-                )]
+                vec![
+                    (
+                        200,
+                        3,
+                        b"r-------".to_vec(),
+                        b"/var/tmp/blocked.go".to_vec()
+                    ),
+                    (
+                        201,
+                        4,
+                        b"rw------".to_vec(),
+                        b"/var/tmp/vnode fifo.go".to_vec()
+                    ),
+                ]
             );
 
-            // FreeBSD `fstat` pipe pairs
+            // FreeBSD `fstat` pipe pairs (including access mode for write-end verification)
             let fb_pipes = super::super::parse_freebsd_fstat_pipe_pairs(
-                "simon gnr8 100 5* pipe fffff80001 <-> fffff80002 0 rw\n\
+                "simon gnr8 100 5* pipe fffff80001 <-> fffff80002 0 r\n\
                  simon orphan 300 1* pipe fffff80002 <-> fffff80001 0 rw\n",
             );
             assert_eq!(
                 fb_pipes,
                 vec![
-                    (100, 5, "fffff80001".to_string(), "fffff80002".to_string()),
-                    (300, 1, "fffff80002".to_string(), "fffff80001".to_string()),
+                    (
+                        100,
+                        5,
+                        "fffff80001".to_string(),
+                        "fffff80002".to_string(),
+                        "r".to_string()
+                    ),
+                    (
+                        300,
+                        1,
+                        "fffff80002".to_string(),
+                        "fffff80001".to_string(),
+                        "rw".to_string()
+                    ),
                 ]
             );
 
@@ -8525,6 +8846,111 @@ mod tests {
 
             drop(helper_writer);
             drop(idle_writer);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        #[cfg(target_os = "linux")]
+        #[allow(clippy::too_many_lines)]
+        fn r30_linux_fifo_guard_write_end_ownership_reparented_no_wchan_and_low_poll_cpu() {
+            use std::os::fd::AsRawFd;
+
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-r30-linux-guard-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos()),
+            ));
+            std::fs::create_dir_all(&root).expect("mkdir root");
+            let root = std::fs::canonicalize(&root).expect("canon root");
+            let fifo = root.join("blocked.go");
+            let st = std::process::Command::new("mkfifo")
+                .args(["-m", "644"])
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(st.success());
+
+            // 1. Write-end pipe ownership: a sibling process holding ONLY the READ end (`O_RDONLY`)
+            //    of a pipe must NEVER match `linux_proc_holds_pipe_write_end`, while a process
+            //    holding the WRITE end (`O_WRONLY`) MUST match.
+            let (read_end, write_end) =
+                rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe2");
+            let pipe_link = std::fs::read_link(format!("/proc/self/fd/{}", read_end.as_raw_fd()))
+                .expect("read pipe link")
+                .into_os_string();
+            let mut reader_sibling = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(std::process::Stdio::from(read_end))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn read-end sibling");
+            let mut writer_child = std::process::Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(write_end))
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn write-end child");
+            assert!(
+                !super::super::linux_proc_holds_pipe_write_end(
+                    reader_sibling.id(),
+                    std::slice::from_ref(&pipe_link),
+                ),
+                "sibling holding ONLY the O_RDONLY pipe end must never be treated as a write-end holder"
+            );
+            assert!(
+                super::super::linux_proc_holds_pipe_write_end(
+                    writer_child.id(),
+                    std::slice::from_ref(&pipe_link),
+                ),
+                "child holding the O_WRONLY pipe end must be recognized as a write-end holder"
+            );
+            let _ = reader_sibling.kill();
+            let _ = reader_sibling.wait();
+            let _ = writer_child.kill();
+            let _ = writer_child.wait();
+
+            // 2. Reparented FIFO reader when `wchan` is unreadable (`allow_wchan = false`, where
+            //    `/proc/<orphan>/task/<tid>/syscall` returns `EPERM` under `ptrace_scope=1`): must
+            //    terminate cleanly with `CoreError::Config` and leave no live orphan.
+            let orphan_pid_file = root.join("orphan-no-wchan.pid");
+            let mut orphan_cmd = std::process::Command::new("/bin/sh");
+            orphan_cmd.arg("-c").arg(format!(
+                "/bin/cat \"{}\" &\necho $! > \"{}\"\nexit 0\n",
+                fifo.display(),
+                orphan_pid_file.display()
+            ));
+            let err = super::super::run_command_with_linux_fifo_guard_inner(orphan_cmd, false)
+                .expect_err("reparented FIFO reader without wchan must return CoreError::Config");
+            assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
+            if let Ok(pid_str) = std::fs::read_to_string(&orphan_pid_file) {
+                if let Ok(orphan_pid) = pid_str.trim().parse::<u32>() {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    assert!(
+                        !std::path::Path::new(&format!("/proc/{orphan_pid}")).exists()
+                            || super::super::linux_proc_state_and_ppid(orphan_pid)
+                                .is_some_and(|(s, _)| s == b'Z'),
+                        "reparented no-wchan orphan PID {orphan_pid} must not survive teardown"
+                    );
+                }
+            }
+
+            // 3. Parse `/proc/self/stat` CPU ticks and verify a normal guarded sleep completes
+            //    cleanly with minimal polling overhead.
+            assert!(
+                super::super::linux_proc_cpu_ticks(std::process::id()).is_some(),
+                "/proc/self/stat CPU ticks must parse"
+            );
+            let mut sleep_cmd = std::process::Command::new("/bin/sh");
+            sleep_cmd.args(["-c", "sleep 0.3; echo ok"]);
+            let out = super::super::run_command_with_fifo_guard(sleep_cmd)
+                .expect("normal guarded sleep must succeed");
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"ok\n");
+
             let _ = std::fs::remove_dir_all(&root);
         }
     }
