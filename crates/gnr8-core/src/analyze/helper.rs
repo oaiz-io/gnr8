@@ -9,6 +9,7 @@
 //! Security (threat T-02-01): `target_dir` is passed as a DISCRETE `Command`
 //! argument, never interpolated into a shell string — there is no `sh -c`.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -96,12 +97,22 @@ pub(crate) fn resolve_target(target_dir: &str) -> Result<String, CoreError> {
 /// never describe a different helper than the one that produced the facts (AGENTS.md rule 3).
 pub(crate) struct ExtractorIdentity {
     /// The analyzed module's `go env -json` reading (version, target OS/arch/features,
-    /// normalized `GOFLAGS`, `GOEXPERIMENT`, `CGO_ENABLED`, and `GOTOOLCHAIN`).
+    /// normalized `GOFLAGS`, `GOEXPERIMENT`, `GOFIPS140`, `GO111MODULE`, `CGO_ENABLED`, and
+    /// `GOTOOLCHAIN`).
     toolchain: GoToolchain,
-    /// The resolved path of the compiled helper that will run.
+    /// The resolved absolute path of the compiled helper that will run.
     binary: PathBuf,
+    /// Verified byte length of that binary.
+    binary_len: u64,
     /// blake3 of that binary's bytes.
     binary_hash: String,
+    /// Helper cache directory key (used if a non-executable Store requires staging the exact
+    /// verified bytes into the private local temp cache).
+    cache_key: String,
+    /// Pinned capability handle for the verified Store helper directory when `binary` resides in
+    /// `Store`, so recovery from a `noexec`/LSM execution denial copies the exact verified Store
+    /// artifact without re-resolving paths or rebuilding.
+    store_dir: Option<Dir>,
 }
 
 impl ExtractorIdentity {
@@ -138,7 +149,10 @@ impl ExtractorIdentity {
                 helper_download_env: Vec::new(),
             },
             binary: PathBuf::new(),
+            binary_len: 0,
             binary_hash: binary_hash.to_string(),
+            cache_key: String::new(),
+            store_dir: None,
         }
     }
 }
@@ -155,11 +169,14 @@ pub(crate) fn goextract_identity(
     store: Option<&Store>,
 ) -> Result<ExtractorIdentity, CoreError> {
     let toolchain = go_toolchain("go", target_dir)?;
-    let (binary, binary_hash) = goextract_binary("go", &toolchain, store)?;
+    let helper = goextract_binary("go", &toolchain, store)?;
     Ok(ExtractorIdentity {
         toolchain,
-        binary,
-        binary_hash,
+        binary: helper.path,
+        binary_len: helper.len,
+        binary_hash: helper.hash,
+        cache_key: helper.cache_key,
+        store_dir: helper.store_dir,
     })
 }
 
@@ -179,6 +196,24 @@ pub(crate) fn run_goextract(target_dir: &str) -> Result<facts::GoFacts, CoreErro
     run_goextract_with_identity(&identity, target_dir, &[], &[])
 }
 
+fn build_goextract_invocation(
+    binary: &std::path::Path,
+    target_dir: &str,
+    route_patterns: &[String],
+    schema_patterns: &[String],
+) -> Command {
+    let mut cmd = Command::new(binary);
+    cmd.arg(target_dir);
+    cmd.arg("--compact");
+    for pattern in route_patterns {
+        cmd.args(["--route-package", pattern]);
+    }
+    for pattern in schema_patterns {
+        cmd.args(["--schema-package", pattern]);
+    }
+    cmd
+}
+
 /// Run the `goextract` helper against `target_dir`, with separate route and schema scopes.
 ///
 /// Takes the already-resolved [`ExtractorIdentity`] so the caller that keyed a cache entry on it
@@ -193,16 +228,38 @@ pub(crate) fn run_goextract_with_identity(
     route_patterns: &[String],
     schema_patterns: &[String],
 ) -> Result<facts::GoFacts, CoreError> {
-    let mut cmd = Command::new(&identity.binary);
-    cmd.arg(target_dir);
-    cmd.arg("--compact");
-    for pattern in route_patterns {
-        cmd.args(["--route-package", pattern]);
-    }
-    for pattern in schema_patterns {
-        cmd.args(["--schema-package", pattern]);
-    }
-    let parsed = run_goextract_command(cmd)?;
+    let parsed = match run_goextract_command(build_goextract_invocation(
+        &identity.binary,
+        target_dir,
+        route_patterns,
+        schema_patterns,
+    )) {
+        Ok(parsed) => parsed,
+        Err(CoreError::GoToolchainMissing { source })
+            if source.kind() == std::io::ErrorKind::PermissionDenied
+                && identity.store_dir.is_some() =>
+        {
+            // Store mounts (e.g. `noexec`) or security policies (e.g. Landlock/SELinux) can allow
+            // writing/reading cached helpers while denying execution directly out of the Store.
+            // Stage the exact verified Store bytes into the private local temp cache (re-verifying
+            // length and BLAKE3 digest so `ExtractorIdentity` stays identical) and execute there.
+            let staged = stage_verified_store_binary_to_local(identity).map_err(|stage_err| {
+                CoreError::Io {
+                    message: format!(
+                        "executing cached goextract helper {} was denied ({source}) and staging a verified local copy failed: {stage_err}",
+                        identity.binary.display()
+                    ),
+                }
+            })?;
+            run_goextract_command(build_goextract_invocation(
+                &staged,
+                target_dir,
+                route_patterns,
+                schema_patterns,
+            ))?
+        }
+        Err(err) => return Err(err),
+    };
     // Refuse the facts BEFORE any caller can cache, lower, or publish them. `go/types` admits
     // only the language version the helper was built with; a helper that is behind the module
     // reports every package gated on the newer release as a load error and still exits 0, so
@@ -780,9 +837,9 @@ fn goextract_hashed_binary_name(binary_hash: &str) -> String {
     }
 }
 
-/// Resolve a caller-supplied temporary directory path (such as `TMPDIR=/var/tmp/x/a/../tmp` or a
-/// relative path) physically via `canonicalize` so `..` components inside the ambient temp root are
-/// resolved before creating and validating private cache subdirectories beneath it.
+/// Resolve a caller-supplied temporary directory path (such as `TMPDIR=/var/tmp/x/a/../tmp`)
+/// physically via `canonicalize` so `..` components inside the ambient temp root are resolved
+/// before creating and validating private cache subdirectories beneath it.
 fn resolve_temp_dir(raw: &std::path::Path) -> std::io::Result<PathBuf> {
     if let Ok(canonical) = std::fs::canonicalize(raw) {
         return Ok(canonical);
@@ -1001,17 +1058,165 @@ fn goextract_build_command(
     build_cmd
 }
 
+struct ResolvedHelperBinary {
+    path: PathBuf,
+    len: u64,
+    hash: String,
+    cache_key: String,
+    store_dir: Option<Dir>,
+}
+
+enum HelperBuildError {
+    /// The `go` binary itself could not be spawned (never a Store directory issue).
+    ToolchainMissing(CoreError),
+    /// `go build` exited non-zero for a reason unrelated to the staging output path (e.g.
+    /// `GOPROXY=off`, missing dependency, or compiler error).
+    BuildFailed(CoreError),
+    /// Creating, writing, verifying, or publishing inside the target cache directory failed
+    /// (read-only dir, obstructed target/metadata, or `go build` failing to write the staging
+    /// output path such as `ENOSPC`/`EROFS`).
+    OutputUnavailable(CoreError),
+}
+
+impl HelperBuildError {
+    fn into_core_error(self) -> CoreError {
+        match self {
+            Self::ToolchainMissing(err) | Self::BuildFailed(err) | Self::OutputUnavailable(err) => {
+                err
+            }
+        }
+    }
+}
+
+fn stage_verified_store_binary_to_local(
+    identity: &ExtractorIdentity,
+) -> Result<PathBuf, CoreError> {
+    let Some(store_dir) = identity.store_dir.as_ref() else {
+        return Err(CoreError::Io {
+            message: format!(
+                "no pinned store directory handle available for {}",
+                identity.binary.display()
+            ),
+        });
+    };
+    let (local_path, local_dir) = open_temp_goextract_dir(&identity.cache_key)?;
+    let binary_name = goextract_hashed_binary_name(&identity.binary_hash);
+    if verify_hashed_binary_in_dir(
+        &local_dir,
+        &binary_name,
+        identity.binary_len,
+        &identity.binary_hash,
+    ) {
+        return absolutize_path(local_path.join(binary_name));
+    }
+    let lock_file =
+        store::open_lock_file_nofollow(&local_dir, HELPER_BINARY_LOCK_FILE).map_err(|source| {
+            CoreError::Io {
+                message: format!(
+                    "failed to open local goextract staging lock in {}: {source}",
+                    local_path.display()
+                ),
+            }
+        })?;
+    fs2::FileExt::lock_exclusive(&lock_file).map_err(|source| CoreError::Io {
+        message: format!(
+            "failed to lock local goextract staging dir {}: {source}",
+            local_path.display()
+        ),
+    })?;
+    let staged = stage_verified_store_binary_in_locked_dir(
+        store_dir,
+        &local_path,
+        &local_dir,
+        &identity.cache_key,
+        &binary_name,
+        identity.binary_len,
+        &identity.binary_hash,
+    );
+    let _ = fs2::FileExt::unlock(&lock_file);
+    staged
+}
+
+fn stage_verified_store_binary_in_locked_dir(
+    store_dir: &Dir,
+    local_path: &std::path::Path,
+    local_dir: &Dir,
+    cache_key: &str,
+    binary_name: &str,
+    expected_len: u64,
+    expected_hash: &str,
+) -> Result<PathBuf, CoreError> {
+    if verify_hashed_binary_in_dir(local_dir, binary_name, expected_len, expected_hash) {
+        return absolutize_path(local_path.join(binary_name));
+    }
+    reclaim_stale_helper_temps(local_dir);
+    let mut src =
+        store::open_readonly_nofollow_nonblock(store_dir, binary_name).map_err(|source| {
+            CoreError::Io {
+                message: format!("failed to open cached store helper {binary_name}: {source}"),
+            }
+        })?;
+    let (tmp_name, mut dst) = store::create_unique_temporary_in_dir(local_dir, "goextract")
+        .map_err(|source| CoreError::Io {
+            message: format!(
+                "failed to create local staging file in {}: {source}",
+                local_path.display()
+            ),
+        })?;
+    let write_ok = std::io::copy(&mut src, &mut dst).is_ok()
+        && dst.flush().is_ok()
+        && set_helper_executable_permissions(&dst).is_ok();
+    drop(dst);
+    if !write_ok || !verify_hashed_binary_in_dir(local_dir, &tmp_name, expected_len, expected_hash)
+    {
+        let _ = local_dir.remove_file(&tmp_name);
+        return Err(CoreError::Io {
+            message: format!(
+                "staged local goextract helper in {} failed integrity verification",
+                local_path.display()
+            ),
+        });
+    }
+    if let Err(err) = local_dir.rename(&tmp_name, local_dir, binary_name) {
+        let _ = local_dir.remove_file(&tmp_name);
+        if !verify_hashed_binary_in_dir(local_dir, binary_name, expected_len, expected_hash) {
+            return Err(CoreError::Io {
+                message: format!(
+                    "failed to install staged local goextract helper {}: {err}",
+                    local_path.join(binary_name).display()
+                ),
+            });
+        }
+    }
+    let _ = write_helper_binary_meta_in_dir(
+        local_dir,
+        &HelperBinaryMeta {
+            version: HELPER_BINARY_META_VERSION,
+            cache_key: cache_key.to_string(),
+            binary_len: expected_len,
+            binary_hash: expected_hash.to_string(),
+        },
+    );
+    absolutize_path(local_path.join(binary_name))
+}
+
 fn build_goextract_in_local_dir(
     go_bin: &str,
     root: &std::path::Path,
     toolchain: &GoToolchain,
     cache_key: &str,
-) -> Result<(PathBuf, String), CoreError> {
+) -> Result<ResolvedHelperBinary, CoreError> {
     let (local_path, local_dir) = open_temp_goextract_dir(cache_key)?;
-    if let Some((bin_name, _len, verified_hash)) =
+    if let Some((bin_name, len, verified_hash)) =
         verify_cached_goextract_binary_in_dir(&local_dir, cache_key)
     {
-        return Ok((absolutize_path(local_path.join(bin_name))?, verified_hash));
+        return Ok(ResolvedHelperBinary {
+            path: absolutize_path(local_path.join(bin_name))?,
+            len,
+            hash: verified_hash,
+            cache_key: cache_key.to_string(),
+            store_dir: None,
+        });
     }
     let lock_file =
         store::open_lock_file_nofollow(&local_dir, HELPER_BINARY_LOCK_FILE).map_err(|source| {
@@ -1038,8 +1243,14 @@ fn build_goextract_in_local_dir(
         false,
     );
     let _ = fs2::FileExt::unlock(&lock_file);
-    let (bin_name, _len, hash) = res?;
-    Ok((absolutize_path(local_path.join(bin_name))?, hash))
+    let (bin_name, len, hash) = res.map_err(HelperBuildError::into_core_error)?;
+    Ok(ResolvedHelperBinary {
+        path: absolutize_path(local_path.join(bin_name))?,
+        len,
+        hash,
+        cache_key: cache_key.to_string(),
+        store_dir: None,
+    })
 }
 
 fn commit_verified_helper_in_dir(
@@ -1128,7 +1339,7 @@ fn build_goextract_in_locked_dir(
     dir_path: &std::path::Path,
     dir: &Dir,
     require_meta_write: bool,
-) -> Result<(String, u64, String), CoreError> {
+) -> Result<(String, u64, String), HelperBuildError> {
     if let Some((bin_name, len, verified_hash)) =
         verify_cached_goextract_binary_in_dir(dir, cache_key)
     {
@@ -1140,37 +1351,48 @@ fn build_goextract_in_locked_dir(
     // `go build`; this also detects read-only directories immediately before spending a compile.
     let (tmp_name, tmp_handle) =
         store::create_unique_temporary_in_dir(dir, "goextract").map_err(|source| {
-            CoreError::Io {
+            HelperBuildError::OutputUnavailable(CoreError::Io {
                 message: format!(
                     "failed to create temporary goextract staging file in {}: {source}",
                     dir_path.display()
                 ),
-            }
+            })
         })?;
     drop(tmp_handle);
 
-    let abs_tmp = absolutize_path(dir_path.join(&tmp_name))?;
+    let abs_tmp =
+        absolutize_path(dir_path.join(&tmp_name)).map_err(HelperBuildError::OutputUnavailable)?;
     let mut build_cmd = goextract_build_command(go_bin, root, toolchain, &abs_tmp);
     let output = build_cmd.output().map_err(|source| {
         let _ = dir.remove_file(&tmp_name);
-        CoreError::GoToolchainMissing { source }
+        HelperBuildError::ToolchainMissing(CoreError::GoToolchainMissing { source })
     })?;
     if !output.status.success() {
         let _ = dir.remove_file(&tmp_name);
-        return Err(CoreError::HelperExit {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let err = CoreError::HelperExit {
             code: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
+            stderr: stderr.clone(),
+        };
+        // Go's `cmd/go` compiles into its own work dir and copies the finished binary to `-o` last,
+        // naming `tmp_name` in stderr when writing to the Store staging path fails (e.g. ENOSPC /
+        // EROFS / EDQUOT). Any other exit is a genuine compiler or dependency failure and must be
+        // returned directly without retrying or masking it with local temp errors.
+        if stderr.contains(&tmp_name) {
+            return Err(HelperBuildError::OutputUnavailable(err));
+        }
+        return Err(HelperBuildError::BuildFailed(err));
     }
 
     commit_verified_helper_in_dir(dir, dir_path, &tmp_name, cache_key, require_meta_write)
+        .map_err(HelperBuildError::OutputUnavailable)
 }
 
 fn goextract_binary(
     go_bin: &str,
     toolchain: &GoToolchain,
     store: Option<&Store>,
-) -> Result<(PathBuf, String), CoreError> {
+) -> Result<ResolvedHelperBinary, CoreError> {
     let root = checked_sidecar_dir("goextract", goextract_dir()?)?;
     // The binary is goextract's source AND the host toolchain that compiled it: a Go upgrade
     // changes the binary's behavior without moving one byte of source. Keying on source alone hands
@@ -1179,18 +1401,25 @@ fn goextract_binary(
     let cache_key =
         goextract_binary_cache_dir_name(&goextract_source_hash(&root)?, &toolchain.helper_identity);
 
+    let mut store_output_exit_error: Option<CoreError> = None;
     if let Some((store_path, store_dir)) =
         store.and_then(|s| s.open_helper_dir("goextract", &cache_key))
     {
-        if let Some((bin_name, _len, verified_hash)) =
+        if let Some((bin_name, len, verified_hash)) =
             verify_cached_goextract_binary_in_dir(&store_dir, &cache_key)
         {
-            return Ok((absolutize_path(store_path.join(bin_name))?, verified_hash));
+            return Ok(ResolvedHelperBinary {
+                path: absolutize_path(store_path.join(bin_name))?,
+                len,
+                hash: verified_hash,
+                cache_key,
+                store_dir: Some(store_dir),
+            });
         }
         // Build directly inside the locked Store helper directory so a healthy Store leaves no
-        // duplicate copy in `$TMPDIR` and does not depend on `$TMPDIR` trust. Any Store write,
-        // obstruction, metadata, or space failure is treated as a Store cache miss and falls back
-        // to the private local temp cache below.
+        // duplicate copy in `$TMPDIR` and does not depend on `$TMPDIR` trust. Genuine compiler or
+        // dependency errors are returned immediately; Store write, obstruction, metadata, or
+        // staging-output space failures are treated as a Store miss.
         if let Ok(lock_file) = store::open_lock_file_nofollow(&store_dir, HELPER_BINARY_LOCK_FILE) {
             if fs2::FileExt::lock_exclusive(&lock_file).is_ok() {
                 let store_res = build_goextract_in_locked_dir(
@@ -1204,17 +1433,39 @@ fn goextract_binary(
                 );
                 let _ = fs2::FileExt::unlock(&lock_file);
                 match store_res {
-                    Ok((store_bin, _len, hash)) => {
-                        return Ok((absolutize_path(store_path.join(store_bin))?, hash));
+                    Ok((store_bin, len, hash)) => {
+                        return Ok(ResolvedHelperBinary {
+                            path: absolutize_path(store_path.join(store_bin))?,
+                            len,
+                            hash,
+                            cache_key,
+                            store_dir: Some(store_dir),
+                        });
                     }
-                    Err(err @ CoreError::GoToolchainMissing { .. }) => return Err(err),
-                    Err(_) => {}
+                    Err(
+                        HelperBuildError::ToolchainMissing(err)
+                        | HelperBuildError::BuildFailed(err),
+                    ) => return Err(err),
+                    Err(HelperBuildError::OutputUnavailable(err)) => {
+                        if matches!(err, CoreError::HelperExit { .. }) {
+                            store_output_exit_error = Some(err);
+                        }
+                    }
                 }
             }
         }
     }
 
-    build_goextract_in_local_dir(go_bin, &root, toolchain, &cache_key)
+    match build_goextract_in_local_dir(go_bin, &root, toolchain, &cache_key) {
+        Ok(resolved) => Ok(resolved),
+        Err(CoreError::Io { .. }) if store_output_exit_error.is_some() => {
+            Err(store_output_exit_error.unwrap_or(CoreError::Io {
+                message: "goextract build failed in store and local temporary directory"
+                    .to_string(),
+            }))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn checked_sidecar_dir(label: &str, path: PathBuf) -> Result<PathBuf, CoreError> {
@@ -2009,8 +2260,6 @@ mod tests {
     }
 
     mod goflags_normalization {
-        #[cfg(unix)]
-        use super::super::HELPER_BINARY_LOCK_FILE;
         use super::super::{
             absolutize_path, apply_helper_build_env, commit_verified_helper_in_dir, go_toolchain,
             go_toolchain_from_env, go_toolchain_with_command, goextract_build_command,
@@ -2020,8 +2269,14 @@ mod tests {
             write_helper_binary_meta_in_dir, HelperBinaryMeta, GO_ENV_SETTINGS,
             GO_HELPER_DOWNLOAD_ENV_SETTINGS, HELPER_BINARY_META_FILE, HELPER_BINARY_META_VERSION,
         };
+        #[cfg(unix)]
+        use super::super::{
+            goextract_binary, run_goextract_with_identity, HELPER_BINARY_LOCK_FILE,
+        };
         use crate::manifest::blake3_file;
         use crate::store::Store;
+        #[cfg(unix)]
+        use crate::CoreError;
 
         fn set_executable(path: &std::path::Path) {
             #[cfg(unix)]
@@ -2727,9 +2982,130 @@ mod tests {
                 std::fs::canonicalize(&root).unwrap().join("fresh-tmp")
             );
 
-            // Non-existing directory before `..` fails per POSIX semantics.
             let bad = root.join("does-not-exist").join("..").join("tmp");
-            assert!(resolve_temp_dir(&bad).is_err());
+            #[cfg(unix)]
+            {
+                // POSIX rejects traversing `..` through a non-existing directory.
+                assert!(resolve_temp_dir(&bad).is_err());
+            }
+            #[cfg(windows)]
+            {
+                // Win32 collapses `does-not-exist\..\tmp` lexically before opening the target.
+                assert_eq!(resolve_temp_dir(&bad).unwrap(), canonical_existing);
+            }
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn non_executable_store_helper_stages_verified_local_copy_and_preserves_identity() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            if std::process::Command::new("go")
+                .arg("version")
+                .output()
+                .is_err()
+            {
+                return;
+            }
+            let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/goalservice");
+            let root =
+                std::env::temp_dir().join(format!("gnr8-helper-noexec-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let store = Store::at(root.join("store"));
+            let identity = goextract_identity(fixture, Some(&store)).expect("build store helper");
+            assert!(identity.binary.starts_with(store.root()));
+            assert!(identity.store_dir.is_some());
+
+            // Simulate a `noexec` / Landlock execution denial on the Store binary (readable `0400`,
+            // non-executable so `execve` returns EACCES / PermissionDenied).
+            std::fs::set_permissions(&identity.binary, std::fs::Permissions::from_mode(0o400))
+                .unwrap();
+            let expected_hash = identity.binary_hash.clone();
+            let facts = run_goextract_with_identity(&identity, fixture, &[], &[])
+                .expect("PermissionDenied on Store helper must stage verified copy to local temp");
+            assert!(!facts.routes.is_empty());
+            assert_eq!(identity.binary_hash, expected_hash);
+
+            let _ =
+                std::fs::set_permissions(&identity.binary, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn compiler_failure_is_not_retried_while_store_output_failure_falls_back() {
+            if std::process::Command::new("go")
+                .arg("version")
+                .output()
+                .is_err()
+            {
+                return;
+            }
+            let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/goalservice");
+            let toolchain = go_toolchain("go", fixture).expect("probe go toolchain");
+            let root =
+                std::env::temp_dir().join(format!("gnr8-helper-fail-mode-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+
+            // 1. A genuine compiler/dependency failure (stderr does not reference the Store
+            //    staging file) must fail immediately after ONE build attempt with its exact stderr.
+            let count_file = root.join("calls.log");
+            let failing_go = root.join("fake-go-dep-fail.sh");
+            std::fs::write(
+                &failing_go,
+                format!(
+                    "#!/bin/sh\necho x >> '{}'\necho 'module lookup disabled by GOPROXY=off' >&2\nexit 1\n",
+                    count_file.display()
+                ),
+            )
+            .unwrap();
+            set_executable(&failing_go);
+            let store = Store::at(root.join("store-dep-fail"));
+            let err = goextract_binary(&failing_go.to_string_lossy(), &toolchain, Some(&store))
+                .err()
+                .expect("genuine build failure must return HelperExit");
+            assert!(
+                matches!(
+                    &err,
+                    CoreError::HelperExit { stderr, .. }
+                        if stderr.contains("module lookup disabled by GOPROXY=off")
+                ),
+                "expected HelperExit with original compiler diagnostic, got {err:?}"
+            );
+            let calls = std::fs::read_to_string(&count_file).unwrap();
+            assert_eq!(
+                calls.lines().count(),
+                1,
+                "genuine compiler failure must not be retried"
+            );
+
+            // 2. A staging-output write failure mentioning the Store `-o` path (e.g. ENOSPC) must
+            //    fall back to the local temp cache and succeed.
+            let store_full_root = root.join("store-full");
+            let enospc_go = root.join("fake-go-enospc.sh");
+            std::fs::write(
+                &enospc_go,
+                format!(
+                    "#!/bin/sh\nout=\"\"\nprev=\"\"\nfor arg in \"$@\"; do\n  if [ \"$prev\" = \"-o\" ]; then out=\"$arg\"; fi\n  prev=\"$arg\"\ndone\ncase \"$out\" in\n  '{}'/*) echo \"copying a.out to $out: no space left on device\" >&2; exit 1 ;;\nesac\nexec go \"$@\"\n",
+                    store_full_root.display()
+                ),
+            )
+            .unwrap();
+            set_executable(&enospc_go);
+            let store_full = Store::at(store_full_root);
+            let resolved =
+                goextract_binary(&enospc_go.to_string_lossy(), &toolchain, Some(&store_full))
+                    .expect("Store staging ENOSPC must fall back to local temp dir");
+            let temp_base = temp_goextract_base().expect("temp base");
+            assert!(
+                resolved.path.starts_with(&temp_base),
+                "expected fallback in {}, got {}",
+                temp_base.display(),
+                resolved.path.display()
+            );
 
             let _ = std::fs::remove_dir_all(&root);
         }
@@ -2864,6 +3240,23 @@ mod tests {
                     obstructed.binary.display()
                 );
                 let _ = std::fs::remove_dir(&id1.binary);
+
+                // 3b. A directory occupying `goextract.meta.json` in the Store prevents valid
+                //     metadata publication (`require_meta_write = true`) and must fall back cleanly
+                //     to the local temp dir.
+                let _ = std::fs::remove_file(&id1.binary);
+                let meta_path = leaf_dir.join(HELPER_BINARY_META_FILE);
+                let _ = std::fs::remove_file(&meta_path);
+                std::fs::create_dir(&meta_path).unwrap();
+                let obstructed_meta = goextract_identity(fixture, Some(&store))
+                    .expect("obstructed store metadata must fall back to local temp dir");
+                assert!(
+                    obstructed_meta.binary.starts_with(&temp_base),
+                    "expected fallback in temp dir {}, got {}",
+                    temp_base.display(),
+                    obstructed_meta.binary.display()
+                );
+                let _ = std::fs::remove_dir(&meta_path);
 
                 // 4. Read-only empty Store root falls back cleanly to local temp dir.
                 let ro_empty_root = root.join("ro-empty-store");
