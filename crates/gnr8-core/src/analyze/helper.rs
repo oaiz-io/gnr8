@@ -931,12 +931,13 @@ pub(crate) fn lexical_clean_path(path: &std::path::Path) -> PathBuf {
 enum PathLookup {
     Found(PathBuf),
     Missing,
-    RelativeEntryPrecedes,
+    AmbiguousEntryPrecedes,
 }
 
 #[cfg(unix)]
 fn find_executable_on_path(name: &str, path_env: &std::ffi::OsStr) -> PathLookup {
     use std::os::unix::fs::PermissionsExt;
+    use std::path::Component;
     if path_env.is_empty() {
         return PathLookup::Missing;
     }
@@ -945,22 +946,19 @@ fn find_executable_on_path(name: &str, path_env: &std::ffi::OsStr) -> PathLookup
             .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
     };
     for dir in std::env::split_paths(path_env) {
-        if dir.as_os_str().is_empty() || !dir.is_absolute() {
-            return PathLookup::RelativeEntryPrecedes;
+        if dir.as_os_str().is_empty()
+            || !dir.is_absolute()
+            || dir.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            // Relative, empty, or `..`-bearing `PATH` entries can diverge between lexical
+            // (`go` `exec.LookPath` / `filepath.Join`) and physical filesystem resolution, so
+            // refuse to accept any later match as authoritative.
+            return PathLookup::AmbiguousEntryPrecedes;
         }
-        // Match Go's `exec.LookPath` (`filepath.Join(dir, name)`), which lexically cleans `..`
-        // components (`missing/..` or `symlink/..`), and also check the uncleaned physical path
-        // when they differ so neither resolution can slip past verification.
         let cleaned = lexical_clean_path(&dir);
-        let cleaned_candidate = cleaned.join(name);
-        if is_exec_file(&cleaned_candidate) {
-            return PathLookup::Found(cleaned_candidate);
-        }
-        if cleaned != dir {
-            let physical_candidate = dir.join(name);
-            if is_exec_file(&physical_candidate) {
-                return PathLookup::Found(physical_candidate);
-            }
+        let candidate = cleaned.join(name);
+        if is_exec_file(&candidate) {
+            return PathLookup::Found(candidate);
         }
     }
     PathLookup::Missing
@@ -1005,16 +1003,33 @@ fn has_native_executable_magic(path: &std::path::Path) -> bool {
 
 #[cfg(unix)]
 fn is_trusted_system_compiler_root(path: &std::path::Path) -> bool {
-    [
+    if [
         "/usr/bin",
         "/usr/lib",
         "/usr/libexec",
         "/bin",
         "/Library/Developer",
-        "/Applications/Xcode.app",
     ]
     .iter()
     .any(|root| path.starts_with(root))
+    {
+        return true;
+    }
+    let mut comps = path.components();
+    matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (
+            Some(std::path::Component::RootDir),
+            Some(std::path::Component::Normal(apps)),
+            Some(std::path::Component::Normal(bundle)),
+        ) if apps == std::ffi::OsStr::new("Applications")
+            && bundle.to_str().is_some_and(|name| {
+                name.starts_with("Xcode")
+                    && std::path::Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+            })
+    )
 }
 
 #[cfg(unix)]
@@ -1071,29 +1086,84 @@ fn is_verified_system_cgo_tool(candidate: &std::path::Path) -> bool {
         && is_trusted_system_compiler_root(&real)
 }
 
-/// Whether default cgo compiler tools resolved on `PATH` cannot be verified as genuine system
-/// compilers (for example a `gcc` wrapper script or binary prepended to `PATH`, a relative `PATH`
-/// entry preceding the system compiler, or non-Unix platforms such as Windows where C compiler
-/// installation provenance cannot be established without OS ACL checks).
+#[cfg(unix)]
+fn compiler_resolved_subtools_decline_cache(
+    verified_cc: &std::path::Path,
+    path_env: &std::ffi::OsStr,
+) -> bool {
+    use std::os::unix::ffi::OsStringExt;
+    for prog in ["as", "ld", "cc1", "collect2"] {
+        let mut cmd = Command::new(verified_cc);
+        cmd.arg(format!("-print-prog-name={prog}"))
+            .env("PATH", path_env);
+        let Ok(output) = cmd.output() else {
+            return true;
+        };
+        if !output.status.success() {
+            return true;
+        }
+        let mut raw = output.stdout;
+        if raw.last() != Some(&b'\n') {
+            return true;
+        }
+        raw.pop();
+        let resolved_os = std::ffi::OsString::from_vec(raw);
+        if resolved_os == std::ffi::OsStr::new(prog) {
+            match find_executable_on_path(prog, path_env) {
+                PathLookup::Found(found) if !is_verified_system_cgo_tool(&found) => return true,
+                PathLookup::AmbiguousEntryPrecedes => return true,
+                PathLookup::Found(_) | PathLookup::Missing => {}
+            }
+        } else {
+            let resolved_path = lexical_clean_path(std::path::Path::new(&resolved_os));
+            if !is_verified_system_cgo_tool(&resolved_path) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether default cgo compiler tools and compiler-selected sub-tools (`as`, `ld`, `cc1`,
+/// `collect2`, target-prefixed assemblers/linkers, `nm`, `strip`, `ar`) resolved on `PATH` cannot
+/// be verified as genuine system binaries (for example a wrapper prepended to `PATH`, a relative,
+/// empty, or `..`-bearing `PATH` entry preceding the tool, or non-Unix platforms such as Windows
+/// where C compiler installation provenance cannot be established without OS ACL checks).
 #[cfg(unix)]
 fn cgo_tools_on_path_decline_cache(target_os: &str, path_env: Option<&std::ffi::OsStr>) -> bool {
     let Some(path_env) = path_env else {
         return true;
     };
     let cc = go_default_cc(target_os);
-    match find_executable_on_path(cc, path_env) {
-        PathLookup::Found(found) => {
-            if !is_verified_system_cgo_tool(&found) {
-                return true;
-            }
+    let verified_cc = match find_executable_on_path(cc, path_env) {
+        PathLookup::Found(found) if is_verified_system_cgo_tool(&found) => found,
+        PathLookup::Found(_) | PathLookup::AmbiguousEntryPrecedes | PathLookup::Missing => {
+            return true;
         }
-        PathLookup::RelativeEntryPrecedes | PathLookup::Missing => return true,
+    };
+    if compiler_resolved_subtools_decline_cache(&verified_cc, path_env) {
+        return true;
     }
-    for tool in [go_default_cxx(target_os), "gccgo"] {
-        if let PathLookup::Found(found) = find_executable_on_path(tool, path_env) {
-            if !is_verified_system_cgo_tool(&found) {
-                return true;
-            }
+    for tool in [
+        go_default_cxx(target_os),
+        "gccgo",
+        "as",
+        "ld",
+        "real-ld",
+        "collect-ld",
+        "ld.bfd",
+        "ld.gold",
+        "ld.lld",
+        "nm",
+        "gnm",
+        "strip",
+        "gstrip",
+        "ar",
+    ] {
+        match find_executable_on_path(tool, path_env) {
+            PathLookup::Found(found) if !is_verified_system_cgo_tool(&found) => return true,
+            PathLookup::AmbiguousEntryPrecedes => return true,
+            PathLookup::Found(_) | PathLookup::Missing => {}
         }
     }
     false
@@ -1287,7 +1357,7 @@ pub(crate) fn test_find_executable_on_path(name: &str) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
     match find_executable_on_path(name, &path_env) {
         PathLookup::Found(found) => Some(found),
-        PathLookup::Missing | PathLookup::RelativeEntryPrecedes => None,
+        PathLookup::Missing | PathLookup::AmbiguousEntryPrecedes => None,
     }
 }
 

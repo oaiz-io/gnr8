@@ -2238,10 +2238,7 @@ fn go_packages_driver_active_from(
                 return false;
             }
             std::env::split_paths(paths).any(|dir| {
-                if dir.as_os_str().is_empty() {
-                    return dir_has_gopackagesdriver(Path::new("."));
-                }
-                if !dir.is_absolute() {
+                if dir.as_os_str().is_empty() || !dir.is_absolute() {
                     return true;
                 }
                 // Match Go's `exec.LookPath` (`filepath.Join`), which lexically cleans `..`
@@ -17107,6 +17104,237 @@ func (s Server) create(c *gin.Context) {
                     .iter()
                     .any(|d| d.code == "source.load.failed"),
                 "uncleaned PATH reaching {cc_name} wrapper must bypass warm cache and observe #error"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_physical_parent_dir_before_wrapper_declines_stale_cache() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let Some((cc_name, real_cc)) = crate::analyze::helper::test_default_cc_for_host() else {
+            return;
+        };
+        let Some(real_cc_dir) = real_cc.parent() else {
+            return;
+        };
+        let (root, core, _) = make_stdlib_cgo_unused_replace_fixture("gnr8-go-phys-parent-cc");
+        let bin = root.join("bin");
+        // Create `a/b/c/hop -> /` so `a/b/c/hop/../<real_cc_dir>` physically resolves to
+        // `real_cc_dir` while Go's lexical `filepath.Clean` resolves to `a/b/c/<real_cc_dir>`
+        // (missing) and therefore falls through to the wrapper in `bin`.
+        let deep = root.join("a/b/c");
+        std::fs::create_dir_all(&deep).expect("mkdir deep");
+        let hop = deep.join("hop");
+        symlink("/", &hop).expect("symlink to root");
+        let stripped_cc_dir = real_cc_dir.strip_prefix("/").expect("absolute cc dir");
+        let diverging_entry = hop.join("..").join(stripped_cc_dir);
+        assert!(
+            diverging_entry.join(cc_name).is_file(),
+            "diverging entry must physically reach real {cc_name}"
+        );
+        assert!(
+            !crate::analyze::helper::lexical_clean_path(&diverging_entry)
+                .join(cc_name)
+                .is_file(),
+            "lexically cleaned diverging entry must NOT contain {cc_name}"
+        );
+
+        let src = GoGin::new().inputs(["."]).packages([".", "runtime/cgo"]);
+        let cx = Cx::new(core);
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("GOCACHE".to_string(), root.join("gc-base").into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let warm = src.load(&cx, None).expect("warm baseline");
+            assert_eq!(go_gin_cache_entries(&cx).len(), 1);
+            assert!(!warm
+                .diagnostics
+                .iter()
+                .any(|d| d.code.starts_with("source.load.")));
+        }
+
+        let wrapper = bin.join(cc_name);
+        std::fs::write(&wrapper, "#!/bin/sh\necho WRAPPER_HIT >&2\nexit 1\n")
+            .expect("write failing wrapper");
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod wrapper");
+
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        let trapped_path = std::env::join_paths(
+            [diverging_entry, bin]
+                .into_iter()
+                .chain(std::env::split_paths(&sys_path)),
+        )
+        .expect("join trapped PATH");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), trapped_path),
+                ("GOCACHE".to_string(), root.join("gc-1").into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let loaded = src.load(&cx, None).expect("load under diverging PATH");
+            assert!(
+                loaded
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "source.load.failed"),
+                "physical match with .. must not hide later failing {cc_name} wrapper"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_empty_path_entry_declines_stale_cache_for_gopackagesdriver() {
+        assert!(!super::go_packages_driver_active_from(
+            None,
+            Some(std::ffi::OsStr::new("")),
+        ));
+        assert!(super::go_packages_driver_active_from(
+            None,
+            Some(std::ffi::OsStr::new(":/usr/bin")),
+        ));
+        assert!(super::go_packages_driver_active_from(
+            None,
+            Some(std::ffi::OsStr::new("/usr/bin:")),
+        ));
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-empty-path-driver-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        std::fs::create_dir_all(root.join("app")).expect("mkdir app");
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let app = root.join("app");
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            app.join("app.go"),
+            "package app\n\ntype PingDTO struct { OK bool `json:\"ok\"` }\n",
+        )
+        .expect("write app.go");
+
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut leading_empty = std::ffi::OsString::from(":");
+        leading_empty.push(&sys_path);
+
+        let src = GoGin::new().inputs(["."]);
+        let cx = Cx::new(app);
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), leading_empty),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOPACKAGESDRIVER".to_string(), std::ffi::OsString::new()),
+            ]);
+            let loaded = src.load(&cx, None).expect("load with leading empty PATH");
+            assert!(loaded.schemas.iter().any(|s| s.name == "PingDTO"));
+            assert_eq!(
+                go_gin_cache_entries(&cx).len(),
+                0,
+                "empty entry in non-empty PATH must decline caching"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_path_assembler_wrapper_declines_stale_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let Some((cc_name, real_cc)) = crate::analyze::helper::test_default_cc_for_host() else {
+            return;
+        };
+        let as_out = std::process::Command::new(&real_cc)
+            .arg("-print-prog-name=as")
+            .output()
+            .expect("query compiler assembler");
+        if !as_out.status.success() {
+            return;
+        }
+        let as_path_str = String::from_utf8_lossy(&as_out.stdout).trim().to_string();
+        let Some(as_name) = std::path::Path::new(&as_path_str)
+            .file_name()
+            .map(std::ffi::OsStr::to_os_string)
+        else {
+            return;
+        };
+
+        let (root, core, _) = make_stdlib_cgo_unused_replace_fixture("gnr8-go-path-as-wrapper");
+        let bin = root.join("bin");
+        let src = GoGin::new().inputs(["."]).packages([".", "runtime/cgo"]);
+        let cx = Cx::new(core.clone());
+
+        // 1. Pre-warm cache under clean system PATH.
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("GOCACHE".to_string(), root.join("gc-base").into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let warm = src.load(&cx, None).expect("warm baseline");
+            assert_eq!(go_gin_cache_entries(&cx).len(), 1);
+            assert!(!warm
+                .diagnostics
+                .iter()
+                .any(|d| d.code.starts_with("source.load.")));
+        }
+
+        // 2. Prepend a failing assembler wrapper matching the compiler's resolved assembler name.
+        let fake_as = bin.join(&as_name);
+        std::fs::write(&fake_as, "#!/bin/sh\necho AS_WRAPPER_HIT >&2\nexit 1\n")
+            .expect("write fake as");
+        std::fs::set_permissions(&fake_as, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake as");
+
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        let wrapped_path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&sys_path)))
+                .expect("join PATH");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), wrapped_path),
+                ("GOCACHE".to_string(), root.join("gc-1").into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let loaded = src.load(&cx, None).expect("load under failing assembler");
+            if cc_name == "gcc" {
+                assert!(
+                    loaded
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "source.load.failed"),
+                    "failing {} on PATH must bypass warm cache and observe assembler error",
+                    as_name.to_string_lossy()
+                );
+            }
+            let _ = std::fs::remove_dir_all(core.join(".gnr8"));
+            let _ = src
+                .load(&cx, None)
+                .expect("uncached load under failing assembler");
+            assert_eq!(
+                go_gin_cache_entries(&cx).len(),
+                0,
+                "wrapped {} on PATH must decline caching",
+                as_name.to_string_lossy()
             );
         }
 
