@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gnr8/goextract/internal/diag"
 	"github.com/gnr8/goextract/internal/facts"
@@ -1076,8 +1077,8 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		parsedFileHashes: parsed,
 		preLoadModMeta: map[string]preLoadMetaSnap{
 			"cache/download/example.org/dep/@v/v1.0.0": {
-				modSum: sha256.Sum256(modBytes),
-				zipSum: sha256.Sum256(zipBytes),
+				modState: metaFileState{kind: metaFileRegular, sum: sha256.Sum256(modBytes)},
+				zipState: metaFileState{kind: metaFileRegular, sum: sha256.Sum256(zipBytes)},
 			},
 		},
 		mustExistFiles: map[string]bool{filepath.Clean(depFile): true},
@@ -1236,5 +1237,114 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 	)
 	if dOverlap == "" || dOverlap == dFilled {
 		t.Fatalf("overlapping GOMODCACHE parent subpackage must change digest: dFilled=%q dOverlap=%q", dFilled, dOverlap)
+	}
+}
+
+func TestComputeExternalDepsDigestRejectsTimestampPreservedIgnoredAndTestEdits(t *testing.T) {
+	root := t.TempDir()
+	goroot := filepath.Join(root, "goroot")
+	modcache := filepath.Join(root, "modcache")
+	depDir := filepath.Join(modcache, "example.org", "dep@v1.0.0")
+	dlDir := filepath.Join(modcache, "cache", "download", "example.org", "dep", "@v")
+	for _, d := range []string{filepath.Join(goroot, "src"), depDir, dlDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	depSrc := []byte("package dep\n\ntype V string\n")
+	ignoredSrc := []byte("//go:build ignore\n\npackage dep\n\nvar _ = undefinedSym\n")
+	testSrc := []byte("package dep\n")
+	depFile := filepath.Join(depDir, "dep.go")
+	ignoredFile := filepath.Join(depDir, "extra.go")
+	testFile := filepath.Join(depDir, "dep_test.go")
+	oldTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
+	for path, data := range map[string][]byte{
+		depFile:                            depSrc,
+		ignoredFile:                        ignoredSrc,
+		testFile:                           testSrc,
+		filepath.Join(dlDir, "v1.0.0.mod"): []byte("module example.org/dep\n"),
+	} {
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(depDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(dlDir, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	fakePkg := &packages.Package{
+		ID:           "example.org/dep",
+		Name:         "dep",
+		PkgPath:      "example.org/dep",
+		Dir:          depDir,
+		GoFiles:      []string{depFile},
+		IgnoredFiles: []string{ignoredFile},
+	}
+	integrity := &extDepsLoadIntegrity{
+		preLoadTime:      time.Now(),
+		parsedFileHashes: map[string][32]byte{filepath.Clean(depFile): sha256.Sum256(depSrc)},
+		mustExistFiles: map[string]bool{
+			filepath.Clean(depFile):     true,
+			filepath.Clean(ignoredFile): true,
+		},
+		knownListedByDir: map[string]map[string]bool{
+			filepath.Clean(depDir): {"dep.go": true, "extra.go": true},
+		},
+		results: []*load.Result{{Packages: []*packages.Package{fakePkg}}},
+	}
+
+	// Baseline with .mod-only (no .ziphash) must produce a valid non-empty digest.
+	base := computeExternalDepsDigest(
+		goroot, nil,
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		nil, nil, integrity,
+	)
+	if base == "" {
+		t.Fatal("expected non-empty baseline digest for valid package with ignored and test files")
+	}
+
+	// Subcase 1: convert build-excluded file into active broken source while preserving mtime.
+	if err := os.WriteFile(ignoredFile, []byte("package dep\n\nvar _ = undefinedSym\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ignoredFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if got := computeExternalDepsDigest(
+		goroot, nil,
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		nil, nil, integrity,
+	); got != "" {
+		t.Fatalf("timestamp-preserved ignored->active edit must decline caching, got %q", got)
+	}
+	if err := os.WriteFile(ignoredFile, ignoredSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(ignoredFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subcase 2: corrupt *_test.go package declaration while preserving mtime.
+	if err := os.WriteFile(testFile, []byte("package wrong\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(testFile, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if got := computeExternalDepsDigest(
+		goroot, nil,
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		nil, nil, integrity,
+	); got != "" {
+		t.Fatalf("timestamp-preserved test package mismatch must decline caching, got %q", got)
 	}
 }
