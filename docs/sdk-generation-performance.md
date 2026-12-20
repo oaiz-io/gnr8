@@ -156,14 +156,15 @@ Changes in this iteration:
    type-checks the input packages together with everything they import: a type defined in a sibling
    package reaches the extracted schemas. There is **no cache at all** when the module root sits
    above the project root, when a Go workspace (`go.work` / `GOWORK`), external `GOFLAGS`
-   (`-overlay`/`-modfile`/`-toolexec`/`-C`), active `GOPACKAGESDRIVER`, or production cgo/SWIG
-   (`import "C"`, `.swig`, `.swigcxx`) puts unbounded inputs in scope, when `go/packages` reports a
-   `source.load.*` failure, or when the module tree cannot be enumerated exactly (an unreadable
-   directory, a special file) — an input surface gnr8 cannot prove is one it will not key on. Every
-   stored entry also records the key it was computed under (and binds non-portable absolute
-   provenance to its canonical checkout root in the project-local cache only, never sharing it via
-   `Store`) and is discarded when that recording does not match the current run, so a restored or
-   moved cache directory can only make a run faster, never change its verdict.
+   (`-overlay`/`-modfile`/`-toolexec`/`-C`), active `GOPACKAGESDRIVER`, concurrent `GOENV` edits,
+   or cgo/SWIG in any non-`GOROOT` loaded package (main module, local replacement, or `GOMODCACHE`
+   dependency) puts unbounded inputs in scope, when `go/packages` reports a `source.load.*`
+   failure, or when the module tree cannot be enumerated exactly (an unreadable directory, a
+   special file) — an input surface gnr8 cannot prove is one it will not key on. Every stored
+   entry also records the key it was computed under (and binds non-portable absolute provenance to
+   its canonical checkout root, `GOROOT`, and `GOMODCACHE` in the project-local cache only, never
+   sharing it via `Store`) and is discarded when that recording does not match the current run, so
+   a restored or moved cache directory can only make a run faster, never change its verdict.
 
 2. Added a content-keyed artifact cache under `.gnr8/cache/artifacts/`.
 

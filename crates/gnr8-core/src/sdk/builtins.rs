@@ -444,8 +444,17 @@ impl SourceExec for GoGin {
             scope_surface.as_ref(),
         );
         let active_surface = cache_key.as_ref().and(scope_surface.as_ref());
+        let local_binding = active_surface.map(|surface| {
+            LocalProvenanceBinding::new(
+                &surface.canon_project_root,
+                extractor.goroot(),
+                extractor.gomodcache(),
+            )
+        });
         if let (Some(key), Some(surface)) = (cache_key.as_ref(), active_surface) {
-            if let Some(cached) = load_go_gin_cache(cx, &key.key, store, Some(surface)) {
+            if let Some(cached) =
+                load_go_gin_cache(cx, &key.key, store, Some(surface), local_binding.as_ref())
+            {
                 return Ok(cached);
             }
         }
@@ -457,28 +466,32 @@ impl SourceExec for GoGin {
             &self.route_package_patterns,
             &self.schema_package_patterns,
         )?;
-        if let (Some(key), Some(surface)) = (cache_key.as_ref(), active_surface) {
-            if let Some((resolved_closure, used_replacements)) = verify_go_gin_cache_bracket(
-                &resolved,
-                cx,
-                surface,
-                &key.rel_pattern_dirs,
-                pre_rep_digests.as_ref(),
-                &loaded.loaded_modules,
-                &loaded.loaded_package_dirs,
-                &loaded.loaded_package_paths,
-                &loaded.graph.diagnostics,
-                &self.route_package_patterns,
-                &self.schema_package_patterns,
-            ) {
-                save_go_gin_cache_with_replacements(
+        if loaded.env_bracket_valid {
+            if let (Some(key), Some(surface)) = (cache_key.as_ref(), active_surface) {
+                if let Some((resolved_closure, used_replacements)) = verify_go_gin_cache_bracket(
+                    &resolved,
                     cx,
-                    &key.key,
-                    store,
-                    resolved_closure,
-                    &used_replacements,
-                    &loaded.graph,
-                );
+                    surface,
+                    &key.rel_pattern_dirs,
+                    pre_rep_digests.as_ref(),
+                    &loaded.loaded_modules,
+                    &loaded.loaded_package_dirs,
+                    &loaded.loaded_package_paths,
+                    &loaded.graph.diagnostics,
+                    loaded.loaded_has_cgo,
+                    &self.route_package_patterns,
+                    &self.schema_package_patterns,
+                ) {
+                    save_go_gin_cache_with_replacements(
+                        cx,
+                        &key.key,
+                        store,
+                        resolved_closure,
+                        &used_replacements,
+                        local_binding.as_ref(),
+                        &loaded.graph,
+                    );
+                }
             }
         }
         Ok(loaded.graph)
@@ -496,7 +509,7 @@ fn single_input_cache_root(
 }
 
 /// The envelope schema version for a stored Go source-analysis graph.
-const GO_GIN_SOURCE_CACHE_VERSION: u32 = 5;
+const GO_GIN_SOURCE_CACHE_VERSION: u32 = 6;
 
 /// Relative path segments beneath `project_root` for project-local Go source cache entries.
 const GO_GIN_LOCAL_CACHE_SEGMENTS: [&str; 4] = [
@@ -517,6 +530,40 @@ struct RecordedReplacementDigest {
     digest: String,
 }
 
+/// Local machine environment bindings for a project-local Go source cache entry whose graph
+/// carries non-portable absolute provenance (stored only in `.gnr8/cache`, never in `Store`).
+///
+/// Captures `checkout_root`, `goroot`, and `gomodcache` (plus their canonical paths when present)
+/// so moving the checkout or switching `GOMODCACHE`/`GOROOT` never reuses stale absolute spans.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct LocalProvenanceBinding {
+    checkout_root: String,
+    goroot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canon_goroot: Option<String>,
+    gomodcache: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canon_gomodcache: Option<String>,
+}
+
+impl LocalProvenanceBinding {
+    fn new(canon_checkout_root: &Path, goroot: &str, gomodcache: &str) -> Self {
+        let canon_opt = |p: &str| {
+            (!p.is_empty())
+                .then(|| std::fs::canonicalize(p).ok())
+                .flatten()
+                .map(|c| c.to_string_lossy().into_owned())
+        };
+        Self {
+            checkout_root: canon_checkout_root.to_string_lossy().into_owned(),
+            goroot: goroot.to_string(),
+            canon_goroot: canon_opt(goroot),
+            gomodcache: gomodcache.to_string(),
+            canon_gomodcache: canon_opt(gomodcache),
+        }
+    }
+}
+
 /// One stored Go source-analysis result, with the key and resolved local replacement digests it was
 /// computed under.
 ///
@@ -528,11 +575,11 @@ struct GoGinSourceCacheEntry {
     key: String,
     resolved_closure: bool,
     used_replacements: Vec<RecordedReplacementDigest>,
-    /// Canonical checkout root binding for entries whose graph contains non-portable absolute
+    /// Local checkout/toolchain binding for entries whose graph contains non-portable absolute
     /// provenance (stored in project-local `.gnr8/cache` only, never in `Store`). `None` for
     /// checkout-independent entries.
     #[serde(default)]
-    local_checkout_root: Option<String>,
+    local_binding: Option<LocalProvenanceBinding>,
     graph: ApiGraph,
 }
 
@@ -544,7 +591,7 @@ struct GoGinSourceCacheRecord<'a> {
     resolved_closure: bool,
     used_replacements: &'a [RecordedReplacementDigest],
     #[serde(skip_serializing_if = "Option::is_none")]
-    local_checkout_root: Option<&'a str>,
+    local_binding: Option<&'a LocalProvenanceBinding>,
     graph: &'a ApiGraph,
 }
 
@@ -1000,10 +1047,12 @@ struct GoScopeWalk {
     canon_scope: PathBuf,
     vendor_dir_present: bool,
     files: Vec<PathBuf>,
-    /// Scope-relative forward-slash paths of every non-root real directory walked under `scope`,
-    /// sorted. Hashing directory structure catches empty directories that shadow packages in
-    /// overlapping replacements or satisfy explicit directory patterns.
-    rel_dirs: Vec<String>,
+    /// Scope-relative component sequences of every non-root real directory walked under `scope`,
+    /// sorted. Preserving native component boundaries prevents Unix directory names containing
+    /// literal backslashes (e.g. `a\sub`) from colliding with nested paths (`a/sub`), while
+    /// hashing directory structure catches empty directories that shadow packages in overlapping
+    /// replacements or satisfy explicit directory patterns.
+    rel_dirs: Vec<Vec<String>>,
     /// Symlinked directories encountered under `scope` that were not descended into:
     /// `(link_path, raw_target, canon_target)`.
     unwalked_symlink_dirs: Vec<(PathBuf, PathBuf, PathBuf)>,
@@ -1153,13 +1202,24 @@ fn go_gin_cache_scope_walk(scope: &Path) -> Option<GoScopeWalk> {
 /// UTF-8, a cyclic or unreadable symlink, a symlink beneath `<scope>/vendor`, or an entry that is
 /// neither file, directory, nor symlink. Dangling symlinks outside `<scope>/vendor` are recorded
 /// with their raw link target so they do not disable caching while any target creation invalidates.
+fn relative_normal_components(rel: &Path) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return None;
+        };
+        out.push(seg.to_str()?.to_string());
+    }
+    Some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_go_module_dir(
     dir: &Path,
     scope_root: &Path,
     canon_scope: &Path,
     files: &mut Vec<PathBuf>,
-    rel_dirs: &mut Vec<String>,
+    rel_dirs: &mut Vec<Vec<String>>,
     unwalked_symlink_dirs: &mut Vec<(PathBuf, PathBuf, PathBuf)>,
     dangling_symlinks: &mut Vec<(PathBuf, PathBuf)>,
     visited_dirs: &mut Vec<PathBuf>,
@@ -1168,7 +1228,7 @@ fn read_go_module_dir(
     record_visited_dir_forms(dir, scope_root, canon_scope, visited_dirs);
     if let Ok(rel) = dir.strip_prefix(scope_root) {
         if !rel.as_os_str().is_empty() {
-            rel_dirs.push(rel.to_string_lossy().replace('\\', "/"));
+            rel_dirs.push(relative_normal_components(rel)?);
         }
     }
     for entry in std::fs::read_dir(dir).ok()? {
@@ -1323,25 +1383,91 @@ fn read_go_ident<'a>(text: &'a str, pos: &mut usize) -> Option<&'a str> {
     Some(ident)
 }
 
-fn read_go_import_path<'a>(text: &'a str, pos: &mut usize) -> Option<&'a str> {
+fn decode_go_hex_digits(bytes: &[u8], pos: &mut usize, count: usize) -> Option<u32> {
+    let slice = bytes.get(*pos..*pos + count)?;
+    let mut val = 0u32;
+    for &b in slice {
+        let digit = match b {
+            b'0'..=b'9' => u32::from(b - b'0'),
+            b'a'..=b'f' => u32::from(b - b'a') + 10,
+            b'A'..=b'F' => u32::from(b - b'A') + 10,
+            _ => return None,
+        };
+        val = (val << 4) | digit;
+    }
+    *pos += count;
+    Some(val)
+}
+
+fn decode_go_interpreted_escape(bytes: &[u8], pos: &mut usize, out: &mut Vec<u8>) -> Option<()> {
+    let esc = *bytes.get(*pos)?;
+    *pos += 1;
+    match esc {
+        b'a' => out.push(0x07),
+        b'b' => out.push(0x08),
+        b'f' => out.push(0x0C),
+        b'n' => out.push(b'\n'),
+        b'r' => out.push(b'\r'),
+        b't' => out.push(b'\t'),
+        b'v' => out.push(0x0B),
+        b'\\' => out.push(b'\\'),
+        b'"' => out.push(b'"'),
+        b'x' => {
+            let val = decode_go_hex_digits(bytes, pos, 2)?;
+            out.push(u8::try_from(val).ok()?);
+        }
+        b'0'..=b'7' => {
+            let d1 = u16::from(esc - b'0');
+            let b2 = *bytes.get(*pos)?;
+            let b3 = *bytes.get(*pos + 1)?;
+            if !matches!(b2, b'0'..=b'7') || !matches!(b3, b'0'..=b'7') {
+                return None;
+            }
+            *pos += 2;
+            let val = (d1 << 6) | (u16::from(b2 - b'0') << 3) | u16::from(b3 - b'0');
+            out.push(u8::try_from(val).ok()?);
+        }
+        b'u' | b'U' => {
+            let digits = if esc == b'u' { 4 } else { 8 };
+            let ch = char::from_u32(decode_go_hex_digits(bytes, pos, digits)?)?;
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+fn read_go_import_path<'a>(text: &'a str, pos: &mut usize) -> Option<std::borrow::Cow<'a, str>> {
     let b = text.as_bytes();
     let quote = *b.get(*pos)?;
     if quote == b'"' {
         *pos += 1;
         let start = *pos;
+        let mut decoded: Option<Vec<u8>> = None;
         while *pos < b.len() {
             match b[*pos] {
                 b'"' => {
-                    let inner = &text[start..*pos];
+                    let end = *pos;
                     *pos += 1;
-                    return Some(inner);
+                    return match decoded {
+                        None => Some(std::borrow::Cow::Borrowed(&text[start..end])),
+                        Some(buf) => String::from_utf8(buf).ok().map(std::borrow::Cow::Owned),
+                    };
                 }
-                // Fail closed on escapes or newlines inside import strings so an escaped
-                // `"embed"`/`"C"` import can never bypass full-file hashing.
-                b'\n' | b'\\' => return None,
+                b'\n' => return None,
+                b'\\' => {
+                    let buf = decoded.get_or_insert_with(|| b[start..*pos].to_vec());
+                    *pos += 1;
+                    decode_go_interpreted_escape(b, pos, buf)?;
+                }
                 _ => {
                     let ch = text.get(*pos..)?.chars().next()?;
-                    *pos += ch.len_utf8();
+                    let len = ch.len_utf8();
+                    if let Some(buf) = decoded.as_mut() {
+                        buf.extend_from_slice(&b[*pos..*pos + len]);
+                    }
+                    *pos += len;
                 }
             }
         }
@@ -1349,16 +1475,19 @@ fn read_go_import_path<'a>(text: &'a str, pos: &mut usize) -> Option<&'a str> {
     } else if quote == b'`' {
         *pos += 1;
         let start = *pos;
+        let mut saw_cr = false;
         while *pos < b.len() {
             if b[*pos] == b'`' {
                 let inner = &text[start..*pos];
                 *pos += 1;
-                return Some(inner);
+                return if saw_cr {
+                    Some(std::borrow::Cow::Owned(inner.replace('\r', "")))
+                } else {
+                    Some(std::borrow::Cow::Borrowed(inner))
+                };
             }
-            // Go strips `\r` from raw string literals, so `` `em\rbed` `` and `` `C\r` ``
-            // normalize to `"embed"`/`"C"`. Fail closed and hash the full file.
             if b[*pos] == b'\r' {
-                return None;
+                saw_cr = true;
             }
             *pos += 1;
         }
@@ -1436,114 +1565,149 @@ fn is_valid_go_import_path(path: &str) -> bool {
         })
 }
 
-fn read_go_import_spec(text: &str, pos: &mut usize, reject_embed: bool) -> Option<()> {
+/// Classification of a Go source file's leading `package` + `import` header.
+///
+/// One deterministic parser derived strictly from Go's lexical grammar (never inspecting comment
+/// bodies): decodes standard Go string escapes in `import` specs so both `*_test.go` header
+/// narrowing and non-test cgo detection share the exact same import classification.
+enum GoHeaderClass<'a> {
+    Valid {
+        prefix: &'a [u8],
+        imports_cgo: bool,
+        imports_embed: bool,
+    },
+    Malformed,
+}
+
+fn read_go_import_spec(text: &str, pos: &mut usize) -> Option<(bool, bool)> {
     let b = text.as_bytes();
     let first = *b.get(*pos)?;
     let import_path = if first == b'"' || first == b'`' {
         read_go_import_path(text, pos)?
+    } else if first == b'.' {
+        *pos += 1;
+        // `.` does not trigger Go's automatic semicolon insertion on newline.
+        skip_go_ws_comments(text, pos)?;
+        read_go_import_path(text, pos)?
     } else {
-        if first == b'.' {
-            *pos += 1;
-        } else {
-            let alias = read_go_ident(text, pos)?;
-            if is_go_keyword(alias) {
-                return None;
-            }
+        let alias = read_go_ident(text, pos)?;
+        if is_go_keyword(alias) {
+            return None;
         }
         if skip_go_ws_comments(text, pos)? {
             return None;
         }
         read_go_import_path(text, pos)?
     };
-    if !is_valid_go_import_path(import_path) {
+    if !is_valid_go_import_path(&import_path) {
         return None;
     }
-    // `import "embed"` makes `go/build` scan the rest of a `*_test.go` file for `//go:embed`
-    // directives, and `import "C"` activates cgo scanning (which can also `#include` other files);
-    // fail closed whenever either is disallowed.
-    if import_path == "C" || (reject_embed && import_path == "embed") {
-        return None;
-    }
-    Some(())
+    Some((import_path == "C", import_path == "embed"))
 }
 
-/// Extract the header prefix of a Go source file up to the first non-import top-level declaration
-/// (`func`/`type`/`var`/`const`).
-///
-/// Fail-closed: returns `None` on any invalid UTF-8, NUL byte, unterminated comment/string, missing
-/// or malformed `package`/`import` clause (including Go keywords or invalid/empty import paths),
-/// missing statement separator, `"C"` import (or `"embed"` when `reject_embed` is true),
-/// escaped/CR import literal, or unexpected token.
-fn go_file_header_prefix(bytes: &[u8], reject_embed: bool) -> Option<&[u8]> {
-    if bytes.contains(&0) {
-        return None;
+fn skip_go_ws_and_semicolons(text: &str, pos: &mut usize) -> Option<bool> {
+    let mut saw_sep = skip_go_ws_comments(text, pos)?;
+    while text.as_bytes().get(*pos) == Some(&b';') {
+        saw_sep = true;
+        *pos += 1;
+        saw_sep |= skip_go_ws_comments(text, pos)?;
     }
-    let text = std::str::from_utf8(bytes).ok()?;
+    Some(saw_sep)
+}
+
+fn read_go_import_decl(text: &str, pos: &mut usize) -> Option<(bool, bool)> {
+    // `import` does not trigger automatic semicolon insertion on newline.
+    skip_go_ws_comments(text, pos)?;
+    if text.as_bytes().get(*pos) != Some(&b'(') {
+        return read_go_import_spec(text, pos);
+    }
+    *pos += 1;
+    let mut first_in_group = true;
+    let mut imports_cgo = false;
+    let mut imports_embed = false;
+    loop {
+        let group_sep = skip_go_ws_and_semicolons(text, pos)?;
+        if text.as_bytes().get(*pos) == Some(&b')') {
+            *pos += 1;
+            return Some((imports_cgo, imports_embed));
+        }
+        if !first_in_group && !group_sep {
+            return None;
+        }
+        let (cgo, embed) = read_go_import_spec(text, pos)?;
+        imports_cgo |= cgo;
+        imports_embed |= embed;
+        first_in_group = false;
+    }
+}
+
+/// Classify the header prefix of a Go source file up to the first non-import top-level declaration
+/// (`func`/`type`/`var`/`const`), tracking whether any decoded `import` path is `"C"` or `"embed"`.
+///
+/// Returns [`GoHeaderClass::Malformed`] on invalid UTF-8, NUL bytes, unterminated comments or
+/// strings, missing or malformed `package`/`import` clauses (including Go keywords, invalid escape
+/// sequences, or invalid/empty import paths), missing statement separators, or unexpected tokens.
+fn classify_go_file_header(bytes: &[u8]) -> GoHeaderClass<'_> {
+    if bytes.contains(&0) {
+        return GoHeaderClass::Malformed;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return GoHeaderClass::Malformed;
+    };
     let mut pos = if text.starts_with('\u{FEFF}') {
         '\u{FEFF}'.len_utf8()
     } else {
         0
     };
 
-    // 1. `package <ident>`
-    skip_go_ws_comments(text, &mut pos)?;
-    if read_go_ident(text, &mut pos)? != "package" {
-        return None;
+    // 1. `package <ident>` (`package` does not trigger automatic semicolon insertion on newline).
+    if skip_go_ws_comments(text, &mut pos).is_none()
+        || read_go_ident(text, &mut pos) != Some("package")
+        || skip_go_ws_comments(text, &mut pos).is_none()
+    {
+        return GoHeaderClass::Malformed;
     }
-    if skip_go_ws_comments(text, &mut pos)? {
-        return None;
-    }
-    let pkg_name = read_go_ident(text, &mut pos)?;
+    let Some(pkg_name) = read_go_ident(text, &mut pos) else {
+        return GoHeaderClass::Malformed;
+    };
     if pkg_name == "_" || is_go_keyword(pkg_name) {
-        return None;
+        return GoHeaderClass::Malformed;
     }
 
     // 2. Zero or more `import` declarations, then first non-import top-level keyword.
+    let mut imports_cgo = false;
+    let mut imports_embed = false;
     loop {
-        let mut saw_sep = skip_go_ws_comments(text, &mut pos)?;
-        while text.as_bytes().get(pos) == Some(&b';') {
-            saw_sep = true;
-            pos += 1;
-            saw_sep |= skip_go_ws_comments(text, &mut pos)?;
-        }
+        let Some(saw_sep) = skip_go_ws_and_semicolons(text, &mut pos) else {
+            return GoHeaderClass::Malformed;
+        };
         if pos >= text.len() {
-            return Some(bytes);
+            return GoHeaderClass::Valid {
+                prefix: bytes,
+                imports_cgo,
+                imports_embed,
+            };
         }
         if !saw_sep {
-            return None;
+            return GoHeaderClass::Malformed;
         }
         let decl_start = pos;
-        match read_go_ident(text, &mut pos)? {
-            "import" => {
-                if skip_go_ws_comments(text, &mut pos)? {
-                    return None;
-                }
-                if text.as_bytes().get(pos) == Some(&b'(') {
-                    pos += 1;
-                    let mut first_in_group = true;
-                    loop {
-                        let mut group_sep = skip_go_ws_comments(text, &mut pos)?;
-                        while text.as_bytes().get(pos) == Some(&b';') {
-                            group_sep = true;
-                            pos += 1;
-                            group_sep |= skip_go_ws_comments(text, &mut pos)?;
-                        }
-                        if text.as_bytes().get(pos) == Some(&b')') {
-                            pos += 1;
-                            break;
-                        }
-                        if !first_in_group && !group_sep {
-                            return None;
-                        }
-                        read_go_import_spec(text, &mut pos, reject_embed)?;
-                        first_in_group = false;
-                    }
-                } else {
-                    read_go_import_spec(text, &mut pos, reject_embed)?;
-                }
+        match read_go_ident(text, &mut pos) {
+            Some("import") => {
+                let Some((cgo, embed)) = read_go_import_decl(text, &mut pos) else {
+                    return GoHeaderClass::Malformed;
+                };
+                imports_cgo |= cgo;
+                imports_embed |= embed;
             }
-            "func" | "type" | "var" | "const" => return Some(&bytes[..decl_start]),
-            _ => return None,
+            Some("func" | "type" | "var" | "const") => {
+                return GoHeaderClass::Valid {
+                    prefix: &bytes[..decl_start],
+                    imports_cgo,
+                    imports_embed,
+                };
+            }
+            _ => return GoHeaderClass::Malformed,
         }
     }
 }
@@ -1551,8 +1715,18 @@ fn go_file_header_prefix(bytes: &[u8], reject_embed: bool) -> Option<&[u8]> {
 /// Extract the header prefix of a `*_test.go` file that `go/build` reads even when `Tests: false`
 /// (build tags, comments, `package <ident>`, and all leading `import` declarations up to the first
 /// non-import top-level declaration `func`/`type`/`var`/`const`).
+///
+/// Fails closed (`None` => full-file hash) whenever the header is malformed or imports `"C"` or
+/// `"embed"` (which cause `go/build` to scan the file body for cgo preambles or `//go:embed`).
 fn go_test_file_header_prefix(bytes: &[u8]) -> Option<&[u8]> {
-    go_file_header_prefix(bytes, true)
+    match classify_go_file_header(bytes) {
+        GoHeaderClass::Valid {
+            prefix,
+            imports_cgo: false,
+            imports_embed: false,
+        } => Some(prefix),
+        GoHeaderClass::Valid { .. } | GoHeaderClass::Malformed => None,
+    }
 }
 
 fn is_go_test_file(path: &Path) -> bool {
@@ -1567,44 +1741,6 @@ fn is_go_source_file(path: &Path) -> bool {
         .is_some_and(|name| {
             name.rsplit_once('.').is_some_and(|(_, ext)| ext == "go") && !name.ends_with("_test.go")
         })
-}
-
-fn raw_string_literal_decodes_to_c(text: &str) -> bool {
-    let mut rest = text;
-    while let Some(open) = rest.find('`') {
-        rest = &rest[open + 1..];
-        let Some(close) = rest.find('`') else {
-            return rest.contains('C');
-        };
-        let inner = &rest[..close];
-        if inner.bytes().filter(|&b| b != b'\r').eq(*b"C") {
-            return true;
-        }
-        rest = &rest[close + 1..];
-    }
-    false
-}
-
-/// Whether a non-test `.go` file whose header failed fail-closed parsing could still contain an
-/// `import "C"` literal.
-///
-/// Valid pure-Go source files without `import "C"` are already cleared by `go_file_header_prefix`;
-/// this secondary check prevents template/fixture `.go` files (such as `testdata/tmpl.go` starting
-/// with `package {{.Name}}`) from falsely flagging cgo while failing closed on NUL/non-UTF-8 bytes
-/// or any Go string literal spelling that can decode to `"C"`.
-fn bytes_may_contain_cgo_import(bytes: &[u8]) -> bool {
-    if bytes.contains(&0) {
-        return true;
-    }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return true;
-    };
-    text.contains("\"C\"")
-        || text.contains("\\103")
-        || text.contains("\\x43")
-        || text.contains("\\u0043")
-        || text.contains("\\U00000043")
-        || raw_string_literal_decodes_to_c(text)
 }
 
 /// Whether a file name is a SWIG interface that `cmd/go` preprocesses directly (like cgo).
@@ -1639,6 +1775,46 @@ struct GoScopeHash {
     has_cgo: bool,
 }
 
+fn update_len_prefixed_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    hasher.update(&len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn update_str_components(hasher: &mut blake3::Hasher, components: &[String]) {
+    let count = u64::try_from(components.len()).unwrap_or(u64::MAX);
+    hasher.update(&count.to_le_bytes());
+    for seg in components {
+        update_len_prefixed_bytes(hasher, seg.as_bytes());
+    }
+}
+
+fn update_rel_path_components(hasher: &mut blake3::Hasher, rel: &Path) {
+    let segs: Vec<&[u8]> = rel
+        .components()
+        .map(|comp| {
+            comp.as_os_str()
+                .to_str()
+                .map_or_else(|| comp.as_os_str().as_encoded_bytes(), str::as_bytes)
+        })
+        .collect();
+    let count = u64::try_from(segs.len()).unwrap_or(u64::MAX);
+    hasher.update(&count.to_le_bytes());
+    for seg in segs {
+        update_len_prefixed_bytes(hasher, seg);
+    }
+}
+
+fn update_relativized_link_path(hasher: &mut blake3::Hasher, root: &Path, path: &Path) {
+    if let Ok(rel) = path.strip_prefix(root) {
+        hasher.update(b"rel\0");
+        update_rel_path_components(hasher, rel);
+    } else {
+        hasher.update(b"abs\0");
+        update_len_prefixed_bytes(hasher, path.as_os_str().as_encoded_bytes());
+    }
+}
+
 fn update_relativized_canonical_target(
     hasher: &mut blake3::Hasher,
     canon_project_root: &Path,
@@ -1647,13 +1823,13 @@ fn update_relativized_canonical_target(
 ) {
     if let Ok(rel) = canon_target.strip_prefix(canon_project_root) {
         hasher.update(b"proj\0");
-        hasher.update(rel.to_string_lossy().replace('\\', "/").as_bytes());
+        update_rel_path_components(hasher, rel);
     } else if let Ok(rel) = canon_target.strip_prefix(canon_scope) {
         hasher.update(b"scope\0");
-        hasher.update(rel.to_string_lossy().replace('\\', "/").as_bytes());
+        update_rel_path_components(hasher, rel);
     } else {
         hasher.update(b"abs\0");
-        hasher.update(canon_target.to_string_lossy().as_bytes());
+        update_len_prefixed_bytes(hasher, canon_target.as_os_str().as_encoded_bytes());
     }
     hasher.update(b"\0");
 }
@@ -1688,8 +1864,13 @@ fn hash_go_scope_walk(
         }
         let file_has_cgo = is_go_swig_file(path)
             || (is_go_source_file(path)
-                && go_file_header_prefix(&bytes, false).is_none()
-                && bytes_may_contain_cgo_import(&bytes));
+                && matches!(
+                    classify_go_file_header(&bytes),
+                    GoHeaderClass::Valid {
+                        imports_cgo: true,
+                        ..
+                    }
+                ));
         Ok((digest_full_go_bytes(&bytes), false, file_has_cgo))
     })
     .ok()?;
@@ -1720,21 +1901,18 @@ fn hash_go_scope_walk(
     let files_digest = hash_file_digests(&sorted, &digests, root);
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"go-scope-walk-v5\0");
+    hasher.update(b"go-scope-walk-v6\0");
     hasher.update(files_digest.as_bytes());
     hasher.update(b"\0vendor\0");
     hasher.update(&[u8::from(walk.vendor_dir_present)]);
     hasher.update(b"\0dirs\0");
     for rel_dir in &walk.rel_dirs {
-        hasher.update(rel_dir.as_bytes());
-        hasher.update(b"\0");
+        update_str_components(&mut hasher, rel_dir);
     }
     hasher.update(b"\0unwalked-symlink-dirs\0");
     for (link_path, raw_target, canon_target) in &walk.unwalked_symlink_dirs {
-        hasher.update(project_relative_key_path(root, link_path).as_bytes());
-        hasher.update(b"\0");
-        hasher.update(raw_target.to_string_lossy().as_bytes());
-        hasher.update(b"\0");
+        update_relativized_link_path(&mut hasher, root, link_path);
+        update_len_prefixed_bytes(&mut hasher, raw_target.as_os_str().as_encoded_bytes());
         update_relativized_canonical_target(
             &mut hasher,
             canon_project_root,
@@ -1744,10 +1922,8 @@ fn hash_go_scope_walk(
     }
     hasher.update(b"\0dangling-symlinks\0");
     for (link_path, raw_target) in &walk.dangling_symlinks {
-        hasher.update(project_relative_key_path(root, link_path).as_bytes());
-        hasher.update(b"\0");
-        hasher.update(raw_target.to_string_lossy().as_bytes());
-        hasher.update(b"\0");
+        update_relativized_link_path(&mut hasher, root, link_path);
+        update_len_prefixed_bytes(&mut hasher, raw_target.as_os_str().as_encoded_bytes());
     }
     Some(GoScopeHash {
         digest: hasher.finalize().to_hex().to_string(),
@@ -2355,6 +2531,7 @@ fn verify_go_gin_cache_bracket(
     loaded_package_dirs: &[String],
     loaded_package_paths: &[String],
     loaded_diagnostics: &[crate::graph::Diagnostic],
+    loaded_has_cgo: bool,
     route_package_patterns: &[String],
     schema_package_patterns: &[String],
 ) -> Option<(bool, Vec<RecordedReplacementDigest>)> {
@@ -2365,10 +2542,11 @@ fn verify_go_gin_cache_bracket(
     {
         return None;
     }
-    // Decline caching whenever `go/packages` reported any loader failure (`source.load.*`) or
-    // failed to resolve a module closure: transient missing dependencies in `GOMODCACHE`, offline
-    // failures, or broken loads must never stick in cache.
-    if loaded_modules.is_empty()
+    // Decline caching whenever any non-GOROOT package in the loaded dependency closure invokes
+    // cgo/SWIG (including versioned GOMODCACHE dependencies, which can `#include` via CGO_CFLAGS),
+    // or whenever `go/packages` reported any loader failure (`source.load.*`) or empty closure.
+    if loaded_has_cgo
+        || loaded_modules.is_empty()
         || loaded_diagnostics
             .iter()
             .any(|diag| diag.code.starts_with("source.load."))
@@ -2708,6 +2886,7 @@ fn graph_is_store_portable(
     graph: &ApiGraph,
     project_root: &Path,
     canon_project_root: Option<&Path>,
+    local_binding: Option<&LocalProvenanceBinding>,
 ) -> bool {
     let portable_ref = |r: &crate::graph::SchemaRef| {
         r.provenance
@@ -2753,6 +2932,16 @@ fn graph_is_store_portable(
             || canon_str
                 .as_deref()
                 .is_some_and(|c| !c.is_empty() && diag.message.contains(c))
+            || local_binding.is_some_and(|b| {
+                (!b.goroot.is_empty() && diag.message.contains(&b.goroot))
+                    || b.canon_goroot
+                        .as_deref()
+                        .is_some_and(|g| !g.is_empty() && diag.message.contains(g))
+                    || (!b.gomodcache.is_empty() && diag.message.contains(&b.gomodcache))
+                    || b.canon_gomodcache
+                        .as_deref()
+                        .is_some_and(|m| !m.is_empty() && diag.message.contains(m))
+            })
         {
             return false;
         }
@@ -2779,6 +2968,7 @@ fn load_go_gin_cache(
     key: &str,
     store: Option<&Store>,
     surface: Option<&GoScopeSurface>,
+    local_binding: Option<&LocalProvenanceBinding>,
 ) -> Option<ApiGraph> {
     let file_name = go_gin_cache_file_name(key);
     if let Some(bytes) = crate::store::read_bounded_under(
@@ -2787,7 +2977,7 @@ fn load_go_gin_cache(
         &file_name,
         MAX_GO_GIN_SOURCE_CACHE_BYTES,
     ) {
-        match decode_go_gin_cache(&bytes, key, surface, &cx.project_root, false) {
+        match decode_go_gin_cache(&bytes, key, surface, &cx.project_root, local_binding, false) {
             CacheDecodeOutcome::Hit(graph) => return Some(*graph),
             CacheDecodeOutcome::ReplacementMismatch => {}
             CacheDecodeOutcome::Invalid => {
@@ -2801,7 +2991,7 @@ fn load_go_gin_cache(
     }
     let store = store?;
     let bytes = store.read_bounded(Namespace::GoGinSource, key, MAX_GO_GIN_SOURCE_CACHE_BYTES)?;
-    match decode_go_gin_cache(&bytes, key, surface, &cx.project_root, true) {
+    match decode_go_gin_cache(&bytes, key, surface, &cx.project_root, local_binding, true) {
         CacheDecodeOutcome::Hit(graph) => {
             write_go_gin_cache_file(cx, key, &bytes);
             Some(*graph)
@@ -2815,13 +3005,14 @@ fn load_go_gin_cache(
 }
 
 /// The graph an entry holds, if the entry proves it answers `key` under a schema this gnr8 reads,
-/// respects checkout-root binding for non-portable provenance, and every local replacement module
-/// it depends on still matches on disk.
+/// respects local checkout/toolchain binding for non-portable provenance, and every local
+/// replacement module it depends on still matches on disk.
 fn decode_go_gin_cache(
     bytes: &[u8],
     key: &str,
     surface: Option<&GoScopeSurface>,
     project_root: &Path,
+    local_binding: Option<&LocalProvenanceBinding>,
     require_portable: bool,
 ) -> CacheDecodeOutcome {
     let Ok(entry) = serde_json::from_slice::<GoGinSourceCacheEntry>(bytes) else {
@@ -2838,14 +3029,13 @@ fn decode_go_gin_cache(
     let canon_root = surface
         .map(|s| s.canon_project_root.as_path())
         .or(canon_root_owned.as_deref());
-    let portable = graph_is_store_portable(&entry.graph, project_root, canon_root);
+    let portable = graph_is_store_portable(&entry.graph, project_root, canon_root, local_binding);
     if require_portable {
-        if entry.local_checkout_root.is_some() || !portable {
+        if entry.local_binding.is_some() || !portable {
             return CacheDecodeOutcome::ReplacementMismatch;
         }
-    } else if let Some(recorded_root) = entry.local_checkout_root.as_deref() {
-        let current_root = canon_root.map(|p| p.to_string_lossy());
-        if current_root.as_deref() != Some(recorded_root) {
+    } else if let Some(recorded_binding) = entry.local_binding.as_ref() {
+        if local_binding != Some(recorded_binding) {
             return CacheDecodeOutcome::ReplacementMismatch;
         }
     } else if !portable {
@@ -2863,7 +3053,7 @@ fn decode_go_gin_cache(
 
 #[cfg(test)]
 fn save_go_gin_cache(cx: &Cx, key: &str, store: Option<&Store>, graph: &ApiGraph) {
-    save_go_gin_cache_with_replacements(cx, key, store, true, &[], graph);
+    save_go_gin_cache_with_replacements(cx, key, store, true, &[], None, graph);
 }
 
 fn save_go_gin_cache_with_replacements(
@@ -2872,24 +3062,30 @@ fn save_go_gin_cache_with_replacements(
     store: Option<&Store>,
     resolved_closure: bool,
     used_replacements: &[RecordedReplacementDigest],
+    local_binding: Option<&LocalProvenanceBinding>,
     graph: &ApiGraph,
 ) {
     let canon_project_root = std::fs::canonicalize(&cx.project_root).ok();
-    let portable = graph_is_store_portable(graph, &cx.project_root, canon_project_root.as_deref());
-    let local_checkout_root_owned = if portable {
+    let portable = graph_is_store_portable(
+        graph,
+        &cx.project_root,
+        canon_project_root.as_deref(),
+        local_binding,
+    );
+    let recorded_binding = if portable {
         None
     } else {
-        let Some(canon_root) = canon_project_root.as_ref() else {
+        let Some(binding) = local_binding else {
             return;
         };
-        Some(canon_root.to_string_lossy().into_owned())
+        Some(binding)
     };
     let record = GoGinSourceCacheRecord {
         version: GO_GIN_SOURCE_CACHE_VERSION,
         key,
         resolved_closure,
         used_replacements,
-        local_checkout_root: local_checkout_root_owned.as_deref(),
+        local_binding: recorded_binding,
         graph,
     };
     let Ok(bytes) = serde_json::to_vec(&record) else {
@@ -7771,7 +7967,7 @@ mod tests {
             key: after_editing_manifest.clone().expect("manifest key"),
             resolved_closure: summary.resolved_closure,
             used_replacements: summary.used_replacements,
-            local_checkout_root: None,
+            local_binding: None,
             graph: ApiGraph::default(),
         };
         assert!(super::verify_replacement_digests(
@@ -7880,7 +8076,7 @@ mod tests {
         let foreign = go_gin_cache_path(&cx, &"b".repeat(64));
         std::fs::copy(&foreign, &path).expect("plant a foreign entry under this key");
 
-        let loaded = load_go_gin_cache(&cx, &key, None, None);
+        let loaded = load_go_gin_cache(&cx, &key, None, None, None);
 
         let missing = !path.exists();
         let _ = std::fs::remove_dir_all(&cx.project_root);
@@ -7897,7 +8093,7 @@ mod tests {
         let key = "d".repeat(64);
         save_go_gin_cache(&produced, &key, Some(&store), &ApiGraph::default());
 
-        let loaded = load_go_gin_cache(&consumed, &key, Some(&store), None);
+        let loaded = load_go_gin_cache(&consumed, &key, Some(&store), None, None);
 
         let landed = go_gin_cache_path(&consumed, &key).is_file();
         let _ = std::fs::remove_dir_all(&produced.project_root);
@@ -7923,7 +8119,7 @@ mod tests {
         store.publish(crate::store::Namespace::GoGinSource, &planted, &bytes);
         let _ = std::fs::remove_dir_all(cx.project_root.join(".gnr8"));
 
-        let loaded = load_go_gin_cache(&cx, &planted, Some(&store), None);
+        let loaded = load_go_gin_cache(&cx, &planted, Some(&store), None, None);
 
         let discarded = store
             .read(crate::store::Namespace::GoGinSource, &planted)
@@ -7951,7 +8147,7 @@ mod tests {
         save_go_gin_cache(&produced, &key, None, &ApiGraph::default());
 
         let shared = store.read(crate::store::Namespace::GoGinSource, &key);
-        let loaded = load_go_gin_cache(&consumed, &key, Some(&store), None);
+        let loaded = load_go_gin_cache(&consumed, &key, Some(&store), None, None);
 
         let _ = std::fs::remove_dir_all(&produced.project_root);
         let _ = std::fs::remove_dir_all(&consumed.project_root);
@@ -7966,7 +8162,7 @@ mod tests {
         let key = "c".repeat(64);
         save_go_gin_cache(&cx, &key, None, &ApiGraph::default());
 
-        let loaded = load_go_gin_cache(&cx, &key, None, None);
+        let loaded = load_go_gin_cache(&cx, &key, None, None, None);
 
         let _ = std::fs::remove_dir_all(&cx.project_root);
         assert!(loaded.is_some(), "an entry must load under its own key");
@@ -12282,6 +12478,7 @@ func (s Server) create(c *gin.Context) {
                 &[],
                 &[],
                 &[],
+                false,
                 &[],
                 &[]
             )
@@ -12300,6 +12497,7 @@ func (s Server) create(c *gin.Context) {
                 &[],
                 &[],
                 &[],
+                false,
                 &[],
                 &[]
             )
@@ -12324,6 +12522,7 @@ func (s Server) create(c *gin.Context) {
                 &[],
                 &[],
                 &[],
+                false,
                 &[],
                 &[]
             )
@@ -12351,6 +12550,7 @@ func (s Server) create(c *gin.Context) {
                 &[],
                 &[],
                 &[],
+                false,
                 &[],
                 &[]
             )
@@ -13515,7 +13715,7 @@ func (s Server) create(c *gin.Context) {
                 key: "k".to_string(),
                 resolved_closure: summary.resolved_closure,
                 used_replacements: summary.used_replacements,
-                local_checkout_root: None,
+                local_binding: None,
                 graph: serde_json::from_value(serde_json::json!({
                     "module": "example.org/svc",
                     "base_path": "/",
@@ -13703,7 +13903,7 @@ func (s Server) create(c *gin.Context) {
         std::fs::create_dir_all(cache_file.parent().expect("cache parent")).expect("mkdir cache");
         symlink(&outside, &cache_file).expect("symlink cache file");
         assert!(
-            load_go_gin_cache(&cx, &key, None, None).is_none(),
+            load_go_gin_cache(&cx, &key, None, None, None).is_none(),
             "symlinked local Go source cache file must be rejected"
         );
 
@@ -14287,6 +14487,7 @@ func (s Server) create(c *gin.Context) {
                 &[unvisited],
                 &[],
                 &[],
+                false,
                 &[],
                 &[],
             )
@@ -14305,6 +14506,7 @@ func (s Server) create(c *gin.Context) {
                 &[],
                 &["example.com/core/.git/foo".to_string()],
                 &[],
+                false,
                 &[],
                 &[],
             )
@@ -14426,6 +14628,29 @@ func (s Server) create(c *gin.Context) {
         assert_ne!(schema_only, route_and_schema);
         assert_ne!(route_and_schema, swapped);
 
+        // Identical pattern string placed in routes vs schemas must still produce distinct keys
+        // (kills any mutation that drops the schema domain separator).
+        let same_as_route = go_gin_cache_key(
+            &cx.project_root,
+            &["example.org/app/pkg".to_string()],
+            &[],
+            &ext,
+            &cx,
+        )
+        .expect("same pattern in routes");
+        let same_as_schema = go_gin_cache_key(
+            &cx.project_root,
+            &[],
+            &["example.org/app/pkg".to_string()],
+            &ext,
+            &cx,
+        )
+        .expect("same pattern in schemas");
+        assert_ne!(
+            same_as_route, same_as_schema,
+            "identical pattern string in routes vs schemas must occupy distinct key domains"
+        );
+
         // Guarded query/skipped/dot-wildcard pattern forms must all decline caching.
         for bad in [
             "pattern=example.org/abc/...",
@@ -14507,6 +14732,7 @@ func (s Server) create(c *gin.Context) {
                 &[],
                 &["example.org/core".to_string()],
                 &[],
+                false,
                 &[],
                 &[],
             )
@@ -14683,6 +14909,7 @@ func (s Server) create(c *gin.Context) {
                     "example.org/rep".to_string(),
                 ],
                 &[],
+                false,
                 &[],
                 &[],
             )
@@ -15361,7 +15588,7 @@ func (s Server) create(c *gin.Context) {
             },
         });
         assert!(
-            !super::graph_is_store_portable(&op_graph, &moved, None),
+            !super::graph_is_store_portable(&op_graph, &moved, None, None),
             "absolute Operation::provenance.file must mark graph non-portable"
         );
 
@@ -15427,28 +15654,272 @@ func (s Server) create(c *gin.Context) {
             snapshot_external_replacement_digests(&before, &root).expect("pre rep digests");
         let loaded_modules = vec!["example.com/core".to_string()];
 
-        // Creating `./extra` AFTER key derivation (even before a later snapshot) must fail the
-        // bracket because the bracket validates against the exact `key.rel_pattern_dirs` embedded
-        // in the cache key.
+        // Creating `./extra` AFTER key derivation must fail the bracket EVEN when `before`
+        // already matches the post-creation `main_digest`, isolating `after_pattern_dirs != before_pattern_dirs`.
         std::fs::create_dir_all(core.join("extra")).expect("mkdir extra");
+        let before_with_extra = go_gin_scope_surface(&core, &cx).expect("surface with extra");
+        let after_pat_dirs = super::relative_pattern_dir_presence_digest(&core, &extra_pats, &[])
+            .expect("after pat dirs");
+        assert_ne!(key.rel_pattern_dirs, after_pat_dirs);
         assert!(
             verify_go_gin_cache_bracket(
                 &core,
                 &cx,
-                &before,
+                &before_with_extra,
                 &key.rel_pattern_dirs,
                 Some(&pre_reps),
                 &loaded_modules,
                 &[],
                 &[],
                 &[],
+                false,
                 &extra_pats,
                 &[],
             )
             .is_none(),
-            "pattern directory created after key derivation must fail the bracket"
+            "stale rel_pattern_dirs must fail the bracket even when main_digest matches"
+        );
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &before_with_extra,
+                &after_pat_dirs,
+                Some(&pre_reps),
+                &loaded_modules,
+                &[],
+                &[],
+                &[],
+                false,
+                &extra_pats,
+                &[],
+            )
+            .is_some(),
+            "matching rel_pattern_dirs and main_digest must pass the bracket"
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_bracket_declines_loaded_has_cgo_from_dependency() {
+        let (root, core, _used, _unused) = make_go_differential_workspace("dep-loaded-cgo");
+        let cx = Cx::new(root.clone());
+        let surface = go_gin_scope_surface(&core, &cx).expect("surface");
+        assert!(!surface.main_has_cgo);
+        let pat_dirs =
+            super::relative_pattern_dir_presence_digest(&core, &[], &[]).expect("pat dirs");
+        let pre_reps = snapshot_external_replacement_digests(&surface, &root).expect("pre reps");
+        let loaded_modules = vec!["example.com/core".to_string()];
+
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &surface,
+                &pat_dirs,
+                Some(&pre_reps),
+                &loaded_modules,
+                &[],
+                &["example.com/core".to_string()],
+                &[],
+                true,
+                &[],
+                &[],
+            )
+            .is_none(),
+            "loaded_has_cgo from any non-GOROOT dependency (including GOMODCACHE) must decline caching"
+        );
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &surface,
+                &pat_dirs,
+                Some(&pre_reps),
+                &loaded_modules,
+                &[],
+                &["example.com/core".to_string()],
+                &[],
+                false,
+                &[],
+                &[],
+            )
+            .is_some(),
+            "pure-Go dependency closure must still pass the bracket"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_non_portable_local_cache_rejects_gomodcache_and_goroot_changes() {
+        let cx = go_module_cx("local-binding-gomodcache");
+        let store = crate::store::Store::at(cx.project_root.join("store"));
+        let canon_root = std::fs::canonicalize(&cx.project_root).expect("canon root");
+        let mod_a = cx.project_root.join("modcache-a");
+        let mod_b = cx.project_root.join("modcache-b");
+        let goroot_a = cx.project_root.join("goroot-a");
+        let goroot_b = cx.project_root.join("goroot-b");
+        for dir in [&mod_a, &mod_b, &goroot_a, &goroot_b] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+
+        let binding_a = super::LocalProvenanceBinding::new(
+            &canon_root,
+            &goroot_a.to_string_lossy(),
+            &mod_a.to_string_lossy(),
+        );
+        let binding_mod_b = super::LocalProvenanceBinding::new(
+            &canon_root,
+            &goroot_a.to_string_lossy(),
+            &mod_b.to_string_lossy(),
+        );
+        let binding_goroot_b = super::LocalProvenanceBinding::new(
+            &canon_root,
+            &goroot_b.to_string_lossy(),
+            &mod_a.to_string_lossy(),
+        );
+
+        let mut graph = ApiGraph::default();
+        graph.schemas.push(crate::graph::Schema {
+            id: "example.org/dep.Item".to_string(),
+            name: "Item".to_string(),
+            body: crate::graph::Type::Object(Vec::new()),
+            enum_source_order: Vec::new(),
+            provenance: SourceSpan {
+                file: mod_a
+                    .join("example.org/dep@v1.0.0/item.go")
+                    .to_string_lossy()
+                    .into_owned(),
+                start_line: 3,
+                end_line: 3,
+            },
+        });
+        let key = "7".repeat(64);
+        super::save_go_gin_cache_with_replacements(
+            &cx,
+            &key,
+            Some(&store),
+            true,
+            &[],
+            Some(&binding_a),
+            &graph,
+        );
+
+        // Store must never receive a non-portable entry.
+        assert!(
+            store
+                .read(crate::store::Namespace::GoGinSource, &key)
+                .is_none(),
+            "non-portable graph must not be published to shared Store"
+        );
+        // Same checkout + GOROOT + GOMODCACHE hits locally.
+        assert!(
+            load_go_gin_cache(&cx, &key, Some(&store), None, Some(&binding_a)).is_some(),
+            "matching local binding must hit project-local cache"
+        );
+        // Switching GOMODCACHE or GOROOT must miss even in the same checkout.
+        assert!(
+            load_go_gin_cache(&cx, &key, Some(&store), None, Some(&binding_mod_b)).is_none(),
+            "different GOMODCACHE must miss non-portable local cache entry"
+        );
+        assert!(
+            load_go_gin_cache(&cx, &key, Some(&store), None, Some(&binding_goroot_b)).is_none(),
+            "different GOROOT must miss non-portable local cache entry"
+        );
+        assert!(
+            load_go_gin_cache(&cx, &key, Some(&store), None, None).is_none(),
+            "missing local binding must miss non-portable local cache entry"
+        );
+
+        let _ = std::fs::remove_dir_all(&cx.project_root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_rel_dirs_distinguishes_nested_slash_from_literal_backslash() {
+        let cx = go_module_cx("rel-dirs-backslash");
+        std::fs::write(cx.project_root.join("app.go"), "package app\n").expect("write app.go");
+        std::fs::create_dir_all(cx.project_root.join("a/sub")).expect("mkdir a/sub");
+        let nested = go_gin_scope_surface(&cx.project_root, &cx).expect("nested surface");
+
+        std::fs::remove_dir(cx.project_root.join("a/sub")).expect("rmdir a/sub");
+        std::fs::create_dir_all(cx.project_root.join(r"a\sub")).expect("mkdir literal backslash");
+        let literal = go_gin_scope_surface(&cx.project_root, &cx).expect("literal surface");
+
+        assert_ne!(
+            nested.main_digest, literal.main_digest,
+            "nested `a/sub` and literal Unix directory `a\\sub` must not collide in rel_dirs"
+        );
+
+        let _ = std::fs::remove_dir_all(&cx.project_root);
+    }
+
+    #[test]
+    fn go_gin_single_header_classifier_handles_escaped_imports_and_ignores_comments() {
+        let cx = go_module_cx("header-classifier-escapes");
+        // Pure-Go file with escaped import path and `"C"` inside a comment must NEVER flag cgo.
+        std::fs::write(
+            cx.project_root.join("pure.go"),
+            "package app\n\n// \"C\"\nimport \"\\x66mt\"\n\nvar _ = fmt.Println\n",
+        )
+        .expect("write pure.go");
+        std::fs::write(
+            cx.project_root.join("tmpl.go"),
+            "package {{.Name}}\n// \"C\"\n",
+        )
+        .expect("write tmpl.go");
+        let pure_surface = go_gin_scope_surface(&cx.project_root, &cx).expect("pure surface");
+        assert!(
+            !pure_surface.main_has_cgo,
+            "escaped pure-Go imports and comments mentioning \"C\" must not set main_has_cgo"
+        );
+        assert!(
+            go_gin_cache_key(&cx.project_root, &[], &[], &extractor("h1"), &cx).is_some(),
+            "pure-Go module with escaped non-cgo import and comment must still cache"
+        );
+        assert!(
+            go_test_file_header_prefix(
+                b"package app\n// \"C\"\nimport \"\\x66mt\"\nfunc TestOk() {}\n"
+            )
+            .is_some(),
+            "pure-Go test with escaped non-cgo import and comment must preserve header narrowing"
+        );
+
+        // Escaped/raw/newline `"C"` imports in non-test `.go` MUST set `main_has_cgo = true`.
+        for cgo_src in [
+            "package app\nimport \"\\x43\"\n",
+            "package app\nimport \"\\103\"\n",
+            "package app\nimport \"\\u0043\"\n",
+            "package app\nimport \"\\U00000043\"\n",
+            "package app\nimport `C\r`\n",
+            "package\napp\nimport\n\"C\"\n",
+        ] {
+            std::fs::write(cx.project_root.join("pure.go"), cgo_src).expect("write cgo variant");
+            let surface = go_gin_scope_surface(&cx.project_root, &cx).expect("cgo surface");
+            assert!(
+                surface.main_has_cgo,
+                "cgo import spelling must set main_has_cgo: {cgo_src:?}"
+            );
+            assert!(
+                go_test_file_header_prefix(cgo_src.as_bytes()).is_none(),
+                "cgo import spelling in test file must fail closed to full-file hash: {cgo_src:?}"
+            );
+        }
+
+        // Escaped/raw `"embed"` imports in `*_test.go` must fail closed to full-file hashing.
+        for embed_test in [
+            "package app\nimport \"\\x65mbed\"\nfunc TestE() {}\n",
+            "package app\nimport `em\rbed`\nfunc TestE() {}\n",
+            "package\napp\nimport\n.\n\"embed\"\nfunc TestE() {}\n",
+        ] {
+            assert!(
+                go_test_file_header_prefix(embed_test.as_bytes()).is_none(),
+                "escaped/raw embed import in test file must fail closed: {embed_test:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&cx.project_root);
     }
 }

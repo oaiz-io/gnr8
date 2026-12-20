@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -794,5 +795,81 @@ func TestLoadedModulesAreOptIn(t *testing.T) {
 	pkgPaths, ok := optInDoc["loaded_package_paths"].([]any)
 	if !ok || len(pkgPaths) == 0 {
 		t.Fatalf("expected non-empty loaded_package_paths when --include-loaded-modules is passed, got %#v", optInDoc["loaded_package_paths"])
+	}
+}
+
+func TestLoadedHasCgoDistinguishesStdlibFromDependencyCgo(t *testing.T) {
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatalf("go env GOROOT: %v", err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+	if goroot == "" {
+		t.Fatalf("go env GOROOT returned empty string")
+	}
+	pureDir, err := filepath.Abs("../examples/bookstore")
+	if err != nil {
+		t.Fatalf("bookstore path: %v", err)
+	}
+	pureTmp, err := os.CreateTemp(t.TempDir(), "pure-cgo-*.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pureTmp.Close()
+	if err := run(pureDir, packageScopes{includeLoadedModules: true, compact: true, goroot: goroot}, pureTmp); err != nil {
+		t.Fatalf("run pure bookstore: %v", err)
+	}
+	pureRaw, err := os.ReadFile(pureTmp.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pureDoc facts.GoFacts
+	if err := json.Unmarshal(pureRaw, &pureDoc); err != nil {
+		t.Fatalf("unmarshal pure doc: %v", err)
+	}
+	if pureDoc.LoadedHasCgo {
+		t.Fatalf("pure-Go bookstore importing net/http must report LoadedHasCgo=false")
+	}
+
+	// Build a pure-Go app importing a cgo dependency module; LoadedHasCgo must be true.
+	root := t.TempDir()
+	depDir := filepath.Join(root, "dep")
+	appDir := filepath.Join(root, "app")
+	if err := os.MkdirAll(depDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "go.mod"), []byte("module example.org/cgodep\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "dep.go"), []byte("package cgodep\n\n/*\n#define DEP_VAL 1\n*/\nimport \"C\"\n\nconst Val = int(C.DEP_VAL)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte("module example.org/app\n\ngo 1.22\n\nrequire example.org/cgodep v0.0.0\n\nreplace example.org/cgodep => ../dep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "app.go"), []byte("package app\n\nimport \"example.org/cgodep\"\n\nvar _ = cgodep.Val\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cgoTmp, err := os.CreateTemp(t.TempDir(), "dep-cgo-*.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cgoTmp.Close()
+	if err := run(appDir, packageScopes{includeLoadedModules: true, compact: true, goroot: goroot}, cgoTmp); err != nil {
+		t.Fatalf("run app with cgo dep: %v", err)
+	}
+	cgoRaw, err := os.ReadFile(cgoTmp.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cgoDoc facts.GoFacts
+	if err := json.Unmarshal(cgoRaw, &cgoDoc); err != nil {
+		t.Fatalf("unmarshal cgo doc: %v", err)
+	}
+	if !cgoDoc.LoadedHasCgo {
+		t.Fatalf("app importing a cgo dependency must report LoadedHasCgo=true")
 	}
 }

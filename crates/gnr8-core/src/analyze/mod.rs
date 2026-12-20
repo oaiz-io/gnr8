@@ -289,6 +289,8 @@ pub(crate) struct LoadedGoGraph {
     pub(crate) loaded_modules: Vec<String>,
     pub(crate) loaded_package_dirs: Vec<String>,
     pub(crate) loaded_package_paths: Vec<String>,
+    pub(crate) loaded_has_cgo: bool,
+    pub(crate) env_bracket_valid: bool,
 }
 
 /// Build a Go graph from an already-resolved `target`, with separate route and schema scopes.
@@ -319,6 +321,8 @@ pub(crate) fn build_go_graph_with_package_scopes(
         loaded_modules,
         loaded_package_dirs: extracted.loaded_package_dirs,
         loaded_package_paths: extracted.loaded_package_paths,
+        loaded_has_cgo: extracted.loaded_has_cgo,
+        env_bracket_valid: extracted.env_bracket_valid,
     })
 }
 

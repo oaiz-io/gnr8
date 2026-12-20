@@ -163,10 +163,12 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		loadedModules      []string
 		loadedPackageDirs  []string
 		loadedPackagePaths []string
+		loadedHasCgo       bool
 	)
 	if scopes.includeLoadedModules {
 		loadedPackageDirs = loadedPackageDirsOf(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
 		loadedPackagePaths = loadedPackagePathsOf(routeRes, schemaRes)
+		loadedHasCgo = loadedHasCgoOf(scopes.goroot, routeRes, schemaRes)
 		if len(routeRes.Errors) == 0 && len(schemaRes.Errors) == 0 {
 			loadedModules = loadedModulesOf(routeRes, schemaRes)
 		}
@@ -184,6 +186,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		LoadedModules:      loadedModules,
 		LoadedPackageDirs:  loadedPackageDirs,
 		LoadedPackagePaths: loadedPackagePaths,
+		LoadedHasCgo:       loadedHasCgo,
 		Routes:             routeFacts,
 		Schemas:            schemas,
 		Diagnostics:        diags.Items(),
@@ -235,6 +238,7 @@ func loadedModulesOf(results ...*load.Result) []string {
 	sort.Strings(out)
 	return out
 }
+
 
 func isPathUnderDir(path, root string) bool {
 	if root == "" {
@@ -344,6 +348,7 @@ func loadedPackageDirsOf(goroot, gomodcache string, results ...*load.Result) []s
 	return out
 }
 
+
 // loadedPackagePathsOf returns every distinct Go package import path loaded across the transitive
 // import closure of the extracted packages.
 func loadedPackagePathsOf(results ...*load.Result) []string {
@@ -379,6 +384,90 @@ func loadedPackagePathsOf(results ...*load.Result) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// loadedHasCgoOf reports whether any non-GOROOT package in the loaded dependency closure (main
+// module, local replacement, vendored package, or versioned GOMODCACHE dependency) invokes cgo or
+// SWIG. Standard library packages under GOROOT (such as net and runtime/cgo) are excluded so
+// pure-Go services importing net/http do not falsely report cgo.
+func loadedHasCgoOf(goroot string, results ...*load.Result) bool {
+	cleanGoroot := ""
+	evalGoroot := ""
+	if goroot != "" {
+		cleanGoroot = filepath.Clean(goroot)
+		if resolved, err := filepath.EvalSymlinks(cleanGoroot); err == nil {
+			evalGoroot = filepath.Clean(resolved)
+		}
+	}
+	isUnderGoroot := func(pkg *packages.Package) bool {
+		if cleanGoroot == "" {
+			return false
+		}
+		dir := pkg.Dir
+		if dir == "" && len(pkg.GoFiles) > 0 {
+			dir = filepath.Dir(pkg.GoFiles[0])
+		}
+		if dir == "" {
+			return false
+		}
+		clean := filepath.Clean(dir)
+		if isPathUnderDir(clean, cleanGoroot) {
+			return true
+		}
+		return evalGoroot != "" && isPathUnderDir(clean, evalGoroot)
+	}
+	pkgUsesCgoOrSwig := func(pkg *packages.Package) bool {
+		if pkg.PkgPath == "unsafe" || isUnderGoroot(pkg) {
+			return false
+		}
+		if _, hasC := pkg.Imports["C"]; hasC {
+			return true
+		}
+		if _, hasRtCgo := pkg.Imports["runtime/cgo"]; hasRtCgo {
+			return true
+		}
+		if len(pkg.CompiledGoFiles) != len(pkg.GoFiles) {
+			return true
+		}
+		for i := range pkg.GoFiles {
+			if pkg.CompiledGoFiles[i] != pkg.GoFiles[i] {
+				return true
+			}
+		}
+		for _, other := range pkg.OtherFiles {
+			ext := filepath.Ext(other)
+			if ext == ".swig" || ext == ".swigcxx" {
+				return true
+			}
+		}
+		return false
+	}
+
+	visited := map[*packages.Package]bool{}
+	found := false
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if found || pkg == nil || visited[pkg] {
+			return
+		}
+		visited[pkg] = true
+		if pkgUsesCgoOrSwig(pkg) {
+			found = true
+			return
+		}
+		for _, imp := range pkg.Imports {
+			visit(imp)
+		}
+	}
+	for _, res := range results {
+		if res == nil {
+			continue
+		}
+		for _, pkg := range res.Packages {
+			visit(pkg)
+		}
+	}
+	return found
 }
 
 // addLoadDiagnostics turns each per-package loader error into a diagnostic, naming the

@@ -21,6 +21,7 @@ import (
 // identify the main module (used to scope extraction to the target's own packages).
 const loadMode = packages.NeedName |
 	packages.NeedFiles |
+	packages.NeedCompiledGoFiles |
 	packages.NeedImports |
 	packages.NeedDeps |
 	packages.NeedTypes |

@@ -126,6 +126,16 @@ impl ExtractorIdentity {
         &self.toolchain.identity
     }
 
+    /// The target toolchain's `GOROOT` reading from `go env -json`.
+    pub(crate) fn goroot(&self) -> &str {
+        &self.toolchain.goroot
+    }
+
+    /// The target toolchain's `GOMODCACHE` reading from `go env -json`.
+    pub(crate) fn gomodcache(&self) -> &str {
+        &self.toolchain.gomodcache
+    }
+
     /// The analyzed module's effective `go env GOWORK` reading (empty or `"off"` when no Go
     /// workspace is active; otherwise the workspace file path).
     pub(crate) fn gowork(&self) -> &str {
@@ -137,6 +147,21 @@ impl ExtractorIdentity {
     /// be bounded by the module tree.
     pub(crate) fn has_uncacheable_goflags(&self) -> bool {
         self.toolchain.has_uncacheable_goflags
+    }
+
+    /// Re-probe `go env -json` for `target_dir` under `pin` and confirm that the pinned `GOENV`
+    /// state reproduces the exact toolchain reading recorded before extraction.
+    fn matches_pinned_env(&self, target_dir: &str, pin: &TempGoEnvPin) -> bool {
+        let Ok(after) = go_toolchain_with_pin("go", target_dir, Some(pin)) else {
+            return false;
+        };
+        after.version == self.toolchain.version
+            && after.selection == self.toolchain.selection
+            && after.identity == self.toolchain.identity
+            && after.goroot == self.toolchain.goroot
+            && after.gomodcache == self.toolchain.gomodcache
+            && after.gowork == self.toolchain.gowork
+            && !after.has_uncacheable_goflags
     }
 
     /// Build an identity from literal values, without a toolchain or a compiled binary.
@@ -174,6 +199,8 @@ impl ExtractorIdentity {
                 gomodcache: String::new(),
                 gowork: gowork.to_string(),
                 has_uncacheable_goflags,
+                goenv: String::new(),
+                goenv_snapshot: GoEnvSnapshot::Off,
             },
             binary: PathBuf::new(),
             binary_len: 0,
@@ -215,11 +242,13 @@ pub(crate) struct GoExtractOutput {
     pub(crate) loaded_modules: Vec<String>,
     pub(crate) loaded_package_dirs: Vec<String>,
     pub(crate) loaded_package_paths: Vec<String>,
+    pub(crate) loaded_has_cgo: bool,
+    pub(crate) env_bracket_valid: bool,
 }
 
 /// Host-private wire mirror for `goextract --include-loaded-modules` stdout.
 ///
-/// Mirrors [`facts::GoFacts`] plus the three cache-closure fields requested by the host while
+/// Mirrors [`facts::GoFacts`] plus the four cache-closure fields requested by the host while
 /// preserving `#[serde(deny_unknown_fields)]` and zero-DOM single-pass deserialization.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,6 +262,8 @@ struct GoExtractWire {
     loaded_package_dirs: Vec<String>,
     #[serde(default)]
     loaded_package_paths: Vec<String>,
+    #[serde(default)]
+    loaded_has_cgo: bool,
     routes: Vec<facts::RouteFact>,
     schemas: Vec<facts::SchemaFact>,
     diagnostics: Vec<facts::DiagnosticFact>,
@@ -251,8 +282,99 @@ impl From<GoExtractWire> for GoExtractOutput {
             loaded_modules: wire.loaded_modules,
             loaded_package_dirs: wire.loaded_package_dirs,
             loaded_package_paths: wire.loaded_package_paths,
+            loaded_has_cgo: wire.loaded_has_cgo,
+            env_bracket_valid: false,
         }
     }
+}
+
+/// RAII pin for `GOENV` during a single `goextract` run so concurrent edits to the user's `GOENV`
+/// file cannot shift the effective Go environment between the identity probe and `go list`.
+struct TempGoEnvPin {
+    env_value: Option<std::ffi::OsString>,
+    temp_file: Option<PathBuf>,
+}
+
+impl TempGoEnvPin {
+    fn from_snapshot(snapshot: &GoEnvSnapshot) -> Self {
+        match snapshot {
+            GoEnvSnapshot::Off => Self {
+                env_value: Some(std::ffi::OsString::from("off")),
+                temp_file: None,
+            },
+            GoEnvSnapshot::Bytes(bytes) => {
+                if let Some(path) = write_private_temp_goenv(bytes) {
+                    Self {
+                        env_value: Some(path.as_os_str().to_os_string()),
+                        temp_file: Some(path),
+                    }
+                } else {
+                    Self {
+                        env_value: None,
+                        temp_file: None,
+                    }
+                }
+            }
+            GoEnvSnapshot::Unbounded => Self {
+                env_value: None,
+                temp_file: None,
+            },
+        }
+    }
+
+    fn is_pinned(&self) -> bool {
+        self.env_value.is_some()
+    }
+
+    fn apply(&self, cmd: &mut Command) {
+        if let Some(val) = &self.env_value {
+            cmd.env("GOENV", val);
+        }
+    }
+}
+
+impl Drop for TempGoEnvPin {
+    fn drop(&mut self) {
+        if let Some(path) = self.temp_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn write_private_temp_goenv(bytes: &[u8]) -> Option<PathBuf> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = tmp.join(format!("gnr8-goenv-{pid}-{nanos}-{n}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut file) => {
+                if file.write_all(bytes).is_ok() {
+                    return Some(path);
+                }
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return None;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Run the `goextract` helper against `target_dir` and return the parsed facts.
@@ -312,14 +434,17 @@ pub(crate) fn run_goextract_with_identity(
     route_patterns: &[String],
     schema_patterns: &[String],
 ) -> Result<GoExtractOutput, CoreError> {
-    let parsed = match run_goextract_command(build_goextract_invocation(
+    let goenv_pin = TempGoEnvPin::from_snapshot(&identity.toolchain.goenv_snapshot);
+    let mut cmd = build_goextract_invocation(
         &identity.binary,
         target_dir,
         &identity.toolchain.goroot,
         &identity.toolchain.gomodcache,
         route_patterns,
         schema_patterns,
-    )) {
+    );
+    goenv_pin.apply(&mut cmd);
+    let mut parsed = match run_goextract_command(cmd) {
         Ok(parsed) => parsed,
         Err(CoreError::GoToolchainMissing { source })
             if source.kind() == std::io::ErrorKind::PermissionDenied
@@ -337,14 +462,16 @@ pub(crate) fn run_goextract_with_identity(
                     ),
                 }
             })?;
-            run_goextract_command(build_goextract_invocation(
+            let mut retry_cmd = build_goextract_invocation(
                 &staged,
                 target_dir,
                 &identity.toolchain.goroot,
                 &identity.toolchain.gomodcache,
                 route_patterns,
                 schema_patterns,
-            ))?
+            );
+            goenv_pin.apply(&mut retry_cmd);
+            run_goextract_command(retry_cmd)?
         }
         Err(err) => return Err(err),
     };
@@ -363,6 +490,10 @@ pub(crate) fn run_goextract_with_identity(
             helper_path: identity.binary.display().to_string(),
         });
     }
+    parsed.env_bracket_valid = goenv_pin.is_pinned()
+        && identity.matches_pinned_env(target_dir, &goenv_pin)
+        && snapshot_goenv_file(&identity.toolchain.goenv, target_dir)
+            == identity.toolchain.goenv_snapshot;
     Ok(parsed)
 }
 
@@ -401,6 +532,38 @@ fn run_goextract_command(mut cmd: Command) -> Result<GoExtractOutput, CoreError>
 ///
 /// [`ExtractorIdentity::module_toolchain`] carries this same reading into the extracted-facts cache
 /// key (`sdk::builtins::go_gin_cache_key`), for the same reason.
+/// Captured contents of the user's `GOENV` file when `go env -json` ran, so `goextract` can be
+/// pinned to the exact same `GOENV` state and post-extraction bracketing can detect edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GoEnvSnapshot {
+    Off,
+    Bytes(Vec<u8>),
+    Unbounded,
+}
+
+const MAX_GOENV_SNAPSHOT_BYTES: u64 = 1024 * 1024;
+
+fn snapshot_goenv_file(goenv: &str, target_dir: &str) -> GoEnvSnapshot {
+    if goenv.is_empty() || goenv == "off" {
+        return GoEnvSnapshot::Off;
+    }
+    let path = {
+        let raw = std::path::Path::new(goenv);
+        if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            std::path::Path::new(target_dir).join(raw)
+        }
+    };
+    match std::fs::metadata(&path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => GoEnvSnapshot::Off,
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_GOENV_SNAPSHOT_BYTES => {
+            std::fs::read(&path).map_or(GoEnvSnapshot::Unbounded, GoEnvSnapshot::Bytes)
+        }
+        _ => GoEnvSnapshot::Unbounded,
+    }
+}
+
 #[derive(Debug)]
 struct GoToolchain {
     /// `GOVERSION` alone — the toolchain name the `goextract` build is pinned to.
@@ -441,6 +604,11 @@ struct GoToolchain {
     /// remapping/override flags (`-overlay`, `-modfile`, `-toolexec`, `-C`) or malformed quoting.
     /// Excluded from cache identity keys (active flags decline Go source caching).
     has_uncacheable_goflags: bool,
+    /// The target toolchain's effective `GOENV` path (empty when `GOENV=off`). Excluded from
+    /// cache identity keys; used to pin `goextract` and revalidate against concurrent `GOENV` edits.
+    goenv: String,
+    /// Exact bytes of `goenv` captured at probe time (or `Off`/`Unbounded`).
+    goenv_snapshot: GoEnvSnapshot,
 }
 
 /// All Go architecture feature build-tag settings (`go help buildconstraint`).
@@ -812,6 +980,11 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let goenv = env_map
+        .get("GOENV")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let has_uncacheable_goflags = goflags_declines_source_cache(value("GOFLAGS"));
     Ok(GoToolchain {
         version,
@@ -825,6 +998,8 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         gomodcache,
         gowork,
         has_uncacheable_goflags,
+        goenv,
+        goenv_snapshot: GoEnvSnapshot::Off,
     })
 }
 
@@ -841,7 +1016,11 @@ fn go_toolchain_with_command(mut cmd: Command) -> Result<GoToolchain, CoreError>
     go_toolchain_from_env(&String::from_utf8_lossy(&output.stdout))
 }
 
-fn go_toolchain(go_bin: &str, target_dir: &str) -> Result<GoToolchain, CoreError> {
+fn go_toolchain_with_pin(
+    go_bin: &str,
+    target_dir: &str,
+    pin: Option<&TempGoEnvPin>,
+) -> Result<GoToolchain, CoreError> {
     let mut cmd = Command::new(go_bin);
     cmd.arg("env")
         .arg("-json")
@@ -849,8 +1028,20 @@ fn go_toolchain(go_bin: &str, target_dir: &str) -> Result<GoToolchain, CoreError
         .args(GO_HELPER_DOWNLOAD_ENV_SETTINGS)
         .arg("GOROOT")
         .arg("GOWORK")
+        .arg("GOENV")
         .current_dir(target_dir);
-    go_toolchain_with_command(cmd)
+    if let Some(pin) = pin {
+        pin.apply(&mut cmd);
+    }
+    let mut tc = go_toolchain_with_command(cmd)?;
+    if pin.is_none() {
+        tc.goenv_snapshot = snapshot_goenv_file(&tc.goenv, target_dir);
+    }
+    Ok(tc)
+}
+
+fn go_toolchain(go_bin: &str, target_dir: &str) -> Result<GoToolchain, CoreError> {
+    go_toolchain_with_pin(go_bin, target_dir, None)
 }
 
 fn apply_helper_build_env(cmd: &mut Command, toolchain: &GoToolchain) {
@@ -3939,6 +4130,100 @@ mod tests {
             let clean_json = overlay_json.replace("-overlay=/tmp/overlay.json", "-mod=readonly");
             let tc_clean = go_toolchain_from_env(&clean_json).expect("parse clean env");
             assert!(!tc_clean.has_uncacheable_goflags);
+        }
+
+        #[test]
+        fn goenv_pin_isolates_relative_goenv_and_detects_concurrent_edits() {
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-goenv-pin-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).expect("mkdir root");
+            let target_str = root.to_str().expect("utf8 scratch dir");
+            std::fs::write(
+                root.join("go.mod"),
+                "module example.org/goenvtest\n\ngo 1.22\n",
+            )
+            .expect("write go.mod");
+            std::fs::write(root.join("app.go"), "package app\n").expect("write app.go");
+
+            // Relative GOENV must resolve against `target_dir`, not the process working dir.
+            assert_eq!(
+                super::super::snapshot_goenv_file("off", target_str),
+                super::super::GoEnvSnapshot::Off
+            );
+            assert_eq!(
+                super::super::snapshot_goenv_file("missing.env", target_str),
+                super::super::GoEnvSnapshot::Off
+            );
+            let rel_env = root.join("rel.env");
+            std::fs::write(&rel_env, b"GOFLAGS=-tags=first\n").expect("write rel.env");
+            let snap = super::super::snapshot_goenv_file("rel.env", target_str);
+            assert_eq!(
+                snap,
+                super::super::GoEnvSnapshot::Bytes(b"GOFLAGS=-tags=first\n".to_vec())
+            );
+
+            // TempGoEnvPin pins `go env` to the captured bytes even after `rel.env` mutates.
+            let pin = super::super::TempGoEnvPin::from_snapshot(&snap);
+            assert!(pin.is_pinned());
+            std::fs::write(&rel_env, b"GOFLAGS=-tags=second\n").expect("mutate rel.env");
+            let mut cmd = std::process::Command::new("go");
+            cmd.args(["env", "-json", "GOFLAGS"])
+                .current_dir(&root)
+                .env_remove("GOFLAGS");
+            pin.apply(&mut cmd);
+            let out = cmd.output().expect("run go env with pin");
+            assert!(out.status.success());
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&out.stdout).expect("parse go env json");
+            assert_eq!(
+                parsed.get("GOFLAGS").and_then(serde_json::Value::as_str),
+                Some("-tags=first"),
+                "pinned GOENV must ignore edits to the original GOENV file"
+            );
+            drop(pin);
+
+            // End-to-end bracket check through `run_goextract_with_identity`:
+            // unchanged GOENV passes; editing GOENV or unbounded GOENV invalidates the bracket.
+            let mut identity =
+                super::super::goextract_identity(target_str, None).expect("identity");
+            let tracked_env = root.join("tracked.env");
+            std::fs::write(&tracked_env, b"# snapshot v1\n").expect("write tracked.env");
+            identity.toolchain.goenv = tracked_env.to_string_lossy().into_owned();
+            identity.toolchain.goenv_snapshot =
+                super::super::snapshot_goenv_file(&identity.toolchain.goenv, target_str);
+
+            let ok_run = super::super::run_goextract_with_identity(&identity, target_str, &[], &[])
+                .expect("extract with intact goenv");
+            assert!(
+                ok_run.env_bracket_valid,
+                "unchanged GOENV snapshot must validate the extraction env bracket"
+            );
+
+            std::fs::write(&tracked_env, b"# snapshot v2\n").expect("edit tracked.env");
+            let mutated_run =
+                super::super::run_goextract_with_identity(&identity, target_str, &[], &[])
+                    .expect("extract after goenv mutation");
+            assert!(
+                !mutated_run.env_bracket_valid,
+                "concurrent GOENV file mutation must invalidate the extraction env bracket"
+            );
+
+            identity.toolchain.goenv_snapshot = super::super::GoEnvSnapshot::Unbounded;
+            let unbounded_run =
+                super::super::run_goextract_with_identity(&identity, target_str, &[], &[])
+                    .expect("extract with unbounded goenv");
+            assert!(
+                !unbounded_run.env_bracket_valid,
+                "unbounded GOENV snapshot must decline caching"
+            );
+
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }

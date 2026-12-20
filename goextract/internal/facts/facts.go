@@ -36,6 +36,7 @@ type GoFacts struct {
 	LoadedModules      []string         `json:"loaded_modules,omitempty"`
 	LoadedPackageDirs  []string         `json:"loaded_package_dirs,omitempty"`
 	LoadedPackagePaths []string         `json:"loaded_package_paths,omitempty"`
+	LoadedHasCgo       bool             `json:"loaded_has_cgo,omitempty"`
 	Routes             []RouteFact      `json:"routes"`
 	Schemas            []SchemaFact     `json:"schemas"`
 	Diagnostics        []DiagnosticFact `json:"diagnostics"`
