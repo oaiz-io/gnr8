@@ -508,8 +508,8 @@ fn check_distinct_from_stdio_with(
     let matches_stderr = matches_regular(stderr_meta);
     if matches_stdout && matches_stderr {
         bail!(
-            "{label} ({}) conflicts because stdout and stderr resolve to the same regular file; \
-             redirect one stream elsewhere or pass a distinct file path",
+            "{label} ({}) resolves to the same regular file as both stdout and stderr; redirect \
+             one stream elsewhere or pass a distinct file path",
             raw.display()
         );
     }
@@ -585,6 +585,7 @@ enum StagedTarget {
     Temp {
         tmp_path: PathBuf,
         existed: bool,
+        expected_identity: Option<(u64, u64)>,
         committed: bool,
     },
     Direct(DirectStream),
@@ -715,13 +716,26 @@ fn create_staged_temp_file(
     )
 }
 
-fn create_backup_link(existing: &Path, label: &str, forbidden: &[PathBuf]) -> Result<PathBuf> {
+fn create_backup_file(existing: &Path, label: &str, forbidden: &[PathBuf]) -> Result<PathBuf> {
     let parent = existing.parent().ok_or_else(|| {
         anyhow::anyhow!(
             "{label} path {} has no parent directory",
             existing.display()
         )
     })?;
+    let meta = std::fs::metadata(existing).with_context(|| {
+        format!(
+            "failed to inspect {label} target {} for rollback backup",
+            existing.display()
+        )
+    })?;
+    let contents = std::fs::read(existing).with_context(|| {
+        format!(
+            "failed to read {label} target {} for rollback backup",
+            existing.display()
+        )
+    })?;
+    let perms = meta.permissions();
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = REPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -729,8 +743,38 @@ fn create_backup_link(existing: &Path, label: &str, forbidden: &[PathBuf]) -> Re
         if path_collides_with_forbidden(&candidate, forbidden) {
             continue;
         }
-        match std::fs::hard_link(existing, &candidate) {
-            Ok(()) => return Ok(candidate),
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(perms.mode() & 0o777);
+        }
+        match options.open(&candidate) {
+            Ok(mut file) => {
+                if let Err(err) = std::fs::set_permissions(&candidate, perms.clone()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to preserve rollback backup permissions for {label} at {}",
+                            candidate.display()
+                        )
+                    });
+                }
+                let write_res = file.write_all(&contents).and_then(|()| file.flush());
+                drop(file);
+                if let Err(err) = write_res {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(err).with_context(|| {
+                        format!(
+                            "failed to write rollback backup for {label} at {}",
+                            candidate.display()
+                        )
+                    });
+                }
+                return Ok(candidate);
+            }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => {
                 return Err(err).with_context(|| {
@@ -910,22 +954,30 @@ fn stage_one_report<'a>(
             target: StagedTarget::Direct(stream),
         }),
         ResolvedDestination::Regular(final_path) => {
-            let existing_perms = if let Ok(meta) = std::fs::metadata(&final_path) {
-                // Verify writability against the kernel's actual permission rules (refusing
-                // read-only files like `0444`) without truncating the existing file.
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&final_path)
-                    .with_context(|| {
-                        format!(
-                            "failed to open {label} target {} for writing",
-                            raw_path.display()
-                        )
-                    })?;
-                Some(meta.permissions())
-            } else {
-                None
-            };
+            let (existing_perms, expected_identity) =
+                if let Ok(meta) = std::fs::metadata(&final_path) {
+                    // Verify writability against the kernel's actual permission rules (refusing
+                    // read-only files like `0444`) without truncating the existing file.
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(&final_path)
+                        .with_context(|| {
+                            format!(
+                                "failed to open {label} target {} for writing",
+                                raw_path.display()
+                            )
+                        })?;
+                    #[cfg(unix)]
+                    let identity = {
+                        use std::os::unix::fs::MetadataExt;
+                        Some((meta.dev(), meta.ino()))
+                    };
+                    #[cfg(not(unix))]
+                    let identity = None;
+                    (Some(meta.permissions()), identity)
+                } else {
+                    (None, None)
+                };
             let parent = final_path
                 .parent()
                 .filter(|parent| !parent.as_os_str().is_empty())
@@ -956,6 +1008,7 @@ fn stage_one_report<'a>(
                 target: StagedTarget::Temp {
                     tmp_path,
                     existed: existing_perms.is_some(),
+                    expected_identity,
                     committed: false,
                 },
             })
@@ -1008,12 +1061,68 @@ fn publish_staged_file(from: &Path, to: &Path, existed: bool) -> std::io::Result
     if existed {
         std::fs::rename(from, to)
     } else {
-        // Atomic no-clobber publication for destinations that did not exist at staging time so a
-        // concurrently created file (for example a `0444` file) is never silently overwritten.
-        std::fs::hard_link(from, to)?;
-        let _ = std::fs::remove_file(from);
+        // Atomically reserve the destination with `O_CREAT | O_EXCL` so a concurrently created
+        // file (such as `0444` or a dangling symlink) is never overwritten, without requiring
+        // filesystem hard-link support.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+        if let Err(err) = std::fs::rename(from, to) {
+            let _ = std::fs::remove_file(to);
+            return Err(err);
+        }
         Ok(())
     }
+}
+
+fn revalidate_existing_destination(
+    final_path: &Path,
+    tmp_path: &Path,
+    raw_path: &Path,
+    label: &str,
+    expected_identity: Option<(u64, u64)>,
+) -> Result<()> {
+    let meta = std::fs::symlink_metadata(final_path).with_context(|| {
+        format!(
+            "{label} target {} changed before publication",
+            raw_path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "{label} target {} is no longer a regular file",
+            raw_path.display()
+        );
+    }
+    #[cfg(unix)]
+    if let Some((exp_dev, exp_ino)) = expected_identity {
+        use std::os::unix::fs::MetadataExt;
+        if meta.dev() != exp_dev || meta.ino() != exp_ino {
+            bail!(
+                "{label} target {} was replaced concurrently before publication",
+                raw_path.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = expected_identity;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(final_path)
+        .with_context(|| {
+            format!(
+                "failed to open {label} target {} for writing before publication",
+                raw_path.display()
+            )
+        })?;
+    std::fs::set_permissions(tmp_path, meta.permissions()).with_context(|| {
+        format!(
+            "failed to preserve permissions for {label} at {}",
+            tmp_path.display()
+        )
+    })?;
+    Ok(())
 }
 
 fn publish_staged_reports_with<F>(
@@ -1036,13 +1145,28 @@ where
         let StagedTarget::Temp {
             tmp_path,
             existed,
+            expected_identity,
             committed,
         } = &mut entry.target
         else {
             continue;
         };
+        if *existed {
+            if let Err(err) = revalidate_existing_destination(
+                &entry.final_path,
+                tmp_path,
+                entry.raw_path,
+                entry.label,
+                *expected_identity,
+            ) {
+                for prior in published.drain(..).rev() {
+                    prior.rollback();
+                }
+                return Err(err);
+            }
+        }
         let backup_path = if needs_rollback_guard && *existed {
-            match create_backup_link(&entry.final_path, entry.label, forbidden) {
+            match create_backup_file(&entry.final_path, entry.label, forbidden) {
                 Ok(bak) => Some(bak),
                 Err(err) => {
                     for prior in published.drain(..).rev() {
@@ -1061,9 +1185,14 @@ where
             for prior in published.drain(..).rev() {
                 prior.rollback();
             }
+            let detail = if !*existed && err.kind() == std::io::ErrorKind::AlreadyExists {
+                " (destination appeared concurrently before publication)"
+            } else {
+                ""
+            };
             return Err(err).with_context(|| {
                 format!(
-                    "failed to publish {} to {}",
+                    "failed to publish {} to {}{detail}",
                     entry.label,
                     entry.raw_path.display()
                 )
@@ -3915,7 +4044,7 @@ ModuleNotFoundError: No module named 'pydantic'"
         // 2b. PublishedBackup rollback restores atomically-replaced files and removes newly
         //     published ones.
         {
-            let bak = super::create_backup_link(&existing_md, "--markdown-output", &[]).unwrap();
+            let bak = super::create_backup_file(&existing_md, "--markdown-output", &[]).unwrap();
             let replacement = root.join("replacement.tmp");
             std::fs::write(&replacement, "overwritten").unwrap();
             std::fs::rename(&replacement, &existing_md).unwrap();
@@ -4169,7 +4298,8 @@ ModuleNotFoundError: No module named 'pydantic'"
                 .expect_err("regular file matching both stdout and stderr must be rejected");
                 let both_msg = both_err.to_string();
                 assert!(
-                    both_msg.contains("stdout and stderr resolve to the same regular file")
+                    both_msg
+                        .contains("resolves to the same regular file as both stdout and stderr")
                         && !both_msg.contains("use /dev/"),
                     "{both_err:#}"
                 );
@@ -4240,7 +4370,8 @@ ModuleNotFoundError: No module named 'pydantic'"
                 );
                 let stdout_msg = stdout_vs_stderr.to_string();
                 assert!(
-                    stdout_msg.contains("stdout and stderr resolve to the same regular file")
+                    stdout_msg
+                        .contains("resolves to the same regular file as both stdout and stderr")
                         && !stdout_msg.contains("use /dev/"),
                     "{stdout_vs_stderr:#}"
                 );
@@ -4269,7 +4400,8 @@ ModuleNotFoundError: No module named 'pydantic'"
                 );
                 let stderr_msg = stderr_vs_stdout.to_string();
                 assert!(
-                    stderr_msg.contains("stdout and stderr resolve to the same regular file")
+                    stderr_msg
+                        .contains("resolves to the same regular file as both stdout and stderr")
                         && !stderr_msg.contains("use /dev/"),
                     "{stderr_vs_stdout:#}"
                 );
@@ -4421,13 +4553,81 @@ ModuleNotFoundError: No module named 'pydantic'"
                 )
                 .expect_err("concurrently created destination must fail no-clobber publish");
                 assert!(
-                    clash_err.to_string().contains("failed to publish"),
+                    clash_err
+                        .to_string()
+                        .contains("appeared concurrently before publication"),
                     "{clash_err:#}"
                 );
                 drop(staged);
                 assert_eq!(std::fs::read_to_string(&first).unwrap(), "original-first");
                 assert_eq!(std::fs::read_to_string(&second).unwrap(), "concurrent-ro");
                 std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+                // Existing destination that becomes `0444` (same inode) OR is replaced by a new
+                // `0444` file (different inode) between staging and publication must fail
+                // revalidation without overwriting it and must roll back earlier siblings.
+                for replace_inode in [false, true] {
+                    std::fs::write(&first, "original-first").unwrap();
+                    std::fs::write(&second, "original-second").unwrap();
+                    let first_dest =
+                        super::resolve_report_destination(&first, "--markdown-output", &rb_dir)
+                            .unwrap();
+                    let second_dest =
+                        super::resolve_report_destination(&second, "--json-output", &rb_dir)
+                            .unwrap();
+                    let mut staged = vec![
+                        super::stage_one_report(
+                            first.as_path(),
+                            "--markdown-output",
+                            "updated-first",
+                            first_dest,
+                            &forbidden,
+                        )
+                        .unwrap(),
+                        super::stage_one_report(
+                            second.as_path(),
+                            "--json-output",
+                            "{\"ok\":true}",
+                            second_dest,
+                            &forbidden,
+                        )
+                        .unwrap(),
+                    ];
+                    if replace_inode {
+                        let repl = rb_dir.join("replacement-ro.json");
+                        std::fs::write(&repl, "replaced-ro").unwrap();
+                        std::fs::set_permissions(&repl, std::fs::Permissions::from_mode(0o444))
+                            .unwrap();
+                        std::fs::rename(&repl, &second).unwrap();
+                    } else {
+                        std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o444))
+                            .unwrap();
+                    }
+                    let reval_err = super::publish_staged_reports_with(
+                        &mut staged,
+                        &forbidden,
+                        super::publish_staged_file,
+                    )
+                    .expect_err("mutated/chmod-0444 existing target must fail revalidation");
+                    drop(staged);
+                    assert_eq!(
+                        std::fs::read_to_string(&first).unwrap(),
+                        "original-first",
+                        "prior sibling must roll back ({reval_err:#})"
+                    );
+                    let expected_second = if replace_inode {
+                        "replaced-ro"
+                    } else {
+                        "original-second"
+                    };
+                    assert_eq!(
+                        std::fs::read_to_string(&second).unwrap(),
+                        expected_second,
+                        "concurrently protected target must remain untouched ({reval_err:#})"
+                    );
+                    std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                }
             }
         }
 

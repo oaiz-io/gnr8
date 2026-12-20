@@ -1274,7 +1274,7 @@ fn assert_stdio_conflict_rejected(root: &std::path::Path, out_dir: &std::path::P
     assert_eq!(cross_collision.status.code(), Some(2));
     let shared_text = std::fs::read_to_string(&shared_log).unwrap();
     assert!(
-        shared_text.contains("stdout and stderr resolve to the same regular file")
+        shared_text.contains("resolves to the same regular file as both stdout and stderr")
             && !shared_text.contains("use /dev/"),
         "{shared_text}"
     );
