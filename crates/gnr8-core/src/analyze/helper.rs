@@ -608,11 +608,50 @@ fn snapshot_goenv_file(goenv: &std::ffi::OsStr, target_dir: &str) -> GoEnvSnapsh
         }
     };
     match std::fs::metadata(&path) {
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => GoEnvSnapshot::Off,
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_GOENV_SNAPSHOT_BYTES => {
-            std::fs::read(&path).map_or(GoEnvSnapshot::Unbounded, GoEnvSnapshot::Bytes)
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return GoEnvSnapshot::Off,
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_GOENV_SNAPSHOT_BYTES => {}
+        _ => return GoEnvSnapshot::Unbounded,
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags, CWD};
+        use std::io::Read;
+
+        let Ok(fd) = openat(
+            CWD,
+            &path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return GoEnvSnapshot::Unbounded;
+        };
+        let file = std::fs::File::from(fd);
+        let Ok(fd_meta) = file.metadata() else {
+            return GoEnvSnapshot::Unbounded;
+        };
+        if !fd_meta.is_file() || fd_meta.len() > MAX_GOENV_SNAPSHOT_BYTES {
+            return GoEnvSnapshot::Unbounded;
         }
-        _ => GoEnvSnapshot::Unbounded,
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_GOENV_SNAPSHOT_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_GOENV_SNAPSHOT_BYTES
+        {
+            return GoEnvSnapshot::Unbounded;
+        }
+        GoEnvSnapshot::Bytes(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::read(&path).map_or(GoEnvSnapshot::Unbounded, |bytes| {
+            if bytes.len() as u64 <= MAX_GOENV_SNAPSHOT_BYTES {
+                GoEnvSnapshot::Bytes(bytes)
+            } else {
+                GoEnvSnapshot::Unbounded
+            }
+        })
     }
 }
 
@@ -982,6 +1021,27 @@ fn has_known_compiler_wrapper_name(path: &std::path::Path) -> bool {
         .any(|wrapper| lower == *wrapper || lower.contains(wrapper))
 }
 
+fn has_native_executable_magic_bytes(magic: &[u8]) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            magic,
+            [0xFE, 0xED, 0xFA, 0xCE | 0xCF]
+                | [0xCE | 0xCF, 0xFA, 0xED, 0xFE]
+                | [0xCA, 0xFE, 0xBA, 0xBE | 0xBF]
+                | [0xBE | 0xBF, 0xBA, 0xFE, 0xCA]
+        )
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        magic == [0x7F, b'E', b'L', b'F']
+    }
+    #[cfg(not(unix))]
+    {
+        magic.len() >= 2 && magic[0] == b'M' && magic[1] == b'Z'
+    }
+}
+
 #[cfg(unix)]
 fn has_verified_native_executable_magic(
     real: &std::path::Path,
@@ -1015,20 +1075,7 @@ fn has_verified_native_executable_magic(
     if file.read_exact(&mut magic).is_err() {
         return false;
     }
-    #[cfg(target_os = "macos")]
-    {
-        matches!(
-            magic,
-            [0xFE, 0xED, 0xFA, 0xCE | 0xCF]
-                | [0xCE | 0xCF, 0xFA, 0xED, 0xFE]
-                | [0xCA, 0xFE, 0xBA, 0xBE | 0xBF]
-                | [0xBE | 0xBF, 0xBA, 0xFE, 0xCA]
-        )
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        magic == [0x7F, b'E', b'L', b'F']
-    }
+    has_native_executable_magic_bytes(&magic)
 }
 
 #[cfg(unix)]
@@ -1844,10 +1891,84 @@ fn go_toolchain_with_command(mut cmd: Command) -> Result<GoToolchain, CoreError>
     go_toolchain_from_env(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Whether a bare `go` executable command name has an ambiguous `PATH` resolution (relative,
-/// empty, `..`-bearing, or special-file entry preceding it) where Rust's `execvp` and Go's
-/// lexical `exec.LookPath` could select different `go` binaries.
-fn go_executable_on_path_is_ambiguous(go_bin: &str, path_env: Option<&std::ffi::OsStr>) -> bool {
+/// Verify that the resolved `go` executable is a genuine native binary matching `GOROOT/bin/go`
+/// (not a wrapper script, a broken-shebang file that `execve` skips with `ENOENT`, or a different
+/// executable from the toolchain reported by `go env`).
+fn is_verified_go_toolchain_binary(candidate: &std::path::Path, goroot: &str) -> bool {
+    if goroot.is_empty() {
+        return false;
+    }
+    let go_exe = if cfg!(windows) { "go.exe" } else { "go" };
+    let expected_go = std::path::Path::new(goroot).join("bin").join(go_exe);
+    let Ok(real_found) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    let Ok(real_expected) = std::fs::canonicalize(&expected_go) else {
+        return false;
+    };
+    if real_found != real_expected {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags, CWD};
+        use std::io::Read;
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(expected_meta) = std::fs::symlink_metadata(&real_expected) else {
+            return false;
+        };
+        if !expected_meta.file_type().is_file() || (expected_meta.mode() & 0o002) != 0 {
+            return false;
+        }
+        let Ok(fd) = openat(
+            CWD,
+            &real_found,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return false;
+        };
+        let mut file = std::fs::File::from(fd);
+        let Ok(fd_meta) = file.metadata() else {
+            return false;
+        };
+        if !fd_meta.is_file()
+            || fd_meta.dev() != expected_meta.dev()
+            || fd_meta.ino() != expected_meta.ino()
+            || (fd_meta.mode() & 0o002) != 0
+        {
+            return false;
+        }
+        let mut magic = [0u8; 4];
+        file.read_exact(&mut magic).is_ok() && has_native_executable_magic_bytes(&magic)
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::Read;
+
+        let Ok(meta) = std::fs::metadata(&real_found) else {
+            return false;
+        };
+        if !meta.is_file() {
+            return false;
+        }
+        let Ok(mut file) = std::fs::File::open(&real_found) else {
+            return false;
+        };
+        let mut magic = [0u8; 2];
+        file.read_exact(&mut magic).is_ok() && has_native_executable_magic_bytes(&magic)
+    }
+}
+
+/// Whether `go_bin` cannot be verified as resolving unambiguously to the native `GOROOT/bin/go`
+/// executable reported by `go env` (for example due to a wrapper script, a broken-shebang script
+/// skipped by `execve`, or a relative, empty, `..`-bearing, or special-file `PATH` entry).
+fn go_executable_is_unverified(
+    go_bin: &str,
+    path_env: Option<&std::ffi::OsStr>,
+    goroot: &str,
+) -> bool {
     let bin_path = std::path::Path::new(go_bin);
     if bin_path.components().count() != 1
         || !matches!(
@@ -1855,7 +1976,7 @@ fn go_executable_on_path_is_ambiguous(go_bin: &str, path_env: Option<&std::ffi::
             Some(std::path::Component::Normal(_))
         )
     {
-        return false;
+        return !bin_path.is_absolute() || !is_verified_go_toolchain_binary(bin_path, goroot);
     }
     let Some(path_env) = path_env else {
         return true;
@@ -1865,10 +1986,10 @@ fn go_executable_on_path_is_ambiguous(go_bin: &str, path_env: Option<&std::ffi::
     }
     #[cfg(unix)]
     {
-        !matches!(
-            find_executable_on_path(go_bin, path_env),
-            PathLookup::Found(_)
-        )
+        match find_executable_on_path(go_bin, path_env) {
+            PathLookup::Found(found) => !is_verified_go_toolchain_binary(&found, goroot),
+            PathLookup::AmbiguousEntryPrecedes | PathLookup::Missing => true,
+        }
     }
     #[cfg(not(unix))]
     {
@@ -1895,14 +2016,23 @@ fn go_executable_on_path_is_ambiguous(go_bin: &str, path_env: Option<&std::ffi::
             {
                 return true;
             }
-            if has_ext && dir.join(go_bin).is_file() {
-                return false;
+            if has_ext {
+                let candidate = dir.join(go_bin);
+                if let Ok(meta) = std::fs::metadata(&candidate) {
+                    if !meta.is_dir() {
+                        return !meta.is_file()
+                            || !is_verified_go_toolchain_binary(&candidate, goroot);
+                    }
+                }
             }
-            if exts
-                .iter()
-                .any(|ext| dir.join(format!("{go_bin}{ext}")).is_file())
-            {
-                return false;
+            for ext in &exts {
+                let candidate = dir.join(format!("{go_bin}{ext}"));
+                if let Ok(meta) = std::fs::metadata(&candidate) {
+                    if !meta.is_dir() {
+                        return !meta.is_file()
+                            || !is_verified_go_toolchain_binary(&candidate, goroot);
+                    }
+                }
             }
         }
         true
@@ -1968,17 +2098,18 @@ fn go_toolchain_with_pin(
         return Ok(tc);
     }
 
-    // 3. Always verify `go` itself resolves unambiguously on `PATH` (independent of CGO_ENABLED),
-    //    so Rust's `go env` probe and `go/packages` cannot diverge on a `..`-bearing or special
-    //    `PATH` entry.
-    let go_path_ambiguous = if let Some(overridden_path) = test_go_env_override("PATH") {
-        go_executable_on_path_is_ambiguous(go_bin, Some(overridden_path.as_os_str()))
+    // 3. Always verify `go` itself resolves unambiguously to the native `GOROOT/bin/go`
+    //    executable reported by `go env` (independent of CGO_ENABLED), so wrapper scripts,
+    //    broken-shebang executables skipped by `execve`, or `..`-bearing/special `PATH` entries
+    //    cannot produce stale local or Store hits.
+    let go_unverified = if let Some(overridden_path) = test_go_env_override("PATH") {
+        go_executable_is_unverified(go_bin, Some(overridden_path.as_os_str()), &tc.goroot)
     } else if test_go_env_isolation_active() {
         false
     } else {
-        go_executable_on_path_is_ambiguous(go_bin, std::env::var_os("PATH").as_deref())
+        go_executable_is_unverified(go_bin, std::env::var_os("PATH").as_deref(), &tc.goroot)
     };
-    if go_path_ambiguous {
+    if go_unverified {
         tc.has_uncacheable_cgo_env = true;
     }
 
@@ -5924,8 +6055,8 @@ mod tests {
                 )
                 .expect("join PATH");
                 assert!(
-                    super::super::go_executable_on_path_is_ambiguous("go", Some(&joined)),
-                    "mode-0o001 go entry must be treated as ambiguous between LookPath and execve"
+                    super::super::go_executable_is_unverified("go", Some(&joined), "/usr/local/go"),
+                    "mode-0o001 go entry must be treated as unverified between LookPath and execve"
                 );
                 let _ = std::fs::set_permissions(&bad_go, std::fs::Permissions::from_mode(0o600));
             }

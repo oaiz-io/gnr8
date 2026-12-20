@@ -837,13 +837,91 @@ fn parse_replace_spec(tokens: &[String], scope: &Path) -> ParsedReplaceSpec {
     })
 }
 
+enum NonblockingFileRead {
+    Bytes(Vec<u8>),
+    NotFound,
+    UnreadableRegular,
+    SpecialOrDirectory,
+}
+
+/// Read `path` only if it resolves to a regular file, using a nonblocking open on Unix so a
+/// FIFO or special file (direct, symlinked, or swapped in concurrently) never hangs caching.
+fn read_regular_file_nonblocking(path: &Path) -> NonblockingFileRead {
+    // Stat first so device nodes (char/block/tty) are rejected without calling `open`.
+    match std::fs::metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return NonblockingFileRead::NotFound;
+        }
+        Err(_) => {
+            return match std::fs::symlink_metadata(path) {
+                Ok(meta) if meta.file_type().is_file() => NonblockingFileRead::UnreadableRegular,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    NonblockingFileRead::NotFound
+                }
+                _ => NonblockingFileRead::SpecialOrDirectory,
+            };
+        }
+        Ok(meta) if !meta.is_file() => return NonblockingFileRead::SpecialOrDirectory,
+        Ok(_) => {}
+    }
+
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags, CWD};
+        use std::io::Read;
+
+        let fd = match openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let io_err = std::io::Error::from(err);
+                return if io_err.kind() == std::io::ErrorKind::NotFound {
+                    NonblockingFileRead::NotFound
+                } else if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                    NonblockingFileRead::UnreadableRegular
+                } else {
+                    NonblockingFileRead::SpecialOrDirectory
+                };
+            }
+        };
+        let mut file = std::fs::File::from(fd);
+        let Ok(fd_meta) = file.metadata() else {
+            return NonblockingFileRead::SpecialOrDirectory;
+        };
+        if !fd_meta.is_file() {
+            return NonblockingFileRead::SpecialOrDirectory;
+        }
+        let mut bytes = Vec::new();
+        match file.read_to_end(&mut bytes) {
+            Ok(_) => NonblockingFileRead::Bytes(bytes),
+            Err(_) => NonblockingFileRead::UnreadableRegular,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::read(path) {
+            Ok(bytes) => NonblockingFileRead::Bytes(bytes),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => NonblockingFileRead::NotFound,
+            Err(_) => NonblockingFileRead::UnreadableRegular,
+        }
+    }
+}
+
 /// Every local-directory `replace` directive in `scope/go.mod`, sorted and deduplicated.
 ///
 /// Supports both single-line `replace` statements and `replace (...)` blocks, including quoted
 /// paths (`"..."` and `` `...` ``). Returns `None` if `go.mod` cannot be read or contains malformed
 /// `replace` syntax (fail-closed: decline caching rather than miss an input).
 fn parse_local_replacements(scope: &Path) -> Option<Vec<LocalReplacement>> {
-    let text = std::fs::read_to_string(scope.join("go.mod")).ok()?;
+    let NonblockingFileRead::Bytes(bytes) = read_regular_file_nonblocking(&scope.join("go.mod"))
+    else {
+        return None;
+    };
+    let text = String::from_utf8(bytes).ok()?;
     let mut replacements = Vec::new();
     let mut in_replace_block = false;
     for line in text.lines() {
@@ -906,7 +984,10 @@ fn parse_local_replacements(scope: &Path) -> Option<Vec<LocalReplacement>> {
 /// (`module ( example.org/a )`), and block form (`module (\n\texample.org/a\n)`). Fails closed
 /// (`None`) on malformed syntax, unclosed blocks, or multiple module declarations.
 fn parse_go_mod_module_path(go_mod_path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(go_mod_path).ok()?;
+    let NonblockingFileRead::Bytes(bytes) = read_regular_file_nonblocking(go_mod_path) else {
+        return None;
+    };
+    let text = String::from_utf8(bytes).ok()?;
     let mut found: Option<String> = None;
     let mut in_module_block = false;
     for line in text.lines() {
@@ -1851,13 +1932,21 @@ fn hash_go_scope_walk(
     let narrow_tests_initially = allow_test_header_narrowing && !has_swig;
 
     let mut per_file = crate::parallel::map_ordered(&sorted, |path| {
-        let Ok(bytes) = std::fs::read(path) else {
-            let unreadable_may_invoke_cgo = is_go_source_file(path) || is_go_swig_file(path);
-            return Ok((
-                UNREADABLE_FILE_DIGEST.to_string(),
-                false,
-                unreadable_may_invoke_cgo,
-            ));
+        let bytes = match read_regular_file_nonblocking(path) {
+            NonblockingFileRead::Bytes(bytes) => bytes,
+            NonblockingFileRead::SpecialOrDirectory => {
+                return Err(CoreError::Config {
+                    message: "non-regular Go build input encountered".to_string(),
+                });
+            }
+            NonblockingFileRead::NotFound | NonblockingFileRead::UnreadableRegular => {
+                let unreadable_may_invoke_cgo = is_go_source_file(path) || is_go_swig_file(path);
+                return Ok((
+                    UNREADABLE_FILE_DIGEST.to_string(),
+                    false,
+                    unreadable_may_invoke_cgo,
+                ));
+            }
         };
         if is_go_test_file(path) {
             if narrow_tests_initially {
@@ -1890,10 +1979,17 @@ fn hash_go_scope_walk(
             .filter_map(|(idx, (_, used_hdr, _))| (*used_hdr).then_some(idx))
             .collect();
         let full_digests = crate::parallel::map_ordered(&full_test_indices, |&idx| {
-            let digest = std::fs::read(&sorted[idx]).map_or_else(
-                |_| UNREADABLE_FILE_DIGEST.to_string(),
-                |bytes| digest_full_go_bytes(&bytes),
-            );
+            let digest = match read_regular_file_nonblocking(&sorted[idx]) {
+                NonblockingFileRead::Bytes(bytes) => digest_full_go_bytes(&bytes),
+                NonblockingFileRead::SpecialOrDirectory => {
+                    return Err(CoreError::Config {
+                        message: "non-regular Go test input encountered".to_string(),
+                    });
+                }
+                NonblockingFileRead::NotFound | NonblockingFileRead::UnreadableRegular => {
+                    UNREADABLE_FILE_DIGEST.to_string()
+                }
+            };
             Ok(digest)
         })
         .ok()?;
@@ -2138,10 +2234,13 @@ fn go_gin_scope_surface(input: &Path, cx: &Cx) -> Option<GoScopeSurface> {
         manifest_hasher.update(b"\0");
         manifest_hasher.update(canon_rel_dir.as_bytes());
         manifest_hasher.update(b"\0");
-        let go_mod_digest = std::fs::read(rep.dir.join("go.mod")).map_or_else(
-            |_| UNREADABLE_FILE_DIGEST.to_string(),
-            |b| digest_file_bytes(&b),
-        );
+        let go_mod_digest = match read_regular_file_nonblocking(&rep.dir.join("go.mod")) {
+            NonblockingFileRead::Bytes(b) => digest_file_bytes(&b),
+            NonblockingFileRead::NotFound => UNREADABLE_FILE_DIGEST.to_string(),
+            NonblockingFileRead::UnreadableRegular | NonblockingFileRead::SpecialOrDirectory => {
+                return None;
+            }
+        };
         manifest_hasher.update(go_mod_digest.as_bytes());
         manifest_hasher.update(b"\0");
         if !is_covered_by_main_scope_walk(&scope, &rep.dir) {
@@ -17519,6 +17618,273 @@ func (s Server) create(c *gin.Context) {
             None,
             Some(&prepend(fifo_drv_dir)),
         ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_wrapper_go_declines_local_and_store_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let Some(real_go) = crate::analyze::helper::test_find_executable_on_path("go") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-wrapper-list-tag-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        for sub in ["app", "wrap", "store"] {
+            std::fs::create_dir_all(root.join(sub)).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let app = root.join("app");
+        let wrap = root.join("wrap");
+        let store_dir = root.join("store");
+
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            app.join("api.go"),
+            "package app\n\ntype BaseDTO struct {\n\tID string `json:\"id\"`\n}\n",
+        )
+        .expect("write api.go");
+        std::fs::write(
+            app.join("preview.go"),
+            "//go:build preview\n\npackage app\n\ntype PreviewDTO struct {\n\tFlag bool `json:\"flag\"`\n}\n",
+        )
+        .expect("write preview.go");
+
+        // Wrapper passes `go env` through unmodified and adds `-tags=preview` only on `go list`.
+        let wrapper_go = wrap.join("go");
+        std::fs::write(
+            &wrapper_go,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  shift\n  exec '{}' list -tags=preview \"$@\"\nfi\nexec '{}' \"$@\"\n",
+                real_go.display(),
+                real_go.display(),
+            ),
+        )
+        .expect("write go wrapper");
+        std::fs::set_permissions(&wrapper_go, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod go wrapper");
+
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        let wrapped_path =
+            std::env::join_paths(std::iter::once(wrap).chain(std::env::split_paths(&sys_path)))
+                .expect("join wrapped PATH");
+        let store = crate::store::Store::at(store_dir.clone());
+        let cx = Cx::new(app.clone());
+        let src = GoGin::new().inputs(["."]);
+
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), wrapped_path),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let wrapped_graph = src.load(&cx, Some(&store)).expect("wrapped load");
+            assert!(
+                wrapped_graph.schemas.iter().any(|s| s.id == "PreviewDTO"),
+                "wrapper run must observe PreviewDTO"
+            );
+            assert_eq!(
+                go_gin_cache_entries(&cx).len(),
+                0,
+                "wrapped go must not populate local cache"
+            );
+            assert!(
+                !store_dir.join("sources").join("go-gin").exists(),
+                "wrapped go must not publish to Store"
+            );
+        }
+
+        // Ordinary PATH must not observe stale PreviewDTO from either local cache or Store.
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), sys_path),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let clean_graph = src.load(&cx, Some(&store)).expect("clean load");
+            assert!(
+                !clean_graph.schemas.iter().any(|s| s.id == "PreviewDTO"),
+                "ordinary PATH must not receive stale PreviewDTO from local cache or Store"
+            );
+            assert_eq!(go_gin_cache_entries(&cx).len(), 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_broken_shebang_go_bypasses_warm_local_and_store_cache() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-broken-shebang-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        for sub in ["app", "badbin", "store"] {
+            std::fs::create_dir_all(root.join(sub)).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let app = root.join("app");
+        let badbin = root.join("badbin");
+        let store_dir = root.join("store");
+
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            app.join("api.go"),
+            "package app\n\ntype BaseDTO struct {\n\tID string `json:\"id\"`\n}\n",
+        )
+        .expect("write api.go");
+
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        let store = crate::store::Store::at(store_dir.clone());
+        let cx = Cx::new(app.clone());
+        let src = GoGin::new().inputs(["."]);
+
+        // 1. Warm both local cache and Store under ordinary PATH.
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), sys_path.clone()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let warmed = src.load(&cx, Some(&store)).expect("warm baseline");
+            assert!(warmed.schemas.iter().any(|s| s.id == "BaseDTO"));
+            assert_eq!(go_gin_cache_entries(&cx).len(), 1);
+            assert!(store_dir.join("sources").join("go-gin").exists());
+        }
+
+        // 2. Prepend an executable `go` with a nonexistent shebang interpreter.
+        let bad_go = badbin.join("go");
+        std::fs::write(&bad_go, "#!/nonexistent/gnr8-missing-interp\n").expect("write bad go");
+        std::fs::set_permissions(&bad_go, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod bad go");
+        let bad_path =
+            std::env::join_paths(std::iter::once(badbin).chain(std::env::split_paths(&sys_path)))
+                .expect("join bad PATH");
+
+        let _env = crate::analyze::helper::test_override_go_env(vec![
+            ("PATH".to_string(), bad_path),
+            ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+            ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+        ]);
+        // Warm local cache + Store must be bypassed, failing identically to fresh extraction.
+        let warm_err = src
+            .load(&cx, Some(&store))
+            .expect_err("broken-shebang go must bypass warm local cache");
+        assert!(
+            matches!(warm_err, crate::CoreError::HelperExit { .. }),
+            "expected HelperExit from warm local cache run, got {warm_err:?}"
+        );
+
+        // Removing local cache must still bypass warm Store.
+        let _ = std::fs::remove_dir_all(app.join(".gnr8"));
+        let store_err = src
+            .load(&cx, Some(&store))
+            .expect_err("broken-shebang go must bypass warm Store");
+        assert!(
+            matches!(store_err, crate::CoreError::HelperExit { .. }),
+            "expected HelperExit from warm Store run, got {store_err:?}"
+        );
+
+        // Fresh uncached control matches.
+        let fresh_err = src
+            .load(&cx, None)
+            .expect_err("broken-shebang go must fail fresh load");
+        assert!(
+            matches!(fresh_err, crate::CoreError::HelperExit { .. }),
+            "expected HelperExit from fresh run, got {fresh_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_unused_replacement_fifo_go_mod_declines_cache_without_hanging() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-rep-fifo-gomod-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let app = root.join("app");
+        let unused = root.join("unused");
+        let store_dir = root.join("store");
+        std::fs::create_dir_all(&app).expect("mkdir app");
+        std::fs::create_dir_all(&unused).expect("mkdir unused");
+        std::fs::create_dir_all(&store_dir).expect("mkdir store");
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let app = root.join("app");
+        let unused = root.join("unused");
+        let store_dir = root.join("store");
+
+        std::fs::write(
+            app.join("go.mod"),
+            "module example.org/app\n\ngo 1.22\n\nreplace example.org/unused => ../unused\n",
+        )
+        .expect("write go.mod");
+        std::fs::write(
+            app.join("api.go"),
+            "package app\n\ntype Item struct {\n\tID string `json:\"id\"`\n}\n",
+        )
+        .expect("write api.go");
+        let status = std::process::Command::new("mkfifo")
+            .args(["-m", "644"])
+            .arg(unused.join("go.mod"))
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let app_for_thread = app.clone();
+        let store_for_thread = store_dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let cx = Cx::new(app_for_thread);
+            let store = crate::store::Store::at(store_for_thread);
+            let res = GoGin::new().inputs(["."]).load(&cx, Some(&store));
+            let local_entries = go_gin_cache_entries(&cx).len();
+            let _ = tx.send((res, local_entries));
+        });
+
+        let (loaded, local_entries) = rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .expect("unused replacement FIFO go.mod must not block GoGin::load");
+        let graph = loaded.expect("load with unused replacement FIFO go.mod must succeed");
+        assert!(graph.schemas.iter().any(|s| s.id == "Item"));
+        assert!(!graph
+            .diagnostics
+            .iter()
+            .any(|d| d.code.starts_with("source.load.")));
+        assert_eq!(
+            local_entries, 0,
+            "FIFO replacement go.mod must decline local caching"
+        );
+        assert!(
+            !store_dir.join("sources").join("go-gin").exists(),
+            "FIFO replacement go.mod must decline Store publication"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
