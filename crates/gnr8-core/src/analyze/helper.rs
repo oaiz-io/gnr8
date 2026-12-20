@@ -304,6 +304,8 @@ pub(crate) struct GoExtractOutput {
     pub(crate) loaded_gomodcache_rel_dirs: Vec<String>,
     pub(crate) loaded_gomodcache_meta_rel_paths: Vec<String>,
     pub(crate) loaded_gomodcache_shadow_rel_paths: Vec<String>,
+    pub(crate) loaded_goroot_embed_rel_files: Vec<String>,
+    pub(crate) loaded_gomodcache_embed_rel_files: Vec<String>,
     pub(crate) loaded_external_deps_digest: String,
     pub(crate) loaded_package_paths: Vec<String>,
     pub(crate) loaded_has_cgo: bool,
@@ -334,6 +336,10 @@ struct GoExtractWire {
     #[serde(default)]
     loaded_gomodcache_shadow_rel_paths: Vec<String>,
     #[serde(default)]
+    loaded_goroot_embed_rel_files: Vec<String>,
+    #[serde(default)]
+    loaded_gomodcache_embed_rel_files: Vec<String>,
+    #[serde(default)]
     loaded_external_deps_digest: String,
     #[serde(default)]
     loaded_package_paths: Vec<String>,
@@ -362,6 +368,8 @@ impl From<GoExtractWire> for GoExtractOutput {
             loaded_gomodcache_rel_dirs: wire.loaded_gomodcache_rel_dirs,
             loaded_gomodcache_meta_rel_paths: wire.loaded_gomodcache_meta_rel_paths,
             loaded_gomodcache_shadow_rel_paths: wire.loaded_gomodcache_shadow_rel_paths,
+            loaded_goroot_embed_rel_files: wire.loaded_goroot_embed_rel_files,
+            loaded_gomodcache_embed_rel_files: wire.loaded_gomodcache_embed_rel_files,
             loaded_external_deps_digest: wire.loaded_external_deps_digest,
             loaded_package_paths: wire.loaded_package_paths,
             loaded_has_cgo: wire.loaded_has_cgo,
@@ -820,6 +828,9 @@ fn finish_goenv_preflight_line(
     key: PreflightEnvKey,
     val_buf: &mut Vec<u8>,
 ) {
+    // Match Go's `initEnvCache`: Unix splits `GOENV` strictly on `\n` and preserves trailing `\r`
+    // in values (e.g. `GOROOT=/tmp/dir\r`), whereas Windows strips CRLF `\r`.
+    #[cfg(windows)]
     if val_buf.last() == Some(&b'\r') {
         val_buf.pop();
     }
@@ -1001,6 +1012,32 @@ fn extract_goflags_path_flag(goflags: &std::ffi::OsStr, flag_name: &str) -> Opti
     found
 }
 
+fn resolve_go_preflight_path_variants(target_dir: &str, raw: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let direct = resolve_relative_to(target_dir, raw.to_path_buf());
+    let cleaned_after = lexical_clean_path(&direct);
+    let cleaned_before = resolve_relative_to(target_dir, lexical_clean_path(raw));
+    for cand in [cleaned_after, cleaned_before, direct] {
+        push_unique_path(&mut out, cand);
+    }
+    out
+}
+
+fn reject_blocking_special_go_path_variants(
+    label: &str,
+    target_dir: &str,
+    raw: &std::path::Path,
+) -> Result<PathBuf, CoreError> {
+    let variants = resolve_go_preflight_path_variants(target_dir, raw);
+    for cand in &variants {
+        reject_blocking_special_go_file(label, cand)?;
+    }
+    Ok(variants
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| resolve_relative_to(target_dir, raw.to_path_buf())))
+}
+
 fn parse_overlay_replace_entries(
     overlay_path: &std::path::Path,
     target_dir: &str,
@@ -1019,8 +1056,11 @@ fn parse_overlay_replace_entries(
         if let serde_json::Value::Object(map) = v {
             for (orig, disk_val) in map {
                 if let Some(disk) = disk_val.as_str().filter(|s| !s.is_empty()) {
-                    let resolved = resolve_relative_to(target_dir, PathBuf::from(disk));
-                    out.push((orig, resolved));
+                    for resolved in
+                        resolve_go_preflight_path_variants(target_dir, std::path::Path::new(disk))
+                    {
+                        out.push((orig.clone(), resolved));
+                    }
                 }
             }
         }
@@ -1032,6 +1072,7 @@ struct ResolvedGoPreflightEnv {
     gowork_off: bool,
     explicit_goworks: Vec<PathBuf>,
     gomodcache: Option<PathBuf>,
+    mod_flag: Option<String>,
     modfile: Option<PathBuf>,
     overlay_replacements: Vec<(String, PathBuf)>,
 }
@@ -1063,10 +1104,9 @@ fn resolve_go_preflight_env(
     .into_iter()
     .flatten()
     {
-        push_unique_path(
-            &mut goroot_candidates,
-            resolve_relative_to(target_dir, lexical_clean_path(&PathBuf::from(explicit))),
-        );
+        for cand in resolve_go_preflight_path_variants(target_dir, &PathBuf::from(explicit)) {
+            push_unique_path(&mut goroot_candidates, cand);
+        }
     }
     if goroot_candidates.is_empty() {
         goroot_candidates = implicit_goroot_candidates_from_go_bin(go_bin);
@@ -1088,11 +1128,15 @@ fn resolve_go_preflight_env(
         if gowork == std::ffi::OsStr::new("off") {
             gowork_off = true;
         } else if gowork != std::ffi::OsStr::new("auto") {
-            let gowork_path = resolve_relative_to(target_dir, PathBuf::from(gowork));
-            reject_blocking_special_go_file("GOWORK", &gowork_path)?;
-            reject_blocking_special_go_file(
+            let gowork_path = reject_blocking_special_go_path_variants(
+                "GOWORK",
+                target_dir,
+                &PathBuf::from(&gowork),
+            )?;
+            let _ = reject_blocking_special_go_path_variants(
                 "go.work.sum",
-                &append_os_suffix(&gowork_path, ".sum"),
+                target_dir,
+                &append_os_suffix(&PathBuf::from(&gowork), ".sum"),
             )?;
             push_unique_path(&mut explicit_goworks, gowork_path);
         }
@@ -1102,11 +1146,15 @@ fn resolve_go_preflight_env(
                 if gowork == std::ffi::OsStr::new("off") {
                     gowork_off = true;
                 } else if gowork != std::ffi::OsStr::new("auto") {
-                    let gowork_path = resolve_relative_to(target_dir, PathBuf::from(gowork));
-                    reject_blocking_special_go_file("GOWORK", &gowork_path)?;
-                    reject_blocking_special_go_file(
+                    let gowork_path = reject_blocking_special_go_path_variants(
+                        "GOWORK",
+                        target_dir,
+                        &PathBuf::from(gowork),
+                    )?;
+                    let _ = reject_blocking_special_go_path_variants(
                         "go.work.sum",
-                        &append_os_suffix(&gowork_path, ".sum"),
+                        target_dir,
+                        &append_os_suffix(&PathBuf::from(gowork), ".sum"),
                     )?;
                     push_unique_path(&mut explicit_goworks, gowork_path);
                 }
@@ -1119,18 +1167,26 @@ fn resolve_go_preflight_env(
         .or_else(|| user_goenv.goflags.clone())
         .or_else(|| goroot_envs.iter().find_map(|e| e.goflags.clone()));
 
+    let mut mod_flag = None;
     let mut modfile = None;
     let mut overlay_replacements = Vec::new();
     if let Some(goflags) = eff_goflags.as_deref() {
+        if let Some(raw_mod) = extract_goflags_path_flag(goflags, "mod") {
+            mod_flag = raw_mod.to_str().map(str::to_string);
+        }
         if let Some(raw_mf) = extract_goflags_path_flag(goflags, "modfile") {
-            let resolved_mf = resolve_relative_to(target_dir, raw_mf);
-            reject_blocking_special_go_file("-modfile", &resolved_mf)?;
-            reject_blocking_special_go_file("-modfile .sum", &modfile_sum_path(&resolved_mf))?;
+            let resolved_mf =
+                reject_blocking_special_go_path_variants("-modfile", target_dir, &raw_mf)?;
+            let _ = reject_blocking_special_go_path_variants(
+                "-modfile .sum",
+                target_dir,
+                &modfile_sum_path(&raw_mf),
+            )?;
             modfile = Some(resolved_mf);
         }
         if let Some(raw_ov) = extract_goflags_path_flag(goflags, "overlay") {
-            let resolved_ov = resolve_relative_to(target_dir, raw_ov);
-            reject_blocking_special_go_file("-overlay", &resolved_ov)?;
+            let resolved_ov =
+                reject_blocking_special_go_path_variants("-overlay", target_dir, &raw_ov)?;
             overlay_replacements = parse_overlay_replace_entries(&resolved_ov, target_dir);
             for (_, disk_path) in &overlay_replacements {
                 reject_blocking_special_go_file("-overlay replacement", disk_path)?;
@@ -1164,6 +1220,7 @@ fn resolve_go_preflight_env(
         gowork_off,
         explicit_goworks,
         gomodcache,
+        mod_flag,
         modfile,
         overlay_replacements,
     })
@@ -1515,6 +1572,130 @@ fn resolve_remote_pkg_in_gomodcache(
     out
 }
 
+fn scan_matching_module_pkg(
+    pkg: &str,
+    mod_path: &str,
+    mod_root: &std::path::Path,
+    visited_local_pkgs: &mut std::collections::HashSet<(PathBuf, bool)>,
+    pkg_queue: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let is_wildcard = pkg == "all" || pkg.contains("...");
+    let sub_opt = if is_wildcard {
+        crate::sdk::builtins::pattern_may_match_module(pkg, mod_path).then(|| {
+            let head = pkg.split("...").next().unwrap_or(pkg);
+            head.strip_prefix(mod_path).unwrap_or("").trim_matches('/')
+        })
+    } else if pkg == mod_path {
+        Some("")
+    } else {
+        pkg.strip_prefix(mod_path)
+            .and_then(|rest| rest.strip_prefix('/'))
+    };
+    if let Some(sub) = sub_opt {
+        let pkg_dir = if sub.is_empty() {
+            mod_root.to_path_buf()
+        } else {
+            mod_root.join(sub)
+        };
+        if std::fs::metadata(&pkg_dir).is_ok_and(|m| m.is_dir()) {
+            let key = std::fs::canonicalize(&pkg_dir).unwrap_or_else(|_| pkg_dir.clone());
+            if visited_local_pkgs.insert((key, is_wildcard)) {
+                if is_wildcard {
+                    let _ = walk_go_dir_for_blocking_inputs(&pkg_dir, true, false, pkg_queue)?;
+                } else {
+                    scan_single_go_pkg_dir_for_blocking_inputs(&pkg_dir, pkg_queue)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// For `go < 1.17` (or omitted `go` directive) outside vendor/workspace mode, Go builds the full
+/// unpruned module graph eagerly and opens `go.mod` / download `.mod` for EVERY required module,
+/// even unimported ones. Check those manifests non-blockingly using Go's `exact > wildcard`
+/// replacement precedence before spawning Go.
+fn reject_blocking_eager_module_graph(
+    active_go_mod: &std::path::Path,
+    base_dir: &std::path::Path,
+    gomodcache: Option<&std::path::Path>,
+) -> Result<(), CoreError> {
+    let Some(root_info) =
+        crate::sdk::builtins::parse_go_mod_eager_graph_info(active_go_mod, base_dir)
+    else {
+        return Ok(());
+    };
+    let mut queue = root_info.requires;
+    let mut seen_local: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut seen_remote: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    while let Some((mod_path, mod_ver)) = queue.pop() {
+        let matched = root_info
+            .exact_replaces
+            .get(&(mod_path.clone(), mod_ver.clone()))
+            .or_else(|| root_info.any_replaces.get(&mod_path));
+        match matched {
+            Some(crate::sdk::builtins::GoModReplaceDest::Local(rep_dir)) => {
+                let rep_gomod = rep_dir.join("go.mod");
+                reject_blocking_special_go_file("eager replacement go.mod", &rep_gomod)?;
+                let key = std::fs::canonicalize(rep_dir).unwrap_or_else(|_| rep_dir.clone());
+                if seen_local.insert(key) {
+                    if let Some(sub) =
+                        crate::sdk::builtins::parse_go_mod_eager_graph_info(&rep_gomod, rep_dir)
+                    {
+                        queue.extend(sub.requires);
+                    }
+                }
+            }
+            Some(crate::sdk::builtins::GoModReplaceDest::Remote(eff_mod, eff_ver)) => {
+                if let Some(mc) = gomodcache {
+                    let key = (eff_mod.clone(), eff_ver.clone());
+                    if seen_remote.insert(key) {
+                        let dl_mod = mc
+                            .join("cache")
+                            .join("download")
+                            .join(crate::sdk::builtins::escape_go_mod_cache_string(eff_mod))
+                            .join("@v")
+                            .join(format!(
+                                "{}.mod",
+                                crate::sdk::builtins::escape_go_mod_cache_string(eff_ver)
+                            ));
+                        reject_blocking_special_go_file("eager remote .mod", &dl_mod)?;
+                        if let Some(sub) =
+                            crate::sdk::builtins::parse_go_mod_eager_graph_info(&dl_mod, mc)
+                        {
+                            queue.extend(sub.requires);
+                        }
+                    }
+                }
+            }
+            None => {
+                if let Some(mc) = gomodcache {
+                    let key = (mod_path.clone(), mod_ver.clone());
+                    if seen_remote.insert(key) {
+                        let dl_mod = mc
+                            .join("cache")
+                            .join("download")
+                            .join(crate::sdk::builtins::escape_go_mod_cache_string(&mod_path))
+                            .join("@v")
+                            .join(format!(
+                                "{}.mod",
+                                crate::sdk::builtins::escape_go_mod_cache_string(&mod_ver)
+                            ));
+                        reject_blocking_special_go_file("eager remote .mod", &dl_mod)?;
+                        if let Some(sub) =
+                            crate::sdk::builtins::parse_go_mod_eager_graph_info(&dl_mod, mc)
+                        {
+                            queue.extend(sub.requires);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 fn reject_blocking_reachable_packages(
     target_dir: &std::path::Path,
@@ -1555,49 +1736,16 @@ fn reject_blocking_reachable_packages(
 
     while !pkg_queue.is_empty() || !rep_queue.is_empty() {
         while let Some(pkg) = pkg_queue.pop() {
-            // Follow explicit imports and import-path patterns into main/workspace modules,
-            // including symlinked package directories that `./...` walks do not recurse into.
+            // Follow explicit imports and import-path patterns into main/workspace modules and
+            // local replacements, including symlinked package directories that `./...` walks skip.
             for (mod_path, mod_root) in local_modules {
-                let is_wildcard = pkg == "all" || pkg.contains("...");
-                let sub_opt = if is_wildcard {
-                    crate::sdk::builtins::pattern_may_match_module(&pkg, mod_path).then(|| {
-                        let head = pkg.split("...").next().unwrap_or(&pkg);
-                        head.strip_prefix(mod_path.as_str())
-                            .unwrap_or("")
-                            .trim_matches('/')
-                    })
-                } else if pkg == *mod_path {
-                    Some("")
-                } else {
-                    pkg.strip_prefix(mod_path.as_str())
-                        .and_then(|rest| rest.strip_prefix('/'))
-                };
-                if let Some(sub) = sub_opt {
-                    let pkg_dir = if sub.is_empty() {
-                        mod_root.clone()
-                    } else {
-                        mod_root.join(sub)
-                    };
-                    if std::fs::metadata(&pkg_dir).is_ok_and(|m| m.is_dir()) {
-                        let key =
-                            std::fs::canonicalize(&pkg_dir).unwrap_or_else(|_| pkg_dir.clone());
-                        if visited_local_pkgs.insert((key, is_wildcard)) {
-                            if is_wildcard {
-                                let _ = walk_go_dir_for_blocking_inputs(
-                                    &pkg_dir,
-                                    true,
-                                    false,
-                                    &mut pkg_queue,
-                                )?;
-                            } else {
-                                scan_single_go_pkg_dir_for_blocking_inputs(
-                                    &pkg_dir,
-                                    &mut pkg_queue,
-                                )?;
-                            }
-                        }
-                    }
-                }
+                scan_matching_module_pkg(
+                    &pkg,
+                    mod_path,
+                    mod_root,
+                    &mut visited_local_pkgs,
+                    &mut pkg_queue,
+                )?;
             }
             for (mod_path, rep_dir) in local_reps {
                 if crate::sdk::builtins::pattern_may_match_module(&pkg, mod_path) {
@@ -1605,6 +1753,13 @@ fn reject_blocking_reachable_packages(
                     if checked_reps.insert(key) {
                         rep_queue.push(rep_dir.clone());
                     }
+                    scan_matching_module_pkg(
+                        &pkg,
+                        mod_path,
+                        rep_dir,
+                        &mut visited_local_pkgs,
+                        &mut pkg_queue,
+                    )?;
                 }
             }
             if let Some(mc) = gomodcache {
@@ -1687,6 +1842,12 @@ fn reject_blocking_go_source_inputs_with_pin(
         cur = dir.parent();
     }
     let walk_root = module_root.unwrap_or_else(|| target_dir.to_path_buf());
+    let active_go_mod = preflight
+        .modfile
+        .clone()
+        .unwrap_or_else(|| walk_root.join("go.mod"));
+    let root_go_version = crate::sdk::builtins::parse_go_mod_go_version(&active_go_mod);
+
     let mut local_modules: Vec<(String, PathBuf)> = Vec::new();
     let mut local_reps = Vec::new();
     let mut remote_requires = Vec::new();
@@ -1776,6 +1937,41 @@ fn reject_blocking_go_source_inputs_with_pin(
         }
     }
 
+    // Detect vendor mode (explicit `-mod=vendor`, or automatic `vendor/modules.txt` for
+    // `go >= 1.14` / workspace when `-mod=` is not explicitly overridden). In vendor mode Go
+    // resolves non-main dependencies strictly from `vendor/` and ignores external replacements
+    // and `GOMODCACHE`.
+    let vendor_mode = match preflight.mod_flag.as_deref() {
+        Some("vendor") => true,
+        Some(_) => false,
+        None => {
+            let vendor_base = if let Some(gw) = gowork_paths.first() {
+                gw.parent().map(std::path::Path::to_path_buf)
+            } else if root_go_version.is_some_and(|v| v >= (1, 14)) {
+                Some(walk_root.clone())
+            } else {
+                None
+            };
+            vendor_base.is_some_and(|base| {
+                std::fs::metadata(base.join("vendor").join("modules.txt"))
+                    .is_ok_and(|m| m.is_file())
+            })
+        }
+    };
+
+    if vendor_mode {
+        local_reps.clear();
+    } else if gowork_paths.is_empty()
+        && active_go_mod.is_file()
+        && root_go_version.is_none_or(|v| v < (1, 17))
+    {
+        reject_blocking_eager_module_graph(
+            &active_go_mod,
+            &walk_root,
+            preflight.gomodcache.as_deref(),
+        )?;
+    }
+
     let collect_now = !local_reps.is_empty() || !work_use_dirs.is_empty();
     let mut saw_symlink_dir =
         walk_go_dir_for_blocking_inputs(&walk_root, collect_now, true, &mut imports)?;
@@ -1814,12 +2010,15 @@ fn reject_blocking_go_source_inputs_with_pin(
     if local_reps.is_empty() && !saw_symlink_dir {
         return Ok(());
     }
+    let effective_gomodcache = (!vendor_mode)
+        .then_some(preflight.gomodcache.as_deref())
+        .flatten();
     reject_blocking_reachable_packages(
         target_dir,
         &local_modules,
         &local_reps,
         &remote_requires,
-        preflight.gomodcache.as_deref(),
+        effective_gomodcache,
         &imports,
         package_patterns,
     )

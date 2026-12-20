@@ -31,7 +31,8 @@ const loadMode = packages.NeedName |
 	packages.NeedTypesSizes |
 	packages.NeedSyntax |
 	packages.NeedTypesInfo |
-	packages.NeedModule
+	packages.NeedModule |
+	packages.NeedEmbedFiles
 
 // LoadError is a structured per-package error the caller turns into a diagnostic
 // (GO-06): packages.Load reports per-package errors instead of failing hard, so
