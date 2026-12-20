@@ -163,8 +163,16 @@ impl ExtractorIdentity {
         self.toolchain.has_uncacheable_cgo_env
     }
 
+    /// Content digest (BLAKE3 hex) of the verified native `go` executable (`GOROOT/bin/go`) that
+    /// answered the toolchain probe, hashed into Go source-analysis cache keys and revalidated
+    /// across extraction.
+    pub(crate) fn go_binary_digest(&self) -> &str {
+        &self.toolchain.go_binary_digest
+    }
+
     /// Re-probe `go env -json` for `target_dir` under `pin` and confirm that the pinned `GOENV`
-    /// state reproduces the exact toolchain reading recorded before extraction.
+    /// state reproduces the exact toolchain reading and verified `go` binary recorded before
+    /// extraction.
     fn matches_pinned_env(&self, target_dir: &str, pin: &TempGoEnvPin) -> bool {
         let Ok(after) = go_toolchain_with_pin("go", target_dir, Some(pin)) else {
             return false;
@@ -176,6 +184,7 @@ impl ExtractorIdentity {
             && after.gomodcache == self.toolchain.gomodcache
             && after.gowork == self.toolchain.gowork
             && after.gomod == self.toolchain.gomod
+            && after.go_binary_digest == self.toolchain.go_binary_digest
             && !after.has_uncacheable_goflags
             && !after.has_uncacheable_cgo_env
     }
@@ -239,6 +248,7 @@ impl ExtractorIdentity {
                 has_uncacheable_cgo_env,
                 goenv: std::ffi::OsString::new(),
                 goenv_snapshot: GoEnvSnapshot::Off,
+                go_binary_digest: String::new(),
             },
             binary: PathBuf::new(),
             binary_len: 0,
@@ -357,7 +367,7 @@ impl TempGoEnvPin {
                     }
                 }
             }
-            GoEnvSnapshot::Unbounded => Self {
+            GoEnvSnapshot::Unbounded | GoEnvSnapshot::SpecialFile => Self {
                 env_value: None,
                 temp_file: None,
             },
@@ -484,6 +494,9 @@ pub(crate) fn run_goextract_with_identity(
     schema_patterns: &[String],
 ) -> Result<GoExtractOutput, CoreError> {
     let goenv_pin = TempGoEnvPin::from_snapshot(&identity.toolchain.goenv_snapshot);
+    if !goenv_pin.is_pinned() {
+        reject_blocking_goenv_before_spawn(target_dir)?;
+    }
     let mut cmd = build_goextract_invocation(
         &identity.binary,
         target_dir,
@@ -591,24 +604,115 @@ enum GoEnvSnapshot {
     Off,
     Bytes(Vec<u8>),
     Unbounded,
+    SpecialFile,
 }
 
 const MAX_GOENV_SNAPSHOT_BYTES: u64 = 1024 * 1024;
+
+fn effective_env_os(var: &str) -> Option<std::ffi::OsString> {
+    if let Some(overridden) = test_go_env_override(var) {
+        return Some(overridden);
+    }
+    if test_go_env_isolation_active() && var == "GOENV" {
+        return Some(std::ffi::OsString::from("off"));
+    }
+    std::env::var_os(var)
+}
+
+fn resolve_relative_to(base: &str, raw: PathBuf) -> PathBuf {
+    if raw.is_absolute() {
+        raw
+    } else {
+        std::path::Path::new(base).join(raw)
+    }
+}
+
+/// Compute the candidate `GOENV` file path that `cmd/go` itself will attempt to open (matching
+/// Go's `cmd/go/internal/cfg.envFile()`), so blocking special files such as FIFOs can be rejected
+/// before spawning `go env` or `goextract`.
+fn effective_goenv_candidate(target_dir: &str) -> Option<PathBuf> {
+    if let Some(goenv) = effective_env_os("GOENV") {
+        if !goenv.is_empty() {
+            if goenv == std::ffi::OsStr::new("off") {
+                return None;
+            }
+            return Some(resolve_relative_to(target_dir, PathBuf::from(goenv)));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        effective_env_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                resolve_relative_to(
+                    target_dir,
+                    PathBuf::from(home)
+                        .join("Library")
+                        .join("Application Support")
+                        .join("go")
+                        .join("env"),
+                )
+            })
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = effective_env_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+            return Some(resolve_relative_to(
+                target_dir,
+                PathBuf::from(xdg).join("go").join("env"),
+            ));
+        }
+        effective_env_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(|home| {
+                resolve_relative_to(
+                    target_dir,
+                    PathBuf::from(home).join(".config").join("go").join("env"),
+                )
+            })
+    }
+    #[cfg(windows)]
+    {
+        effective_env_os("AppData")
+            .filter(|v| !v.is_empty())
+            .map(|appdata| {
+                resolve_relative_to(target_dir, PathBuf::from(appdata).join("go").join("env"))
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = target_dir;
+        None
+    }
+}
+
+fn reject_blocking_goenv_file(path: &std::path::Path) -> Result<(), CoreError> {
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() && !meta.is_dir() => Err(CoreError::Config {
+            message: format!(
+                "GOENV path '{}' is a non-regular special file (such as a FIFO or device) and cannot be read safely",
+                path.display()
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
+fn reject_blocking_goenv_before_spawn(target_dir: &str) -> Result<(), CoreError> {
+    if let Some(candidate) = effective_goenv_candidate(target_dir) {
+        reject_blocking_goenv_file(&candidate)?;
+    }
+    Ok(())
+}
 
 fn snapshot_goenv_file(goenv: &std::ffi::OsStr, target_dir: &str) -> GoEnvSnapshot {
     if goenv.is_empty() || goenv == std::ffi::OsStr::new("off") {
         return GoEnvSnapshot::Off;
     }
-    let path = {
-        let raw = std::path::Path::new(goenv);
-        if raw.is_absolute() {
-            raw.to_path_buf()
-        } else {
-            std::path::Path::new(target_dir).join(raw)
-        }
-    };
+    let path = resolve_relative_to(target_dir, PathBuf::from(goenv));
     match std::fs::metadata(&path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return GoEnvSnapshot::Off,
+        Ok(meta) if !meta.is_file() && !meta.is_dir() => return GoEnvSnapshot::SpecialFile,
         Ok(meta) if meta.is_file() && meta.len() <= MAX_GOENV_SNAPSHOT_BYTES => {}
         _ => return GoEnvSnapshot::Unbounded,
     }
@@ -629,7 +733,14 @@ fn snapshot_goenv_file(goenv: &std::ffi::OsStr, target_dir: &str) -> GoEnvSnapsh
         let Ok(fd_meta) = file.metadata() else {
             return GoEnvSnapshot::Unbounded;
         };
-        if !fd_meta.is_file() || fd_meta.len() > MAX_GOENV_SNAPSHOT_BYTES {
+        if !fd_meta.is_file() {
+            return if fd_meta.is_dir() {
+                GoEnvSnapshot::Unbounded
+            } else {
+                GoEnvSnapshot::SpecialFile
+            };
+        }
+        if fd_meta.len() > MAX_GOENV_SNAPSHOT_BYTES {
             return GoEnvSnapshot::Unbounded;
         }
         let mut bytes = Vec::new();
@@ -709,8 +820,10 @@ struct GoToolchain {
     /// `GOENV=off`). Excluded from cache identity keys; used to pin `goextract` and revalidate
     /// against concurrent `GOENV` edits.
     goenv: std::ffi::OsString,
-    /// Exact bytes of `goenv` captured at probe time (or `Off`/`Unbounded`).
+    /// Exact bytes of `goenv` captured at probe time (or `Off`/`Unbounded`/`SpecialFile`).
     goenv_snapshot: GoEnvSnapshot,
+    /// BLAKE3 hex content digest of the verified native `go` executable (`GOROOT/bin/go`).
+    go_binary_digest: String,
 }
 
 /// All Go architecture feature build-tag settings (`go help buildconstraint`).
@@ -1269,6 +1382,7 @@ fn probe_goenv_path(
     go_bin: &str,
     target_dir: &str,
 ) -> Result<Option<std::ffi::OsString>, CoreError> {
+    reject_blocking_goenv_before_spawn(target_dir)?;
     let mut cmd = Command::new(go_bin);
     cmd.args([
         "env",
@@ -1321,6 +1435,9 @@ fn probe_noncostly_toolchain(
     target_dir: &str,
     pin: Option<&TempGoEnvPin>,
 ) -> Result<GoToolchain, CoreError> {
+    if pin.is_none() {
+        reject_blocking_goenv_before_spawn(target_dir)?;
+    }
     let mut cmd = Command::new(go_bin);
     cmd.args(["env", "-json", "-changed=false", "-u=false", "-w=false"])
         .args(GO_ENV_SETTINGS)
@@ -1875,6 +1992,7 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         has_uncacheable_cgo_env,
         goenv,
         goenv_snapshot: GoEnvSnapshot::Off,
+        go_binary_digest: String::new(),
     })
 }
 
@@ -1891,23 +2009,43 @@ fn go_toolchain_with_command(mut cmd: Command) -> Result<GoToolchain, CoreError>
     go_toolchain_from_env(&String::from_utf8_lossy(&output.stdout))
 }
 
+/// Hash the remainder of an already-opened verified native executable descriptor after its magic
+/// prefix was checked, returning the full BLAKE3 hex digest.
+fn hash_verified_executable_stream(
+    file: &mut std::fs::File,
+    magic_prefix: &[u8],
+) -> Option<String> {
+    use std::io::Read;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(magic_prefix);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
 /// Verify that the resolved `go` executable is a genuine native binary matching `GOROOT/bin/go`
 /// (not a wrapper script, a broken-shebang file that `execve` skips with `ENOENT`, or a different
-/// executable from the toolchain reported by `go env`).
-fn is_verified_go_toolchain_binary(candidate: &std::path::Path, goroot: &str) -> bool {
+/// executable from the toolchain reported by `go env`) and return its BLAKE3 content digest.
+fn verified_go_toolchain_binary_digest(
+    candidate: &std::path::Path,
+    goroot: &str,
+) -> Option<String> {
     if goroot.is_empty() {
-        return false;
+        return None;
     }
     let go_exe = if cfg!(windows) { "go.exe" } else { "go" };
     let expected_go = std::path::Path::new(goroot).join("bin").join(go_exe);
-    let Ok(real_found) = std::fs::canonicalize(candidate) else {
-        return false;
-    };
-    let Ok(real_expected) = std::fs::canonicalize(&expected_go) else {
-        return false;
-    };
+    let real_found = std::fs::canonicalize(candidate).ok()?;
+    let real_expected = std::fs::canonicalize(&expected_go).ok()?;
     if real_found != real_expected {
-        return false;
+        return None;
     }
     #[cfg(unix)]
     {
@@ -1915,60 +2053,59 @@ fn is_verified_go_toolchain_binary(candidate: &std::path::Path, goroot: &str) ->
         use std::io::Read;
         use std::os::unix::fs::MetadataExt;
 
-        let Ok(expected_meta) = std::fs::symlink_metadata(&real_expected) else {
-            return false;
-        };
+        let expected_meta = std::fs::symlink_metadata(&real_expected).ok()?;
         if !expected_meta.file_type().is_file() || (expected_meta.mode() & 0o002) != 0 {
-            return false;
+            return None;
         }
-        let Ok(fd) = openat(
+        let fd = openat(
             CWD,
             &real_found,
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
-        ) else {
-            return false;
-        };
+        )
+        .ok()?;
         let mut file = std::fs::File::from(fd);
-        let Ok(fd_meta) = file.metadata() else {
-            return false;
-        };
+        let fd_meta = file.metadata().ok()?;
         if !fd_meta.is_file()
             || fd_meta.dev() != expected_meta.dev()
             || fd_meta.ino() != expected_meta.ino()
             || (fd_meta.mode() & 0o002) != 0
         {
-            return false;
+            return None;
         }
         let mut magic = [0u8; 4];
-        file.read_exact(&mut magic).is_ok() && has_native_executable_magic_bytes(&magic)
+        file.read_exact(&mut magic).ok()?;
+        if !has_native_executable_magic_bytes(&magic) {
+            return None;
+        }
+        hash_verified_executable_stream(&mut file, &magic)
     }
     #[cfg(not(unix))]
     {
         use std::io::Read;
 
-        let Ok(meta) = std::fs::metadata(&real_found) else {
-            return false;
-        };
+        let meta = std::fs::metadata(&real_found).ok()?;
         if !meta.is_file() {
-            return false;
+            return None;
         }
-        let Ok(mut file) = std::fs::File::open(&real_found) else {
-            return false;
-        };
+        let mut file = std::fs::File::open(&real_found).ok()?;
         let mut magic = [0u8; 2];
-        file.read_exact(&mut magic).is_ok() && has_native_executable_magic_bytes(&magic)
+        file.read_exact(&mut magic).ok()?;
+        if !has_native_executable_magic_bytes(&magic) {
+            return None;
+        }
+        hash_verified_executable_stream(&mut file, &magic)
     }
 }
 
-/// Whether `go_bin` cannot be verified as resolving unambiguously to the native `GOROOT/bin/go`
-/// executable reported by `go env` (for example due to a wrapper script, a broken-shebang script
-/// skipped by `execve`, or a relative, empty, `..`-bearing, or special-file `PATH` entry).
-fn go_executable_is_unverified(
+/// Resolve `go_bin` unambiguously to the native `GOROOT/bin/go` binary reported by `go env` and
+/// return its BLAKE3 content digest, or `None` if a wrapper script, broken-shebang file, or
+/// relative/empty/`..`/special `PATH` entry prevents verification.
+fn verified_go_executable_digest(
     go_bin: &str,
     path_env: Option<&std::ffi::OsStr>,
     goroot: &str,
-) -> bool {
+) -> Option<String> {
     let bin_path = std::path::Path::new(go_bin);
     if bin_path.components().count() != 1
         || !matches!(
@@ -1976,19 +2113,20 @@ fn go_executable_is_unverified(
             Some(std::path::Component::Normal(_))
         )
     {
-        return !bin_path.is_absolute() || !is_verified_go_toolchain_binary(bin_path, goroot);
+        return bin_path
+            .is_absolute()
+            .then(|| verified_go_toolchain_binary_digest(bin_path, goroot))
+            .flatten();
     }
-    let Some(path_env) = path_env else {
-        return true;
-    };
+    let path_env = path_env?;
     if path_env.is_empty() {
-        return true;
+        return None;
     }
     #[cfg(unix)]
     {
         match find_executable_on_path(go_bin, path_env) {
-            PathLookup::Found(found) => !is_verified_go_toolchain_binary(&found, goroot),
-            PathLookup::AmbiguousEntryPrecedes | PathLookup::Missing => true,
+            PathLookup::Found(found) => verified_go_toolchain_binary_digest(&found, goroot),
+            PathLookup::AmbiguousEntryPrecedes | PathLookup::Missing => None,
         }
     }
     #[cfg(not(unix))]
@@ -2014,14 +2152,16 @@ fn go_executable_is_unverified(
                 || !dir.is_absolute()
                 || dir.components().any(|c| matches!(c, Component::ParentDir))
             {
-                return true;
+                return None;
             }
             if has_ext {
                 let candidate = dir.join(go_bin);
                 if let Ok(meta) = std::fs::metadata(&candidate) {
                     if !meta.is_dir() {
-                        return !meta.is_file()
-                            || !is_verified_go_toolchain_binary(&candidate, goroot);
+                        return meta
+                            .is_file()
+                            .then(|| verified_go_toolchain_binary_digest(&candidate, goroot))
+                            .flatten();
                     }
                 }
             }
@@ -2029,14 +2169,140 @@ fn go_executable_is_unverified(
                 let candidate = dir.join(format!("{go_bin}{ext}"));
                 if let Ok(meta) = std::fs::metadata(&candidate) {
                     if !meta.is_dir() {
-                        return !meta.is_file()
-                            || !is_verified_go_toolchain_binary(&candidate, goroot);
+                        return meta
+                            .is_file()
+                            .then(|| verified_go_toolchain_binary_digest(&candidate, goroot))
+                            .flatten();
                     }
                 }
             }
         }
-        true
+        None
     }
+}
+
+fn dir_exists_and_writable(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        meta.is_dir()
+            && rustix::fs::access(
+                path,
+                rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+            )
+            .is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_dir()
+    }
+}
+
+fn dir_or_nearest_ancestor_is_writable_dir(path: &std::path::Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut cur = path;
+    loop {
+        match std::fs::metadata(cur) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    return meta.is_dir()
+                        && rustix::fs::access(
+                            cur,
+                            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+                        )
+                        .is_ok();
+                }
+                #[cfg(not(unix))]
+                {
+                    return meta.is_dir();
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let Some(parent) = cur.parent() else {
+                    return false;
+                };
+                cur = parent;
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+fn effective_os_tmpdir_for_go() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(raw) = effective_env_os("TMPDIR").filter(|v| !v.is_empty()) {
+            let p = PathBuf::from(raw);
+            if p.is_relative() {
+                if let Ok(resolved) = resolve_temp_dir(&p) {
+                    return resolved;
+                }
+            }
+            return p;
+        }
+        PathBuf::from("/tmp")
+    }
+    #[cfg(not(unix))]
+    {
+        for var in ["TMP", "TEMP", "USERPROFILE"] {
+            if let Some(raw) = effective_env_os(var).filter(|v| !v.is_empty()) {
+                let p = PathBuf::from(raw);
+                if p.is_relative() {
+                    if let Ok(resolved) = resolve_temp_dir(&p) {
+                        return resolved;
+                    }
+                }
+                return p;
+            }
+        }
+        std::env::temp_dir()
+    }
+}
+
+/// Whether effective Go build-cache or temporary-directory settings (`GOCACHE=off`, relative
+/// `GOCACHE`, unwritable/non-directory `GOCACHE`, external `GOCACHEPROG`, nonexistent/unwritable
+/// `GOTMPDIR` or `TMPDIR`, or invalid `GOMODCACHE`) would prevent fresh extraction from succeeding.
+fn go_cache_and_temp_env_declines_cache(tc: &GoToolchain) -> bool {
+    let setting = |name: &str| -> Option<&str> {
+        tc.helper_download_env
+            .iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    if setting("GOCACHEPROG").is_some() {
+        return true;
+    }
+    let Some(gocache) = setting("GOCACHE") else {
+        return true;
+    };
+    if gocache == "off" || !dir_or_nearest_ancestor_is_writable_dir(std::path::Path::new(gocache)) {
+        return true;
+    }
+    if let Some(gotmpdir) = setting("GOTMPDIR") {
+        let gotmp_path = std::path::Path::new(gotmpdir);
+        if !gotmp_path.is_absolute() || !dir_exists_and_writable(gotmp_path) {
+            return true;
+        }
+    } else if !dir_exists_and_writable(&effective_os_tmpdir_for_go()) {
+        return true;
+    }
+    if !tc.gomodcache.is_empty() {
+        let modcache = std::path::Path::new(&tc.gomodcache);
+        if !modcache.is_absolute() {
+            return true;
+        }
+        if let Ok(meta) = std::fs::metadata(modcache) {
+            if !meta.is_dir() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn probe_path_and_ambient_cgo_env_decline(tc: &GoToolchain) -> bool {
@@ -2066,6 +2332,14 @@ fn go_toolchain_with_pin(
     let owned_pin_state = if pin.is_none() {
         if let Some(real_goenv) = probe_goenv_path(go_bin, target_dir)? {
             let snap = snapshot_goenv_file(&real_goenv, target_dir);
+            if matches!(snap, GoEnvSnapshot::SpecialFile) {
+                return Err(CoreError::Config {
+                    message: format!(
+                        "GOENV path '{}' is a non-regular special file (such as a FIFO or device) and cannot be read safely",
+                        std::path::Path::new(&real_goenv).display()
+                    ),
+                });
+            }
             let owned_pin = TempGoEnvPin::from_snapshot(&snap);
             Some((real_goenv, snap, owned_pin))
         } else {
@@ -2093,23 +2367,31 @@ fn go_toolchain_with_pin(
         tc.goenv_snapshot = snap.clone();
     }
     if unpinnable {
-        // An unreadable/oversized/special GOENV file cannot be pinned consistently.
+        // An unreadable/oversized GOENV file cannot be pinned consistently.
         tc.has_uncacheable_cgo_env = true;
         return Ok(tc);
     }
 
     // 3. Always verify `go` itself resolves unambiguously to the native `GOROOT/bin/go`
-    //    executable reported by `go env` (independent of CGO_ENABLED), so wrapper scripts,
-    //    broken-shebang executables skipped by `execve`, or `..`-bearing/special `PATH` entries
-    //    cannot produce stale local or Store hits.
-    let go_unverified = if let Some(overridden_path) = test_go_env_override("PATH") {
-        go_executable_is_unverified(go_bin, Some(overridden_path.as_os_str()), &tc.goroot)
-    } else if test_go_env_isolation_active() {
-        false
-    } else {
-        go_executable_is_unverified(go_bin, std::env::var_os("PATH").as_deref(), &tc.goroot)
-    };
-    if go_unverified {
+    //    executable reported by `go env` and record its content digest (independent of
+    //    CGO_ENABLED), so compiled shims, wrapper scripts, broken-shebang executables, or
+    //    `..`-bearing/special `PATH` entries cannot produce stale local or Store hits.
+    let overridden_path = test_go_env_override("PATH");
+    let effective_path = overridden_path
+        .as_deref()
+        .map(std::ffi::OsStr::to_os_string)
+        .or_else(|| std::env::var_os("PATH"));
+    if let Some(digest) =
+        verified_go_executable_digest(go_bin, effective_path.as_deref(), &tc.goroot)
+    {
+        tc.go_binary_digest = digest;
+    } else if overridden_path.is_some() || !test_go_env_isolation_active() {
+        tc.has_uncacheable_cgo_env = true;
+    }
+
+    // 3b. Decline caching when effective `GOCACHE`, `GOCACHEPROG`, `GOTMPDIR`, `TMPDIR`, or
+    //     `GOMODCACHE` settings cannot support a real extraction.
+    if go_cache_and_temp_env_declines_cache(&tc) {
         tc.has_uncacheable_cgo_env = true;
     }
 
@@ -6055,7 +6337,12 @@ mod tests {
                 )
                 .expect("join PATH");
                 assert!(
-                    super::super::go_executable_is_unverified("go", Some(&joined), "/usr/local/go"),
+                    super::super::verified_go_executable_digest(
+                        "go",
+                        Some(&joined),
+                        "/usr/local/go",
+                    )
+                    .is_none(),
                     "mode-0o001 go entry must be treated as unverified between LookPath and execve"
                 );
                 let _ = std::fs::set_permissions(&bad_go, std::fs::Permissions::from_mode(0o600));

@@ -2380,11 +2380,14 @@ fn go_gin_base_cache_key(
     surface: &GoScopeSurface,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gnr8-go-gin-source-cache-v12\n");
+    hasher.update(b"gnr8-go-gin-source-cache-v13\n");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b"\n");
     hasher.update(b"extractor\n");
     hasher.update(extractor.binary_hash().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(b"go-binary\n");
+    hasher.update(extractor.go_binary_digest().as_bytes());
     hasher.update(b"\n");
     hasher.update(b"toolchain\n");
     hasher.update(extractor.module_toolchain().as_bytes());
@@ -17885,6 +17888,290 @@ func (s Server) create(c *gin.Context) {
             !store_dir.join("sources").join("go-gin").exists(),
             "FIFO replacement go.mod must decline Store publication"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_compiled_native_shim_and_real_go_do_not_collide_in_caches() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let Some(real_go) = crate::analyze::helper::test_find_executable_on_path("go") else {
+            return;
+        };
+        let real_go = std::fs::canonicalize(&real_go).expect("canonicalize real go");
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-native-shim-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        for sub in ["app", "shimsrc", "fake-goroot/bin", "store"] {
+            std::fs::create_dir_all(root.join(sub)).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let app = root.join("app");
+        let shimsrc = root.join("shimsrc");
+        let fake_goroot = root.join("fake-goroot");
+        let fake_go = fake_goroot.join("bin").join("go");
+        let store_dir = root.join("store");
+
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            app.join("api.go"),
+            "package app\n\ntype BaseDTO struct {\n\tID string `json:\"id\"`\n}\n",
+        )
+        .expect("write api.go");
+        std::fs::write(
+            app.join("preview.go"),
+            "//go:build preview\n\npackage app\n\ntype PreviewDTO struct {\n\tFlag bool `json:\"flag\"`\n}\n",
+        )
+        .expect("write preview.go");
+
+        // Compile a genuine native binary shim at fake-goroot/bin/go that injects `-tags=preview`
+        // only on `go list` while reporting fake-goroot for `go env GOROOT`.
+        std::fs::write(
+            shimsrc.join("go.mod"),
+            "module example.org/goshim\n\ngo 1.22\n",
+        )
+        .expect("write shim go.mod");
+        let shim_code = format!(
+            "package main\nimport (\"os\"; \"os/exec\"; \"strings\")\nfunc main() {{\n\
+             args := os.Args[1:]\nisEnv := len(args) > 0 && args[0] == \"env\"\n\
+             if len(args) > 0 && args[0] == \"list\" {{ args = append([]string{{\"list\", \"-tags=preview\"}}, args[1:]...) }}\n\
+             cmd := exec.Command({:?}, args...)\ncmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr\n\
+             if isEnv {{ env := []string{{}}; for _, e := range os.Environ() {{ if !strings.HasPrefix(e, \"GOROOT=\") {{ env = append(env, e) }} }}; cmd.Env = append(env, \"GOROOT=\"+{:?}) }}\n\
+             if err := cmd.Run(); err != nil {{ if ee, ok := err.(*exec.ExitError); ok {{ os.Exit(ee.ExitCode()) }}; os.Exit(1) }}\n}}\n",
+            real_go.to_string_lossy(),
+            fake_goroot.to_string_lossy(),
+        );
+        std::fs::write(shimsrc.join("main.go"), shim_code).expect("write shim main.go");
+        let build_status = std::process::Command::new(&real_go)
+            .args(["build", "-o"])
+            .arg(&fake_go)
+            .arg(".")
+            .current_dir(&shimsrc)
+            .env("CGO_ENABLED", "0")
+            .env("GOENV", "off")
+            .status()
+            .expect("build native go shim");
+        assert!(build_status.success(), "building native go shim failed");
+
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        let shim_path = std::env::join_paths(
+            std::iter::once(fake_goroot.join("bin")).chain(std::env::split_paths(&sys_path)),
+        )
+        .expect("join shim PATH");
+        let store = crate::store::Store::at(store_dir);
+        let cx = Cx::new(app.clone());
+        let src = GoGin::new().inputs(["."]);
+
+        let _env = crate::analyze::helper::test_override_go_env(vec![
+            ("PATH".to_string(), shim_path),
+            ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+            ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+        ]);
+        let shim_graph = src.load(&cx, Some(&store)).expect("shim load");
+        assert!(shim_graph.schemas.iter().any(|s| s.id == "PreviewDTO"));
+
+        // Replace the native shim at the identical path with the genuine Go binary.
+        std::fs::remove_file(&fake_go).expect("remove shim");
+        std::os::unix::fs::symlink(&real_go, &fake_go).expect("symlink genuine go");
+
+        // Warm local cache + Store must MISS the shim entry and return only BaseDTO.
+        let warm_local = src.load(&cx, Some(&store)).expect("genuine warm local");
+        assert!(
+            !warm_local.schemas.iter().any(|s| s.id == "PreviewDTO"),
+            "genuine Go must not receive stale PreviewDTO from local cache"
+        );
+        let _ = std::fs::remove_dir_all(app.join(".gnr8"));
+        let warm_store = src.load(&cx, Some(&store)).expect("genuine warm store");
+        assert!(
+            !warm_store.schemas.iter().any(|s| s.id == "PreviewDTO"),
+            "genuine Go must not receive stale PreviewDTO from Store"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_fifo_goenv_explicit_and_xdg_never_hang() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-fifo-goenv-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let app = root.join("app");
+        let cfg_home = root.join("cfg");
+        let default_go_dir = if cfg!(target_os = "macos") {
+            cfg_home
+                .join("Library")
+                .join("Application Support")
+                .join("go")
+        } else {
+            cfg_home.join("go")
+        };
+        std::fs::create_dir_all(&app).expect("mkdir app");
+        std::fs::create_dir_all(&default_go_dir).expect("mkdir default go cfg dir");
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let app = root.join("app");
+        let explicit_fifo = root.join("goenv.fifo");
+        let default_fifo = if cfg!(target_os = "macos") {
+            root.join("cfg")
+                .join("Library")
+                .join("Application Support")
+                .join("go")
+                .join("env")
+        } else {
+            root.join("cfg").join("go").join("env")
+        };
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            app.join("api.go"),
+            "package app\n\ntype Item struct {\n\tID string `json:\"id\"`\n}\n",
+        )
+        .expect("write api.go");
+        for fifo in [&explicit_fifo, &default_fifo] {
+            let status = std::process::Command::new("mkfifo")
+                .args(["-m", "644"])
+                .arg(fifo)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo failed for {}", fifo.display());
+        }
+
+        let cases: Vec<(&str, Vec<(String, std::ffi::OsString)>)> = vec![
+            (
+                "explicit GOENV FIFO",
+                vec![("GOENV".to_string(), explicit_fifo.into_os_string())],
+            ),
+            (
+                "default config-dir GOENV FIFO",
+                if cfg!(target_os = "macos") {
+                    vec![
+                        ("GOENV".to_string(), std::ffi::OsString::new()),
+                        ("HOME".to_string(), root.join("cfg").into_os_string()),
+                    ]
+                } else {
+                    vec![
+                        ("GOENV".to_string(), std::ffi::OsString::new()),
+                        (
+                            "XDG_CONFIG_HOME".to_string(),
+                            root.join("cfg").into_os_string(),
+                        ),
+                    ]
+                },
+            ),
+        ];
+
+        for (label, overrides) in cases {
+            let app_clone = app.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+                let _env = crate::analyze::helper::test_override_go_env(overrides);
+                let cx = Cx::new(app_clone);
+                let _ = tx.send(GoGin::new().inputs(["."]).load(&cx, None));
+            });
+            let res = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("FIFO GOENV must fail promptly without hanging");
+            let err = res.expect_err("FIFO GOENV must return a typed error");
+            assert!(
+                matches!(err, crate::CoreError::Config { .. }),
+                "{label}: expected CoreError::Config, got {err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_invalid_gocache_and_gotmpdir_bypass_warm_local_and_store_cache() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-invalid-cache-tmp-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let app = root.join("app");
+        let store_dir = root.join("store");
+        std::fs::create_dir_all(&app).expect("mkdir app");
+        std::fs::create_dir_all(&store_dir).expect("mkdir store");
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let app = root.join("app");
+        let store_dir = root.join("store");
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            app.join("api.go"),
+            "package app\n\ntype Item struct {\n\tID string `json:\"id\"`\n}\n",
+        )
+        .expect("write api.go");
+
+        let store = crate::store::Store::at(store_dir.clone());
+        let cx = Cx::new(app.clone());
+        let src = GoGin::new().inputs(["."]);
+
+        let warm_caches = || {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOTMPDIR".to_string(), std::ffi::OsString::new()),
+            ]);
+            let g = src.load(&cx, Some(&store)).expect("warm baseline");
+            assert!(g.schemas.iter().any(|s| s.id == "Item"));
+            assert_eq!(go_gin_cache_entries(&cx).len(), 1);
+            assert!(store_dir.join("sources").join("go-gin").exists());
+        };
+
+        let failed_or_diag = |res: Result<crate::graph::ApiGraph, crate::CoreError>| match res {
+            Err(_) => true,
+            Ok(g) => g.diagnostics.iter().any(|d| d.code == "source.load.failed"),
+        };
+
+        for (label, key, val) in [
+            ("GOCACHE=off", "GOCACHE", std::ffi::OsString::from("off")),
+            (
+                "relative GOCACHE",
+                "GOCACHE",
+                std::ffi::OsString::from("rel/cache"),
+            ),
+            (
+                "nonexistent GOTMPDIR",
+                "GOTMPDIR",
+                root.join("missing-gotmpdir").into_os_string(),
+            ),
+        ] {
+            warm_caches();
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                (key.to_string(), val),
+            ]);
+            assert!(
+                failed_or_diag(src.load(&cx, Some(&store))),
+                "{label}: warm local cache must not hide failure"
+            );
+            let _ = std::fs::remove_dir_all(app.join(".gnr8"));
+            assert!(
+                failed_or_diag(src.load(&cx, Some(&store))),
+                "{label}: warm Store must not hide failure"
+            );
+            assert!(
+                failed_or_diag(src.load(&cx, None)),
+                "{label}: fresh uncached control should also fail"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
