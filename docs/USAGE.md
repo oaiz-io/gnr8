@@ -90,6 +90,10 @@ Notes:
 - `watch` re-runs on a source-language edit (`.go`/`.py`/`.ts`, picked from the detected source language)
   OR a `*.rs` edit under `.gnr8/src/` (you changed the pipeline → recompile + re-run); it ignores its own
   outputs and the `.gnr8/target`/`.gnr8/cache` dirs (no regen loop).
+- `gnr8 changes --markdown-output` and `--json-output` publish regular files via atomic
+  no-replace/exchange renames (matching managed outputs), so file destinations require a filesystem
+  that supports them (such as local ext4, xfs, btrfs, tmpfs, APFS, or NTFS); otherwise write to a
+  local directory or stdout.
 - No command panics on bad input/missing toolchain — typed error → clean stderr + non-zero. A `.gnr8/`
   that is missing, won't compile, or whose `cargo` is absent surfaces as an actionable error.
 
