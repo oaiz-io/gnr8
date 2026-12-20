@@ -805,6 +805,82 @@ impl PublishedBackup {
     }
 
     #[cfg(unix)]
+    fn put_back_undo_slot(&mut self, undo: &Path, ops: &mut PublishOps<'_>) -> Option<String> {
+        match std::fs::symlink_metadata(undo) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Some(format!(
+                    "parked {} at {} disappeared concurrently",
+                    self.label,
+                    undo.display()
+                ));
+            }
+            Err(err) => {
+                return Some(format!(
+                    "could not inspect parked {} at {} ({err})",
+                    self.label,
+                    undo.display()
+                ));
+            }
+            Ok(_) => {}
+        }
+        let still_ours = self
+            .published_identity
+            .as_mut()
+            .is_some_and(|exp| matches_published_identity(undo, exp));
+        if !still_ours {
+            return Some(format!(
+                "concurrent {} update preserved at {} (not restored over {})",
+                self.label,
+                undo.display(),
+                self.final_path.display()
+            ));
+        }
+        match (ops.noreplace)(undo, &self.final_path) {
+            Ok(()) => {
+                let verified = self
+                    .published_identity
+                    .as_mut()
+                    .is_some_and(|exp| matches_published_identity(&self.final_path, exp));
+                if verified {
+                    None
+                } else {
+                    Some(format!(
+                        "destination {} did not match expected published {} identity after \
+                         restoring undo slot",
+                        self.final_path.display(),
+                        self.label
+                    ))
+                }
+            }
+            Err(err) => match std::fs::symlink_metadata(undo) {
+                Err(meta_err) if meta_err.kind() == std::io::ErrorKind::NotFound => Some(format!(
+                    "parked {} at {} disappeared concurrently (restore failed: {err})",
+                    self.label,
+                    undo.display()
+                )),
+                Ok(_)
+                    if !self
+                        .published_identity
+                        .as_mut()
+                        .is_some_and(|exp| matches_published_identity(undo, exp)) =>
+                {
+                    Some(format!(
+                        "concurrent {} update preserved at {} (not restored over {})",
+                        self.label,
+                        undo.display(),
+                        self.final_path.display()
+                    ))
+                }
+                _ => Some(format!(
+                    "published {} preserved at {}",
+                    self.label,
+                    undo.display()
+                )),
+            },
+        }
+    }
+
+    #[cfg(unix)]
     fn quarantine_verified_backup(
         &self,
         bak: &ParkedBackup,
@@ -813,12 +889,10 @@ impl PublishedBackup {
     ) -> std::result::Result<PathBuf, String> {
         if !inode_matches(&bak.path, bak.identity) {
             return Err(format!(
-                "cannot restore {} {} because backup at {} was replaced concurrently; \
-                 destination {} was left untouched",
+                "cannot restore {} {} because backup at {} was replaced concurrently",
                 self.backup_description,
                 self.label,
-                bak.path.display(),
-                self.final_path.display()
+                bak.path.display()
             ));
         }
         match move_to_private_slot(&bak.path, &self.label, forbidden, ops.noreplace) {
@@ -827,12 +901,10 @@ impl PublishedBackup {
                     Ok(slot)
                 } else if (ops.noreplace)(&slot, &bak.path).is_ok() {
                     Err(format!(
-                        "cannot restore {} {} because backup at {} was replaced concurrently; \
-                         destination {} was left untouched",
+                        "cannot restore {} {} because backup at {} was replaced concurrently",
                         self.backup_description,
                         self.label,
-                        bak.path.display(),
-                        self.final_path.display()
+                        bak.path.display()
                     ))
                 } else {
                     Err(format!(
@@ -846,12 +918,10 @@ impl PublishedBackup {
                 }
             }
             Ok(None) => Err(format!(
-                "cannot restore {} {} because backup at {} disappeared concurrently; \
-                 destination {} was left untouched",
+                "cannot restore {} {} because backup at {} disappeared concurrently",
                 self.backup_description,
                 self.label,
-                bak.path.display(),
-                self.final_path.display()
+                bak.path.display()
             )),
             Err(err) => Err(format!(
                 "{} {} preserved at {} (backup quarantine failed: {err})",
@@ -878,14 +948,9 @@ impl PublishedBackup {
                 verified_bak.display()
             );
             if let Some(undo) = undo_slot {
-                if (ops.noreplace)(&undo, &self.final_path).is_err() {
+                if let Some(undo_note) = self.put_back_undo_slot(&undo, ops) {
                     use std::fmt::Write;
-                    let _ = write!(
-                        note,
-                        "; published {} preserved at {}",
-                        self.label,
-                        undo.display()
-                    );
+                    let _ = write!(note, "; {undo_note}");
                 }
             }
             return Some(note);
@@ -895,19 +960,37 @@ impl PublishedBackup {
         if let Some(undo) = undo_slot {
             // Revalidate the parked undo slot's identity and exact contents immediately before
             // disposal so concurrent edits through a retained descriptor or inode replacement
-            // are preserved rather than silently deleted.
-            let still_ours = self
-                .published_identity
-                .as_mut()
-                .is_some_and(|exp| matches_published_identity(&undo, exp));
-            if still_ours {
-                let _ = std::fs::remove_file(&undo);
-            } else {
-                notes.push(format!(
-                    "concurrent {} update preserved at {}",
-                    self.label,
-                    undo.display()
-                ));
+            // are preserved rather than silently deleted, and a vanished slot is reported honestly.
+            match std::fs::symlink_metadata(&undo) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    notes.push(format!(
+                        "parked {} at {} disappeared concurrently",
+                        self.label,
+                        undo.display()
+                    ));
+                }
+                Err(err) => {
+                    notes.push(format!(
+                        "could not inspect parked {} at {} ({err})",
+                        self.label,
+                        undo.display()
+                    ));
+                }
+                Ok(_) => {
+                    let still_ours = self
+                        .published_identity
+                        .as_mut()
+                        .is_some_and(|exp| matches_published_identity(&undo, exp));
+                    if still_ours {
+                        let _ = std::fs::remove_file(&undo);
+                    } else {
+                        notes.push(format!(
+                            "concurrent {} update preserved at {}",
+                            self.label,
+                            undo.display()
+                        ));
+                    }
+                }
             }
         }
         match restore_res {
@@ -1039,14 +1122,9 @@ impl PublishedBackup {
             Ok(path) => path,
             Err(mut note) => {
                 if let Some(undo) = undo_slot {
-                    if (ops.noreplace)(&undo, &self.final_path).is_err() {
+                    if let Some(undo_note) = self.put_back_undo_slot(&undo, ops) {
                         use std::fmt::Write;
-                        let _ = write!(
-                            note,
-                            "; published {} preserved at {}",
-                            self.label,
-                            undo.display()
-                        );
+                        let _ = write!(note, "; {undo_note}");
                     }
                 }
                 return Some(note);
@@ -1139,12 +1217,22 @@ struct StagedTemp {
     identity: (u64, u64),
 }
 
-fn cleanup_staged_temp(candidate: &Path, #[cfg(unix)] identity: (u64, u64)) {
+fn cleanup_staged_temp(file: std::fs::File, candidate: &Path, #[cfg(unix)] identity: (u64, u64)) {
     #[cfg(unix)]
-    if !inode_matches(candidate, identity) {
-        return;
+    {
+        // Keep `file` open through the identity check and unlink so the filesystem cannot reuse
+        // `(dev, ino)` between close and removal.
+        if inode_matches(candidate, identity) {
+            let _ = std::fs::remove_file(candidate);
+        }
+        drop(file);
     }
-    let _ = std::fs::remove_file(candidate);
+    #[cfg(not(unix))]
+    {
+        // Close the handle before removing on platforms that reject unlinking an open file.
+        drop(file);
+        let _ = std::fs::remove_file(candidate);
+    }
 }
 
 fn create_staged_temp_file_with(
@@ -1197,8 +1285,8 @@ fn create_staged_temp_file_with(
                     .unwrap_or_else(|| open_meta.permissions());
                 if let Some(perms) = existing_perms {
                     if let Err(err) = file.set_permissions(perms.clone()) {
-                        drop(file);
                         cleanup_staged_temp(
+                            file,
                             &candidate,
                             #[cfg(unix)]
                             identity,
@@ -1212,8 +1300,8 @@ fn create_staged_temp_file_with(
                     }
                 }
                 if let Err(err) = write_fn(&mut file, &candidate) {
-                    drop(file);
                     cleanup_staged_temp(
+                        file,
                         &candidate,
                         #[cfg(unix)]
                         identity,
@@ -6962,6 +7050,249 @@ ModuleNotFoundError: No module named 'pydantic'"
                         std::fs::read_to_string(&replaced_path).unwrap(),
                         "foreign-keep",
                         "staging error cleanup must not delete a foreign file at the staging path"
+                    );
+
+                    // A normal write error on an unreplaced staging file removes our temp file.
+                    let clean_err_dir = stage_race_dir.join("normal-write-err");
+                    std::fs::create_dir_all(&clean_err_dir).unwrap();
+                    let mut created_tmp: Option<PathBuf> = None;
+                    let normal_err = super::create_staged_temp_file_with(
+                        &clean_err_dir,
+                        "--markdown-output",
+                        None,
+                        &[],
+                        &mut |_file, path| {
+                            created_tmp = Some(path.to_path_buf());
+                            Err(std::io::Error::other("injected write failure"))
+                        },
+                    );
+                    assert!(normal_err.is_err());
+                    let created_tmp = created_tmp.expect("temp path must be captured");
+                    assert!(
+                        !created_tmp.exists(),
+                        "staging error cleanup must remove our own unreplaced temp file"
+                    );
+                }
+
+                // When backup quarantine fails (or quarantined backup is replaced before restore)
+                // and the parked undo slot was concurrently replaced with an unrelated file,
+                // rollback must NOT install that unrelated file at the destination and must
+                // preserve it with a recovery note.
+                {
+                    let putback_dir = root.join("rollback-putback-undo-replaced");
+                    std::fs::create_dir_all(&putback_dir).unwrap();
+                    let r1 = putback_dir.join("first.md");
+                    let r2 = putback_dir.join("second.json");
+                    std::fs::write(&r1, "orig-pb").unwrap();
+                    let d1 =
+                        super::resolve_report_destination(&r1, "--markdown-output", &putback_dir)
+                            .unwrap();
+                    let d2 = super::resolve_report_destination(&r2, "--json-output", &putback_dir)
+                        .unwrap();
+                    let forb = vec![d1.path().to_path_buf(), d2.path().to_path_buf()];
+                    let mut st = vec![
+                        super::stage_one_report(
+                            r1.as_path(),
+                            "--markdown-output",
+                            "pub-pb",
+                            d1,
+                            &forb,
+                        )
+                        .unwrap(),
+                        super::stage_one_report(r2.as_path(), "--json-output", "{}", d2, &forb)
+                            .unwrap(),
+                    ];
+                    let mut failed_r2 = false;
+                    let mut parked_undo: Option<PathBuf> = None;
+                    let mut replaced_undo_on_bak = false;
+                    let mut hook_noreplace = |from: &std::path::Path, to: &std::path::Path| {
+                        if to == r2.as_path() && !failed_r2 {
+                            failed_r2 = true;
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::AlreadyExists,
+                                "injected EEXIST on second report",
+                            ));
+                        }
+                        if from == r1.as_path() && parked_undo.is_none() {
+                            parked_undo = Some(to.to_path_buf());
+                            return super::rename_noreplace_path(from, to);
+                        }
+                        if !replaced_undo_on_bak
+                            && from != r1.as_path()
+                            && to != r1.as_path()
+                            && to != r2.as_path()
+                        {
+                            if let Some(slot) = parked_undo.as_ref() {
+                                replaced_undo_on_bak = true;
+                                let repl = putback_dir.join("unrelated-undo.tmp");
+                                std::fs::write(&repl, "unrelated-undo").unwrap();
+                                std::fs::rename(&repl, slot).unwrap();
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::PermissionDenied,
+                                    "injected backup quarantine failure",
+                                ));
+                            }
+                        }
+                        super::rename_noreplace_path(from, to)
+                    };
+                    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                    let mut real_exchange = super::rename_exchange_path;
+                    let mut apply_perms = super::apply_staged_permissions;
+                    let mut ops = super::PublishOps {
+                        noreplace: &mut hook_noreplace,
+                        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                        exchange: &mut real_exchange,
+                        apply_permissions: &mut apply_perms,
+                    };
+                    let err = super::publish_staged_reports_with(&mut st, &forb, &mut ops)
+                        .expect_err("second publish failure must error");
+                    drop(st);
+                    assert!(
+                        !r1.exists(),
+                        "unrelated replacement in undo slot must not be restored over destination"
+                    );
+                    let slot = parked_undo.expect("undo slot must be captured");
+                    assert_eq!(
+                        std::fs::read_to_string(&slot).unwrap(),
+                        "unrelated-undo",
+                        "unrelated undo slot file must remain preserved"
+                    );
+                    let msg = format!("{err:#}");
+                    assert!(
+                        msg.contains("concurrent --markdown-output update preserved")
+                            && msg.contains("not restored over"),
+                        "put-back revalidation must report preserved unrelated undo slot: {msg}"
+                    );
+                    assert!(
+                        !msg.contains("was left untouched"),
+                        "quarantine failure after parking final_path must not claim destination was left untouched: {msg}"
+                    );
+
+                    // Direct check of `restore_verified_backup` when `verified_bak` mismatches
+                    // `bak_identity` and `undo_slot` was also replaced concurrently.
+                    let direct_dir = putback_dir.join("direct-restore-mismatch");
+                    std::fs::create_dir_all(&direct_dir).unwrap();
+                    let dest_d = direct_dir.join("dest.md");
+                    let our_pub = direct_dir.join("our-pub");
+                    std::fs::write(&our_pub, "pub-direct").unwrap();
+                    let our_file = std::fs::File::open(&our_pub).unwrap();
+                    let our_id = super::any_inode_identity(&our_pub).unwrap();
+                    let wrong_bak = direct_dir.join("wrong-bak");
+                    std::fs::write(&wrong_bak, "wrong-bak").unwrap();
+                    let wrong_bak_id = super::any_inode_identity(&wrong_bak).unwrap();
+                    let expected_bak_id = (wrong_bak_id.0, wrong_bak_id.1.wrapping_add(1));
+                    let replaced_undo = direct_dir.join("undo-slot");
+                    std::fs::write(&replaced_undo, "unrelated-direct").unwrap();
+                    let mut guard = super::PublishedBackup {
+                        label: "--markdown-output".to_string(),
+                        backup_description: "original",
+                        final_path: dest_d.clone(),
+                        backup: None,
+                        published_identity: Some(super::PublishedIdentity::Unix {
+                            file: our_file,
+                            dev: our_id.0,
+                            ino: our_id.1,
+                            bytes: b"pub-direct".to_vec(),
+                        }),
+                    };
+                    let mut real_noreplace = super::rename_noreplace_path;
+                    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                    let mut real_exchange = super::rename_exchange_path;
+                    let mut apply_perms = super::apply_staged_permissions;
+                    let mut ops = super::PublishOps {
+                        noreplace: &mut real_noreplace,
+                        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                        exchange: &mut real_exchange,
+                        apply_permissions: &mut apply_perms,
+                    };
+                    let note = guard
+                        .restore_verified_backup(
+                            &wrong_bak,
+                            expected_bak_id,
+                            Some(replaced_undo.clone()),
+                            &mut ops,
+                        )
+                        .expect("mismatched quarantined backup must return a recovery note");
+                    assert!(
+                        !dest_d.exists(),
+                        "unrelated undo slot must not be restored over destination on verified_bak mismatch"
+                    );
+                    assert_eq!(
+                        std::fs::read_to_string(&replaced_undo).unwrap(),
+                        "unrelated-direct"
+                    );
+                    assert!(
+                        note.contains("concurrent --markdown-output update preserved")
+                            && note.contains("not restored over"),
+                        "restore_verified_backup must report preserved unrelated undo slot: {note}"
+                    );
+                }
+
+                // If the parked undo slot disappears before post-restore cleanup, report that it
+                // disappeared rather than claiming a nonexistent path was preserved.
+                {
+                    let vanish_dir = root.join("rollback-undo-vanished");
+                    std::fs::create_dir_all(&vanish_dir).unwrap();
+                    let r1 = vanish_dir.join("first.md");
+                    let r2 = vanish_dir.join("second.json");
+                    std::fs::write(&r1, "orig-vanish").unwrap();
+                    let d1 =
+                        super::resolve_report_destination(&r1, "--markdown-output", &vanish_dir)
+                            .unwrap();
+                    let d2 = super::resolve_report_destination(&r2, "--json-output", &vanish_dir)
+                        .unwrap();
+                    let forb = vec![d1.path().to_path_buf(), d2.path().to_path_buf()];
+                    let mut st = vec![
+                        super::stage_one_report(
+                            r1.as_path(),
+                            "--markdown-output",
+                            "pub-vanish",
+                            d1,
+                            &forb,
+                        )
+                        .unwrap(),
+                        super::stage_one_report(r2.as_path(), "--json-output", "{}", d2, &forb)
+                            .unwrap(),
+                    ];
+                    let mut failed_r2 = false;
+                    let mut parked_undo: Option<PathBuf> = None;
+                    let mut removed_undo = false;
+                    let mut hook_noreplace = |from: &std::path::Path, to: &std::path::Path| {
+                        if to == r2.as_path() && !failed_r2 {
+                            failed_r2 = true;
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::AlreadyExists,
+                                "injected EEXIST on second report",
+                            ));
+                        }
+                        if from == r1.as_path() && parked_undo.is_none() {
+                            parked_undo = Some(to.to_path_buf());
+                        }
+                        if to == r1.as_path() && !removed_undo {
+                            removed_undo = true;
+                            let slot = parked_undo.as_ref().unwrap();
+                            std::fs::remove_file(slot).unwrap();
+                        }
+                        super::rename_noreplace_path(from, to)
+                    };
+                    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                    let mut real_exchange = super::rename_exchange_path;
+                    let mut apply_perms = super::apply_staged_permissions;
+                    let mut ops = super::PublishOps {
+                        noreplace: &mut hook_noreplace,
+                        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                        exchange: &mut real_exchange,
+                        apply_permissions: &mut apply_perms,
+                    };
+                    let err = super::publish_staged_reports_with(&mut st, &forb, &mut ops)
+                        .expect_err("second publish failure must error");
+                    drop(st);
+                    assert_eq!(std::fs::read_to_string(&r1).unwrap(), "orig-vanish");
+                    let msg = format!("{err:#}");
+                    assert!(
+                        msg.contains("disappeared concurrently")
+                            && !msg.contains("concurrent --markdown-output update preserved"),
+                        "vanished undo slot must report disappearance, not preservation: {msg}"
                     );
                 }
 
