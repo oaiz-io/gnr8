@@ -1035,7 +1035,22 @@ fn changes_uses_exit_one_only_for_a_gating_break() {
     let root = unique_dir("changes-exit");
     write_project(&root, "", OPENAPI_PIPELINE);
     std::fs::write(root.join("openapi.yaml"), TAGGED_OPENAPI_SOURCE).unwrap();
-    assert!(gnr8(&root, &["generate"], None).status.success());
+    // Seed generated artifacts through the engine directly so platforms whose atomic-rename
+    // commit primitive is unsupported (e.g. FreeBSD) still reach the `changes` assertions below.
+    let seed_run = gnr8_engine::worker::run_pipeline_with_options(
+        &root,
+        gnr8_engine::worker::WorkerPolicy::default(),
+        None,
+        gnr8_engine::pipeline::RunOptions::default(),
+    )
+    .expect("seed fixture artifacts");
+    for artifact in &seed_run.outcome.artifacts {
+        let dest = root.join(&artifact.path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&dest, &artifact.text).unwrap();
+    }
 
     let git = |args: &[&str]| {
         Command::new("git")
