@@ -499,32 +499,33 @@ fn check_distinct_from_stdio_with(
     let Ok(dest_meta) = std::fs::metadata(dest.path()) else {
         return Ok(());
     };
-    for (stream_name, hint, own_stream, stdio_meta) in [
-        ("stdout", "/dev/stdout", DirectStream::Stdout, stdout_meta),
-        ("stderr", "/dev/stderr", DirectStream::Stderr, stderr_meta),
-    ] {
-        if dest.stream() == Some(own_stream) {
-            continue;
-        }
-        if let Some(meta) = stdio_meta.filter(|m| m.file_type().is_file()) {
-            if dest_meta.dev() == meta.dev() && dest_meta.ino() == meta.ino() {
-                if matches!(
-                    dest.stream(),
-                    Some(DirectStream::Stdout | DirectStream::Stderr)
-                ) {
-                    bail!(
-                        "{label} ({}) conflicts because stdout and stderr resolve to the same \
-                         regular file; redirect one stream elsewhere or pass a distinct file path",
-                        raw.display()
-                    );
-                }
-                bail!(
-                    "{label} ({}) resolves to the same regular file as {stream_name}; pass a \
-                     distinct path or use {hint}",
-                    raw.display()
-                );
-            }
-        }
+    let matches_regular = |stdio_meta: Option<&std::fs::Metadata>| {
+        stdio_meta
+            .filter(|m| m.file_type().is_file())
+            .is_some_and(|m| dest_meta.dev() == m.dev() && dest_meta.ino() == m.ino())
+    };
+    let matches_stdout = matches_regular(stdout_meta);
+    let matches_stderr = matches_regular(stderr_meta);
+    if matches_stdout && matches_stderr {
+        bail!(
+            "{label} ({}) conflicts because stdout and stderr resolve to the same regular file; \
+             redirect one stream elsewhere or pass a distinct file path",
+            raw.display()
+        );
+    }
+    if matches_stdout && dest.stream() != Some(DirectStream::Stdout) {
+        bail!(
+            "{label} ({}) resolves to the same regular file as stdout; pass a distinct path or \
+             use /dev/stdout",
+            raw.display()
+        );
+    }
+    if matches_stderr && dest.stream() != Some(DirectStream::Stderr) {
+        bail!(
+            "{label} ({}) resolves to the same regular file as stderr; pass a distinct path or \
+             use /dev/stderr",
+            raw.display()
+        );
     }
     Ok(())
 }
@@ -1000,18 +1001,28 @@ fn write_report_files(reports: &[(&Path, &str, &str)], cwd: &Path) -> Result<()>
         }
     }
 
-    publish_staged_reports_with(&mut staged, &forbidden, |from, to| {
+    publish_staged_reports_with(&mut staged, &forbidden, publish_staged_file)
+}
+
+fn publish_staged_file(from: &Path, to: &Path, existed: bool) -> std::io::Result<()> {
+    if existed {
         std::fs::rename(from, to)
-    })
+    } else {
+        // Atomic no-clobber publication for destinations that did not exist at staging time so a
+        // concurrently created file (for example a `0444` file) is never silently overwritten.
+        std::fs::hard_link(from, to)?;
+        let _ = std::fs::remove_file(from);
+        Ok(())
+    }
 }
 
 fn publish_staged_reports_with<F>(
     staged: &mut [StagedReport<'_>],
     forbidden: &[PathBuf],
-    mut rename_fn: F,
+    mut publish_fn: F,
 ) -> Result<()>
 where
-    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    F: FnMut(&Path, &Path, bool) -> std::io::Result<()>,
 {
     let regular_indices: Vec<usize> = staged
         .iter()
@@ -1043,7 +1054,7 @@ where
         } else {
             None
         };
-        if let Err(err) = rename_fn(&*tmp_path, &entry.final_path) {
+        if let Err(err) = publish_fn(&*tmp_path, &entry.final_path, *existed) {
             if let Some(bak) = backup_path {
                 let _ = std::fs::remove_file(bak);
             }
@@ -4146,6 +4157,23 @@ ModuleNotFoundError: No module named 'pydantic'"
                     "{err_err:#}"
                 );
 
+                // Regular-file destination matching BOTH stdout and stderr (`--markdown-output log
+                // >log 2>&1`) must emit the dedicated non-circular message with no `/dev/` hint.
+                let both_err = super::check_distinct_from_stdio_with(
+                    dual_path.as_path(),
+                    "--markdown-output",
+                    &regular_dest,
+                    Some(&dual_meta),
+                    Some(&dual_meta),
+                )
+                .expect_err("regular file matching both stdout and stderr must be rejected");
+                let both_msg = both_err.to_string();
+                assert!(
+                    both_msg.contains("stdout and stderr resolve to the same regular file")
+                        && !both_msg.contains("use /dev/"),
+                    "{both_err:#}"
+                );
+
                 let fd_file = std::fs::OpenOptions::new()
                     .write(true)
                     .open(&dual_path)
@@ -4335,15 +4363,16 @@ ModuleNotFoundError: No module named 'pydantic'"
                 .unwrap(),
             ];
             let mut calls = 0usize;
-            let err = super::publish_staged_reports_with(&mut staged, &forbidden, |from, to| {
-                calls += 1;
-                if calls == 1 {
-                    std::fs::rename(from, to)
-                } else {
-                    Err(std::io::Error::other("injected second rename failure"))
-                }
-            })
-            .expect_err("second rename failure must roll back first report");
+            let err =
+                super::publish_staged_reports_with(&mut staged, &forbidden, |from, to, existed| {
+                    calls += 1;
+                    if calls == 1 {
+                        super::publish_staged_file(from, to, existed)
+                    } else {
+                        Err(std::io::Error::other("injected second rename failure"))
+                    }
+                })
+                .expect_err("second rename failure must roll back first report");
             assert!(err.to_string().contains("failed to publish"), "{err:#}");
             drop(staged);
             assert_eq!(std::fs::read_to_string(&first).unwrap(), "original-first");
@@ -4353,6 +4382,53 @@ ModuleNotFoundError: No module named 'pydantic'"
                 1,
                 "only original first.md may remain after rollback"
             );
+
+            // Concurrently created `0444` file at an initially-absent second destination must fail
+            // no-clobber publication without overwriting it and must roll back the first report.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let first_dest =
+                    super::resolve_report_destination(&first, "--markdown-output", &rb_dir)
+                        .unwrap();
+                let second_dest =
+                    super::resolve_report_destination(&second, "--json-output", &rb_dir).unwrap();
+                let mut staged = vec![
+                    super::stage_one_report(
+                        first.as_path(),
+                        "--markdown-output",
+                        "updated-first",
+                        first_dest,
+                        &forbidden,
+                    )
+                    .unwrap(),
+                    super::stage_one_report(
+                        second.as_path(),
+                        "--json-output",
+                        "{\"ok\":true}",
+                        second_dest,
+                        &forbidden,
+                    )
+                    .unwrap(),
+                ];
+                // Simulate a concurrent writer creating a read-only file between staging and publish.
+                std::fs::write(&second, "concurrent-ro").unwrap();
+                std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o444)).unwrap();
+                let clash_err = super::publish_staged_reports_with(
+                    &mut staged,
+                    &forbidden,
+                    super::publish_staged_file,
+                )
+                .expect_err("concurrently created destination must fail no-clobber publish");
+                assert!(
+                    clash_err.to_string().contains("failed to publish"),
+                    "{clash_err:#}"
+                );
+                drop(staged);
+                assert_eq!(std::fs::read_to_string(&first).unwrap(), "original-first");
+                assert_eq!(std::fs::read_to_string(&second).unwrap(), "concurrent-ro");
+                std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
         }
 
         // 6. Non-vacuous internal staging/backup filename collision tests:
