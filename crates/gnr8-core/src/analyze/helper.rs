@@ -803,7 +803,7 @@ fn extractor_is_behind_module(module_toolchain: &str, helper_toolchain: &str) ->
 /// behavior. Pure so the source/toolchain sensitivity is testable without a real toolchain.
 fn goextract_binary_cache_dir_name(source_hash: &str, toolchain: &str) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gnr8-goextract-binary-cache-v5\n");
+    hasher.update(b"gnr8-goextract-binary-cache-v6\n");
     hasher.update(source_hash.as_bytes());
     hasher.update(b"\ntoolchain\n");
     hasher.update(toolchain.as_bytes());
@@ -1054,12 +1054,13 @@ fn goextract_build_command(
 ) -> Command {
     let mut build_cmd = Command::new(go_bin);
     build_cmd
-        // `-mod=readonly` prevents Go's automatic `-mod=vendor` selection if a stray `vendor/`
-        // directory exists beside `goextract` (which `collect_goextract_source_files` excludes
-        // from the source hash), keeping builds strictly tied to hashed `go.mod`/`go.sum`.
+        // `-mod=readonly` prevents Go's automatic `-mod=vendor` selection if a stray root
+        // `vendor/` directory exists beside `goextract`, and `-pgo=off` disables automatic PGO
+        // (`default.pgo`) so unhashed files never alter the compiled binary.
         .args([
             "build",
             "-mod=readonly",
+            "-pgo=off",
             "-buildvcs=false",
             "-trimpath",
             "-o",
@@ -1502,9 +1503,9 @@ fn checked_sidecar_dir(label: &str, path: PathBuf) -> Result<PathBuf, CoreError>
 
 pub(crate) fn goextract_source_hash(root: &std::path::Path) -> Result<String, CoreError> {
     let mut files = Vec::new();
-    collect_goextract_source_files(root, &mut files)?;
+    collect_goextract_source_files(root, true, &mut files)?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gnr8-goextract-binary-cache-v1\n");
+    hasher.update(b"gnr8-goextract-source-v2\n");
     for path in files {
         let rel = path.strip_prefix(root).map_err(|source| CoreError::Io {
             message: format!(
@@ -1527,8 +1528,23 @@ pub(crate) fn goextract_source_hash(root: &std::path::Path) -> Result<String, Co
     Ok(hasher.finalize().to_hex().to_string())
 }
 
+fn is_goextract_compiler_input(name: &str, path: &std::path::Path) -> bool {
+    name == "go.mod"
+        || name == "go.sum"
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext,
+                    "go" | "s" | "S" | "sx" | "h" | "hh" | "hpp" | "hxx" | "syso"
+                )
+            })
+}
+
 fn collect_goextract_source_files(
     dir: &std::path::Path,
+    is_root: bool,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), CoreError> {
     let entries = std::fs::read_dir(dir).map_err(|source| CoreError::Io {
@@ -1549,16 +1565,13 @@ fn collect_goextract_source_files(
             continue;
         };
         if path.is_dir() {
-            if matches!(name, ".git" | "target" | "vendor") {
+            if name == ".git" || (is_root && name == "vendor") {
                 continue;
             }
-            collect_goextract_source_files(&path, out)?;
+            collect_goextract_source_files(&path, false, out)?;
             continue;
         }
-        if name == "go.mod"
-            || name == "go.sum"
-            || path.extension().and_then(|ext| ext.to_str()) == Some("go")
-        {
+        if is_goextract_compiler_input(name, &path) {
             out.push(path);
         }
     }
@@ -2282,7 +2295,7 @@ mod tests {
         use super::super::{
             absolutize_path, apply_helper_build_env, commit_verified_helper_in_dir, go_toolchain,
             go_toolchain_from_env, go_toolchain_with_command, goextract_build_command,
-            goextract_dir, goextract_hashed_binary_name, goextract_identity,
+            goextract_dir, goextract_hashed_binary_name, goextract_identity, goextract_source_hash,
             normalize_goflags_for_identity, open_temp_goextract_dir, reclaim_stale_helper_temps,
             resolve_temp_dir, stage_verified_store_binary_in_locked_dir, temp_goextract_base,
             verify_cached_goextract_binary_in_dir, write_helper_binary_meta_in_dir,
@@ -2505,18 +2518,26 @@ mod tests {
             );
 
             let stale_tmp = dir2_path.join(".goextract.9999.0.tmp");
+            let stale_umask_tmp = dir2_path.join(".goextract.9999.0.tmp-go-tmp-umask");
             let fresh_tmp = dir2_path.join(".goextract.9999.1.tmp");
             std::fs::write(&stale_tmp, b"abandoned").unwrap();
+            std::fs::write(&stale_umask_tmp, b"abandoned-umask").unwrap();
             std::fs::write(&fresh_tmp, b"in-flight").unwrap();
             let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
-            std::fs::File::options()
-                .write(true)
-                .open(&stale_tmp)
-                .unwrap()
-                .set_modified(old)
-                .unwrap();
+            for path in [&stale_tmp, &stale_umask_tmp] {
+                std::fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
             reclaim_stale_helper_temps(&dir2);
             assert!(!stale_tmp.exists(), "stale helper temp must be reclaimed");
+            assert!(
+                !stale_umask_tmp.exists(),
+                "stale Go umask staging temp must be reclaimed"
+            );
             assert!(fresh_tmp.exists(), "fresh helper temp must be preserved");
 
             let _ = std::fs::remove_dir_all(&root);
@@ -2979,7 +3000,14 @@ mod tests {
 
         #[test]
         #[allow(clippy::too_many_lines)]
-        fn helper_build_ignores_stray_vendor_directory_via_mod_readonly() {
+        fn helper_build_ignores_stray_vendor_and_pgo_while_hashing_asm_inputs() {
+            struct DirCleanup(std::path::PathBuf);
+            impl Drop for DirCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+
             fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
                 std::fs::create_dir_all(dst).unwrap();
                 for entry in std::fs::read_dir(src).unwrap() {
@@ -3009,15 +3037,34 @@ mod tests {
             let toolchain = go_toolchain("go", fixture).expect("probe go toolchain");
             let clean_root = goextract_dir().expect("goextract dir");
             let scratch =
-                std::env::temp_dir().join(format!("gnr8-helper-vendor-{}", std::process::id()));
+                std::env::temp_dir().join(format!("gnr8-helper-vendor-pgo-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&scratch);
-            let vendored_root = scratch.join("goextract-copy");
-            copy_tree(&clean_root, &vendored_root);
+            let _cleanup = DirCleanup(scratch.clone());
+            let copied_root = scratch.join("goextract-copy");
+            copy_tree(&clean_root, &copied_root);
 
-            // Plant a synthetic `vendor/` tree matching `go.mod`'s `golang.org/x/tools` require
-            // with broken Go source; Go's default auto-vendoring would fail or alter the build,
-            // while `-mod=readonly` ignores `vendor/` and produces byte-identical output.
-            let go_mod = std::fs::read_to_string(vendored_root.join("go.mod")).unwrap();
+            let clean_hash = goextract_source_hash(&copied_root).unwrap();
+
+            // 1. Adding assembly, header, or syso compiler inputs must change `goextract_source_hash`.
+            for (rel, content) in [
+                ("extra.s", b"// comment-only asm\n".as_slice()),
+                ("extra.h", b"/* asm header */\n".as_slice()),
+                ("extra.syso", b"synthetic-obj".as_slice()),
+            ] {
+                let extra = copied_root.join(rel);
+                std::fs::write(&extra, content).unwrap();
+                assert_ne!(
+                    goextract_source_hash(&copied_root).unwrap(),
+                    clean_hash,
+                    "adding compiler input {rel} must invalidate goextract_source_hash"
+                );
+                std::fs::remove_file(&extra).unwrap();
+            }
+
+            // 2. Plant a synthetic `vendor/` tree with broken Go source AND a malformed
+            //    `default.pgo`: Go's default auto-vendoring and auto-PGO both fail on them, while
+            //    `-mod=readonly -pgo=off` ignores both and produces a byte-identical binary.
+            let go_mod = std::fs::read_to_string(copied_root.join("go.mod")).unwrap();
             let tools_ver = go_mod
                 .lines()
                 .find_map(|line| {
@@ -3031,10 +3078,10 @@ mod tests {
                     })
                 })
                 .expect("goextract/go.mod requires golang.org/x/tools");
-            let vendor_pkg = vendored_root.join("vendor/golang.org/x/tools/go/packages");
+            let vendor_pkg = copied_root.join("vendor/golang.org/x/tools/go/packages");
             std::fs::create_dir_all(&vendor_pkg).unwrap();
             std::fs::write(
-                vendored_root.join("vendor/modules.txt"),
+                copied_root.join("vendor/modules.txt"),
                 format!("# golang.org/x/tools {tools_ver}\n## explicit; go 1.24\ngolang.org/x/tools/go/packages\n"),
             )
             .unwrap();
@@ -3043,25 +3090,48 @@ mod tests {
                 "package packages\nTHIS IS INVALID VENDORED GO SOURCE\n",
             )
             .unwrap();
+            std::fs::write(copied_root.join("default.pgo"), b"not-a-valid-pgo-file").unwrap();
+            assert_eq!(
+                goextract_source_hash(&copied_root).unwrap(),
+                clean_hash,
+                "root vendor/ and default.pgo are disabled by -mod=readonly -pgo=off"
+            );
 
             let bin_name = if cfg!(windows) { "out.exe" } else { "out" };
             let clean_bin = scratch.join(format!("clean-{bin_name}"));
-            let vendored_bin = scratch.join(format!("vendored-{bin_name}"));
-            let auto_vendor_bin = scratch.join(format!("auto-vendor-{bin_name}"));
+            let isolated_bin = scratch.join(format!("isolated-{bin_name}"));
+            let control_bin = scratch.join(format!("control-{bin_name}"));
 
-            // Control: without `-mod=readonly`, Go's automatic vendoring trips on the broken
-            // `vendor/` tree (proving the fixture actually exercises `-mod=readonly`).
-            let mut auto_cmd = std::process::Command::new("go");
-            auto_cmd
-                .args(["build", "-buildvcs=false", "-trimpath", "-o"])
-                .arg(&auto_vendor_bin)
+            // Control A: without `-mod=readonly`, Go's automatic vendoring fails on broken vendor/.
+            let mut auto_vendor_cmd = std::process::Command::new("go");
+            auto_vendor_cmd
+                .args(["build", "-pgo=off", "-buildvcs=false", "-trimpath", "-o"])
+                .arg(&control_bin)
                 .arg(".")
-                .current_dir(&vendored_root);
-            apply_helper_build_env(&mut auto_cmd, &toolchain);
-            let out_auto = auto_cmd.output().expect("run auto-vendor control build");
+                .current_dir(&copied_root);
+            apply_helper_build_env(&mut auto_vendor_cmd, &toolchain);
             assert!(
-                !out_auto.status.success(),
+                !auto_vendor_cmd.output().unwrap().status.success(),
                 "control build without -mod=readonly should have selected broken vendor/"
+            );
+
+            // Control B: without `-pgo=off`, Go's automatic PGO fails on invalid default.pgo.
+            let mut auto_pgo_cmd = std::process::Command::new("go");
+            auto_pgo_cmd
+                .args([
+                    "build",
+                    "-mod=readonly",
+                    "-buildvcs=false",
+                    "-trimpath",
+                    "-o",
+                ])
+                .arg(&control_bin)
+                .arg(".")
+                .current_dir(&copied_root);
+            apply_helper_build_env(&mut auto_pgo_cmd, &toolchain);
+            assert!(
+                !auto_pgo_cmd.output().unwrap().status.success(),
+                "control build without -pgo=off should have rejected invalid default.pgo"
             );
 
             let out_clean = goextract_build_command("go", &clean_root, &toolchain, &clean_bin)
@@ -3072,23 +3142,21 @@ mod tests {
                 "clean build failed: {}",
                 String::from_utf8_lossy(&out_clean.stderr)
             );
-            let out_vendored =
-                goextract_build_command("go", &vendored_root, &toolchain, &vendored_bin)
+            let out_isolated =
+                goextract_build_command("go", &copied_root, &toolchain, &isolated_bin)
                     .output()
-                    .expect("build vendored goextract");
+                    .expect("build isolated goextract");
             assert!(
-                out_vendored.status.success(),
-                "vendored build must ignore vendor/ via -mod=readonly: {}",
-                String::from_utf8_lossy(&out_vendored.stderr)
+                out_isolated.status.success(),
+                "isolated build must ignore vendor/ and default.pgo via -mod=readonly -pgo=off: {}",
+                String::from_utf8_lossy(&out_isolated.stderr)
             );
 
             assert_eq!(
                 blake3_file(&clean_bin).unwrap(),
-                blake3_file(&vendored_bin).unwrap(),
-                "-mod=readonly must produce a byte-identical binary regardless of stray vendor/"
+                blake3_file(&isolated_bin).unwrap(),
+                "-mod=readonly -pgo=off must produce a byte-identical binary"
             );
-
-            let _ = std::fs::remove_dir_all(&scratch);
         }
 
         #[test]
@@ -3167,6 +3235,31 @@ mod tests {
                     .next()
                     .is_none(),
                 "failed staging must leave no files in local dir"
+            );
+
+            // 3. Copy I/O error (e.g. source replaced by a directory) reports a staging I/O error
+            //    distinct from integrity verification.
+            let _ = std::fs::remove_file(store_path.join(&bin_name));
+            std::fs::create_dir(store_path.join(&bin_name)).unwrap();
+            let io_err = stage_verified_store_binary_in_locked_dir(
+                &store_dir,
+                &corrupt_dest_path,
+                &corrupt_dest_dir,
+                &key,
+                &bin_name,
+                len,
+                &hash,
+            )
+            .expect_err("directory source must report staging I/O error");
+            let io_text = io_err.to_string();
+            assert!(
+                io_text.contains("failed to stage local goextract helper")
+                    || io_text.contains("failed to open cached store helper"),
+                "expected staging I/O error, got: {io_text}"
+            );
+            assert!(
+                !io_text.contains("integrity verification"),
+                "copy I/O error must not masquerade as integrity failure: {io_text}"
             );
 
             let _ = std::fs::remove_dir_all(&root);
