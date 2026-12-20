@@ -381,7 +381,10 @@ until the repository has an external authorization and signing boundary.
 Both reports are rendered by `gnr8 changes` itself — in one invocation (`--json` on stdout and
 `--markdown-output` to a file) when supported by the installed CLI, or via separate `--json` and
 `--markdown` invocations on earlier releases — so the published Markdown is always the CLI's own
-output rather than a second rendering of the JSON.
+output rather than a second rendering of the JSON. File-backed report outputs (including the
+Action's temporary Markdown file under `RUNNER_TEMP`) use atomic no-replace/exchange renames, so
+`RUNNER_TEMP` must reside on a local filesystem that supports them (such as ext4, xfs, btrfs,
+tmpfs, APFS, or NTFS).
 
 Each invocation owns one comment using
 `<!-- gnr8-api-changes:gnr8-api-changes-<job>-<8-hex-digest> -->`, where the digest is the first eight
