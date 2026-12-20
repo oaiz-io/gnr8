@@ -35,8 +35,9 @@ ctrlc = { workspace = true } # graceful Ctrl-C → AtomicBool stop flag for the 
 
 [target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
 # Atomic no-replace and exchange renames (`RENAME_NOREPLACE`/`RENAME_EXCL` and
-# `RENAME_EXCHANGE`/`RENAME_SWAP`) publish report files and race-free rollbacks without `link(2)`
-# or an absent-destination window, matching `gnr8-engine`.
+# `RENAME_EXCHANGE`/`RENAME_SWAP`) publish report files without `link(2)` or an
+# absent-destination window during publication, and quarantine targets safely on
+# rollback, matching `gnr8-engine`.
 rustix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

@@ -217,6 +217,9 @@ fn linux_fd_is_read_only(fdinfo_path: &str) -> Option<bool> {
     None
 }
 
+// Linux inspects `/proc/.../fdinfo` for read-only descriptors and can return `Err`; other targets
+// classify fd aliases infallibly.
+#[cfg_attr(not(target_os = "linux"), allow(clippy::unnecessary_wraps))]
 fn resolve_fd_alias(alias: FdAlias, original: &Path, label: &str) -> Result<DirectStream> {
     #[cfg(target_os = "linux")]
     {
@@ -530,6 +533,8 @@ fn check_distinct_from_stdio_with(
     Ok(())
 }
 
+// Unix checks `(dev, ino)` against stdout/stderr and can return `Err`; non-Unix is a no-op.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn check_distinct_from_stdio(raw: &Path, label: &str, dest: &ResolvedDestination) -> Result<()> {
     #[cfg(unix)]
     {
@@ -588,7 +593,6 @@ enum StagedTarget {
         staged_file: Option<std::fs::File>,
         #[cfg(unix)]
         staged_identity: (u64, u64),
-        staged_perms: Option<std::fs::Permissions>,
         existed: bool,
         /// Keeps the original destination inode open through the publish/rollback transaction on
         /// Unix so the filesystem cannot reuse `(dev, ino)` after an unlink+recreate race.
@@ -697,19 +701,22 @@ fn matches_published_identity(path: &Path, expected: &mut PublishedIdentity) -> 
 }
 
 #[cfg(unix)]
-fn verify_published_handle_intact(expected: &mut PublishedIdentity) -> bool {
+fn backup_matches_identity(path: &Path, expected: Option<(u64, u64)>) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let PublishedIdentity::Unix { file, bytes, .. } = expected;
-    let Ok(meta) = file.metadata() else {
-        return false;
+    let Some((dev, ino)) = expected else {
+        return true;
     };
-    if !meta.file_type().is_file()
-        || meta.nlink() == 0
-        || u64::try_from(bytes.len()).ok() != Some(meta.len())
-    {
-        return false;
-    }
-    read_file_from_start(file).ok().as_deref() == Some(bytes.as_slice())
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_file() && (meta.dev(), meta.ino()) == (dev, ino))
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn regular_inode_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type()
+        .is_file()
+        .then_some((meta.dev(), meta.ino()))
 }
 
 fn apply_staged_permissions(
@@ -743,26 +750,55 @@ struct PublishedBackup {
     /// Original file parked privately until all sibling reports succeed; never deleted on `Drop`
     /// so a failed rollback always preserves the user's original file on disk.
     backup_path: Option<PathBuf>,
+    /// Expected `(dev, ino)` of `backup_path` on Unix (pinned alive by `_original_file`), ensuring
+    /// commit never deletes and rollback never installs a file placed there by another writer.
+    #[cfg(unix)]
+    backup_identity: Option<(u64, u64)>,
     published_identity: Option<PublishedIdentity>,
 }
 
 impl PublishedBackup {
-    /// Finalize publication after all sibling reports succeeded by removing the superseded backup.
-    fn commit(mut self) {
-        if let Some(backup) = self.backup_path.take() {
+    /// Finalize publication after all sibling reports succeeded by removing the superseded backup
+    /// only after verifying that the backup path still names our pinned original inode.
+    fn commit(mut self, forbidden: &[PathBuf], ops: &mut PublishOps<'_>) {
+        let Some(backup) = self.backup_path.take() else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            let Some(expected) = self.backup_identity else {
+                let _ = std::fs::remove_file(backup);
+                return;
+            };
+            if !backup_matches_identity(&backup, Some(expected)) {
+                return;
+            }
+            if let Ok(Some(slot)) =
+                move_to_private_slot(&backup, &self.label, forbidden, ops.noreplace)
+            {
+                if backup_matches_identity(&slot, Some(expected)) {
+                    let _ = std::fs::remove_file(&slot);
+                } else {
+                    let _ = (ops.noreplace)(&slot, &backup);
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (forbidden, ops);
             let _ = std::fs::remove_file(backup);
         }
     }
 
     /// Roll back this published report without raceable `stat`+`unlink`/`rename` sequences or
     /// exposing `backup_path` to a second concurrent replacement:
-    /// - Fast non-mutating check: if `final_path` already holds a concurrent update, leave it
-    ///   untouched and retain `backup_path`; if it was deleted, restore `backup_path` via
-    ///   `RENAME_NOREPLACE`.
-    /// - Otherwise quarantine `final_path` into a private undo slot via `RENAME_NOREPLACE`, verify
-    ///   the private slot via our pinned readable handle (or exact bytes on Windows), unlink our
-    ///   file, and restore `backup_path` via `RENAME_NOREPLACE` — never losing the original or
-    ///   concurrent files even under back-to-back replacements.
+    /// - Fast non-mutating checks: refuse to touch `backup_path` or `final_path` if `backup_path`
+    ///   no longer matches our pinned original inode, or if `final_path` already holds a
+    ///   concurrent update.
+    /// - Quarantine `backup_path` into a fresh private slot and verify its pinned inode before
+    ///   touching `final_path`, then quarantine `final_path` into a private undo slot via
+    ///   `RENAME_NOREPLACE`, verify it via our pinned readable handle (or exact bytes on Windows),
+    ///   unlink our file, and restore the verified backup via `RENAME_NOREPLACE`.
     ///
     /// Returns an actionable recovery note whenever a preserved file had to be retained on disk.
     fn rollback(mut self, forbidden: &[PathBuf], ops: &mut PublishOps<'_>) -> Option<String> {
@@ -772,30 +808,90 @@ impl PublishedBackup {
         self.rollback_new(forbidden, ops)
     }
 
+    #[cfg(unix)]
+    fn quarantine_verified_backup(
+        &self,
+        bak: &Path,
+        forbidden: &[PathBuf],
+        ops: &mut PublishOps<'_>,
+    ) -> std::result::Result<PathBuf, String> {
+        let Some(expected) = self.backup_identity else {
+            return Ok(bak.to_path_buf());
+        };
+        if !backup_matches_identity(bak, Some(expected)) {
+            return Err(format!(
+                "cannot restore {} {} because backup at {} was replaced concurrently; \
+                 destination {} was left untouched",
+                self.backup_description,
+                self.label,
+                bak.display(),
+                self.final_path.display()
+            ));
+        }
+        match move_to_private_slot(bak, &self.label, forbidden, ops.noreplace) {
+            Ok(Some(slot)) => {
+                if backup_matches_identity(&slot, Some(expected)) {
+                    Ok(slot)
+                } else if (ops.noreplace)(&slot, bak).is_ok() {
+                    Err(format!(
+                        "cannot restore {} {} because backup at {} was replaced concurrently; \
+                         destination {} was left untouched",
+                        self.backup_description,
+                        self.label,
+                        bak.display(),
+                        self.final_path.display()
+                    ))
+                } else {
+                    Err(format!(
+                        "cannot restore {} {} because backup at {} was replaced concurrently \
+                         (foreign file preserved at {})",
+                        self.backup_description,
+                        self.label,
+                        bak.display(),
+                        slot.display()
+                    ))
+                }
+            }
+            Ok(None) => Err(format!(
+                "cannot restore {} {} because backup at {} disappeared concurrently; \
+                 destination {} was left untouched",
+                self.backup_description,
+                self.label,
+                bak.display(),
+                self.final_path.display()
+            )),
+            Err(err) => Err(format!(
+                "{} {} preserved at {} (backup quarantine failed: {err})",
+                self.backup_description,
+                self.label,
+                bak.display()
+            )),
+        }
+    }
+
     fn rollback_existing(
         &mut self,
         bak: &Path,
         forbidden: &[PathBuf],
         ops: &mut PublishOps<'_>,
     ) -> Option<String> {
+        let mut target_absent = false;
         match std::fs::symlink_metadata(&self.final_path) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return match (ops.noreplace)(bak, &self.final_path) {
-                    Ok(()) => None,
-                    Err(restore_err) => Some(format!(
-                        "{} {} preserved at {} (restore failed: {restore_err})",
-                        self.backup_description,
-                        self.label,
-                        bak.display()
-                    )),
-                };
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => target_absent = true,
             Ok(_) => {
                 let still_ours = self
                     .published_identity
                     .as_mut()
                     .is_some_and(|exp| matches_published_identity(&self.final_path, exp));
                 if !still_ours {
+                    #[cfg(unix)]
+                    if !backup_matches_identity(bak, self.backup_identity) {
+                        return Some(format!(
+                            "destination {} was updated concurrently and backup at {} was replaced",
+                            self.final_path.display(),
+                            bak.display()
+                        ));
+                    }
                     return Some(format!(
                         "{} {} preserved at {} (destination was updated concurrently)",
                         self.backup_description,
@@ -814,49 +910,59 @@ impl PublishedBackup {
             }
         }
 
-        match move_to_private_slot(&self.final_path, &self.label, forbidden, ops.noreplace) {
-            Ok(Some(undo_slot)) => {
-                if self
-                    .published_identity
-                    .as_mut()
-                    .is_some_and(|exp| matches_published_identity(&undo_slot, exp))
-                {
-                    let _ = std::fs::remove_file(&undo_slot);
-                } else {
-                    if (ops.noreplace)(&undo_slot, &self.final_path).is_err() {
+        #[cfg(unix)]
+        let verified_bak = match self.quarantine_verified_backup(bak, forbidden, ops) {
+            Ok(path) => path,
+            Err(note) => return Some(note),
+        };
+        #[cfg(not(unix))]
+        let verified_bak = bak.to_path_buf();
+
+        if !target_absent {
+            match move_to_private_slot(&self.final_path, &self.label, forbidden, ops.noreplace) {
+                Ok(Some(undo_slot)) => {
+                    if self
+                        .published_identity
+                        .as_mut()
+                        .is_some_and(|exp| matches_published_identity(&undo_slot, exp))
+                    {
+                        let _ = std::fs::remove_file(&undo_slot);
+                    } else {
+                        if (ops.noreplace)(&undo_slot, &self.final_path).is_err() {
+                            return Some(format!(
+                                "{} {} preserved at {}; concurrent update preserved at {}",
+                                self.backup_description,
+                                self.label,
+                                verified_bak.display(),
+                                undo_slot.display()
+                            ));
+                        }
                         return Some(format!(
-                            "{} {} preserved at {}; concurrent update preserved at {}",
+                            "{} {} preserved at {} (destination was updated concurrently)",
                             self.backup_description,
                             self.label,
-                            bak.display(),
-                            undo_slot.display()
+                            verified_bak.display()
                         ));
                     }
+                }
+                Ok(None) => {}
+                Err(err) => {
                     return Some(format!(
-                        "{} {} preserved at {} (destination was updated concurrently)",
+                        "{} {} preserved at {} (rollback quarantine failed: {err})",
                         self.backup_description,
                         self.label,
-                        bak.display()
+                        verified_bak.display()
                     ));
                 }
             }
-            Ok(None) => {}
-            Err(err) => {
-                return Some(format!(
-                    "{} {} preserved at {} (rollback quarantine failed: {err})",
-                    self.backup_description,
-                    self.label,
-                    bak.display()
-                ));
-            }
         }
-        match (ops.noreplace)(bak, &self.final_path) {
+        match (ops.noreplace)(&verified_bak, &self.final_path) {
             Ok(()) => None,
             Err(restore_err) => Some(format!(
                 "{} {} preserved at {} (restore failed: {restore_err})",
                 self.backup_description,
                 self.label,
-                bak.display()
+                verified_bak.display()
             )),
         }
     }
@@ -927,10 +1033,13 @@ fn path_collides_with_forbidden(candidate: &Path, forbidden: &[PathBuf]) -> bool
     })
 }
 
-#[cfg(unix)]
-type StagedFileHandle = (std::fs::File, (u64, u64));
-#[cfg(not(unix))]
-type StagedFileHandle = ();
+struct StagedTemp {
+    tmp_path: PathBuf,
+    #[cfg(unix)]
+    file: std::fs::File,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
 
 fn create_staged_temp_file(
     parent: &Path,
@@ -938,7 +1047,7 @@ fn create_staged_temp_file(
     contents: &str,
     existing_perms: Option<&std::fs::Permissions>,
     forbidden: &[PathBuf],
-) -> Result<(PathBuf, StagedFileHandle)> {
+) -> Result<StagedTemp> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = REPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -980,7 +1089,7 @@ fn create_staged_temp_file(
                     });
                 }
                 #[cfg(unix)]
-                let handle = {
+                {
                     use std::os::unix::fs::MetadataExt;
                     let meta = match file.metadata() {
                         Ok(meta) => meta,
@@ -995,13 +1104,20 @@ fn create_staged_temp_file(
                             });
                         }
                     };
-                    (file, (meta.dev(), meta.ino()))
-                };
+                    let identity = (meta.dev(), meta.ino());
+                    return Ok(StagedTemp {
+                        tmp_path: candidate,
+                        file,
+                        identity,
+                    });
+                }
                 #[cfg(not(unix))]
-                let handle = {
+                {
                     drop(file);
-                };
-                return Ok((candidate, handle));
+                    return Ok(StagedTemp {
+                        tmp_path: candidate,
+                    });
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => {
@@ -1394,17 +1510,13 @@ fn stage_one_report<'a>(
                     parent.display()
                 )
             })?;
-            let (tmp_path, staged_handle) = create_staged_temp_file(
+            let staged_temp = create_staged_temp_file(
                 parent,
                 label,
                 contents,
                 existing_perms.as_ref(),
                 forbidden,
             )?;
-            #[cfg(unix)]
-            let (staged_file, staged_identity) = staged_handle;
-            #[cfg(not(unix))]
-            let () = staged_handle;
             let existed = existing_perms.is_some();
             Ok(StagedReport {
                 raw_path,
@@ -1412,12 +1524,11 @@ fn stage_one_report<'a>(
                 label,
                 contents,
                 target: StagedTarget::Temp {
-                    tmp_path,
+                    tmp_path: staged_temp.tmp_path,
                     #[cfg(unix)]
-                    staged_file: Some(staged_file),
+                    staged_file: Some(staged_temp.file),
                     #[cfg(unix)]
-                    staged_identity,
-                    staged_perms: existing_perms,
+                    staged_identity: staged_temp.identity,
                     existed,
                     #[cfg(unix)]
                     _original_file: original_file,
@@ -1590,7 +1701,6 @@ fn attach_recovery_notes(err: anyhow::Error, notes: &[String]) -> anyhow::Error 
 }
 
 fn sync_staged_permissions(
-    staged_perms: &mut Option<std::fs::Permissions>,
     desired: std::fs::Permissions,
     file: Option<&std::fs::File>,
     path: &Path,
@@ -1598,14 +1708,27 @@ fn sync_staged_permissions(
     raw_path: &Path,
     apply_permissions: ApplyPermissionsFn<'_>,
 ) -> Result<()> {
-    if staged_perms.as_ref() != Some(&desired) {
-        apply_permissions(file, path, desired.clone()).with_context(|| {
+    // Always inspect the actual current mode of the staged file rather than a cached copy, so
+    // any concurrent `chmod` on the staging file is reconciled before or immediately after publish.
+    let current = if let Some(f) = file {
+        f.metadata()
+    } else {
+        std::fs::symlink_metadata(path)
+    }
+    .with_context(|| {
+        format!(
+            "failed to inspect permissions for {label} at {}",
+            raw_path.display()
+        )
+    })?
+    .permissions();
+    if current != desired {
+        apply_permissions(file, path, desired).with_context(|| {
             format!(
                 "failed to preserve permissions for {label} at {}",
                 raw_path.display()
             )
         })?;
-        *staged_perms = Some(desired);
     }
     Ok(())
 }
@@ -1620,7 +1743,6 @@ fn prepare_existing_publish(
         staged_file,
         #[cfg(unix)]
         staged_identity,
-        staged_perms,
         expected_identity,
         ..
     } = &mut entry.target
@@ -1638,7 +1760,6 @@ fn prepare_existing_publish(
     #[cfg(not(unix))]
     let file_arg: Option<&std::fs::File> = None;
     sync_staged_permissions(
-        staged_perms,
         pre_meta.permissions(),
         file_arg,
         tmp_path.as_path(),
@@ -1674,7 +1795,6 @@ fn publish_existing_entry(
         tmp_path,
         staged_file,
         staged_identity,
-        staged_perms,
         expected_identity,
         committed,
         ..
@@ -1704,6 +1824,7 @@ fn publish_existing_entry(
         backup_description: "original",
         final_path: entry.final_path.clone(),
         backup_path: Some(tmp_path.clone()),
+        backup_identity: regular_inode_identity(tmp_path),
         published_identity: Some(PublishedIdentity::Unix {
             file: owned_file,
             dev: staged_identity.0,
@@ -1713,7 +1834,11 @@ fn publish_existing_entry(
     };
     let post_meta =
         match validate_existing_file(tmp_path, entry.raw_path, entry.label, *expected_identity) {
-            Ok(meta) => meta,
+            Ok(meta) => {
+                use std::os::unix::fs::MetadataExt;
+                guard.backup_identity = Some((meta.dev(), meta.ino()));
+                meta
+            }
             Err(err) => {
                 guard.backup_description = "existing destination";
                 let notes: Vec<String> = guard.rollback(forbidden, ops).into_iter().collect();
@@ -1723,10 +1848,10 @@ fn publish_existing_entry(
     if !guard
         .published_identity
         .as_mut()
-        .is_some_and(verify_published_handle_intact)
+        .is_some_and(|id| matches_published_identity(&entry.final_path, id))
     {
-        // Either `tmp_path` was tampered with in the nanosecond before `exchange` or `final_path`
-        // was replaced immediately after. Keep `tmp_path` (the original) intact and fail closed.
+        // Either `tmp_path` was tampered with (or renamed aside) right before `exchange` or
+        // `final_path` was replaced immediately after. Keep `tmp_path` intact and fail closed.
         let note = format!(
             "original {} preserved at {} (staging file changed concurrently)",
             entry.label,
@@ -1744,7 +1869,6 @@ fn publish_existing_entry(
         .as_ref()
         .map(PublishedIdentity::file_ref);
     if let Err(err) = sync_staged_permissions(
-        staged_perms,
         post_meta.permissions(),
         f,
         &entry.final_path,
@@ -1756,6 +1880,41 @@ fn publish_existing_entry(
         return Err(attach_recovery_notes(err, &notes));
     }
     Ok(guard)
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn restore_quarantined_backup(
+    bak: &Path,
+    final_path: &Path,
+    label: &str,
+    desc: &str,
+    ops: &mut PublishOps<'_>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Err(restore_err) = (ops.noreplace)(bak, final_path) {
+        notes.push(format!(
+            "{desc} {label} preserved at {} (restore failed: {restore_err})",
+            bak.display()
+        ));
+    }
+    notes
+}
+
+#[cfg(unix)]
+fn take_published_identity(
+    staged_file: &mut Option<std::fs::File>,
+    staged_identity: (u64, u64),
+    contents: &str,
+) -> Result<PublishedIdentity> {
+    let Some(owned_file) = staged_file.take() else {
+        bail!("internal error: missing staged temp file handle after publish");
+    };
+    Ok(PublishedIdentity::Unix {
+        file: owned_file,
+        dev: staged_identity.0,
+        ino: staged_identity.1,
+        bytes: contents.as_bytes().to_vec(),
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
@@ -1771,7 +1930,6 @@ fn publish_existing_entry(
         staged_file,
         #[cfg(unix)]
         staged_identity,
-        staged_perms,
         expected_identity,
         committed,
         ..
@@ -1787,22 +1945,17 @@ fn publish_existing_entry(
             entry.raw_path.display()
         );
     };
-    let restore_bak = |ops: &mut PublishOps<'_>, desc: &str| -> Vec<String> {
-        let mut notes = Vec::new();
-        if let Err(restore_err) = (ops.noreplace)(&bak, &entry.final_path) {
-            notes.push(format!(
-                "{desc} {} preserved at {} (restore failed: {restore_err})",
-                entry.label,
-                bak.display()
-            ));
-        }
-        notes
-    };
     let post_meta =
         match validate_existing_file(&bak, entry.raw_path, entry.label, *expected_identity) {
             Ok(meta) => meta,
             Err(err) => {
-                let notes = restore_bak(ops, "existing destination");
+                let notes = restore_quarantined_backup(
+                    &bak,
+                    &entry.final_path,
+                    entry.label,
+                    "existing destination",
+                    ops,
+                );
                 return Err(attach_recovery_notes(err, &notes));
             }
         };
@@ -1811,7 +1964,6 @@ fn publish_existing_entry(
     #[cfg(not(unix))]
     let file_arg: Option<&std::fs::File> = None;
     if let Err(err) = sync_staged_permissions(
-        staged_perms,
         post_meta.permissions(),
         file_arg,
         tmp_path.as_path(),
@@ -1819,12 +1971,14 @@ fn publish_existing_entry(
         entry.raw_path,
         ops.apply_permissions,
     ) {
-        let notes = restore_bak(ops, "original");
+        let notes =
+            restore_quarantined_backup(&bak, &entry.final_path, entry.label, "original", ops);
         return Err(attach_recovery_notes(err, &notes));
     }
     if let Err(err) = (ops.noreplace)(tmp_path, &entry.final_path) {
         let detail = format_publish_error_detail(&err, true);
-        let notes = restore_bak(ops, "original");
+        let notes =
+            restore_quarantined_backup(&bak, &entry.final_path, entry.label, "original", ops);
         let wrapped = anyhow::Error::new(err).context(format!(
             "failed to publish {} to {}{detail}",
             entry.label,
@@ -1834,21 +1988,11 @@ fn publish_existing_entry(
     }
     *committed = true;
     #[cfg(unix)]
-    let mut published_identity = {
-        let Some(owned_file) = staged_file.take() else {
-            bail!("internal error: missing staged temp file handle after publish");
-        };
-        PublishedIdentity::Unix {
-            file: owned_file,
-            dev: staged_identity.0,
-            ino: staged_identity.1,
-            bytes: entry.contents.as_bytes().to_vec(),
-        }
-    };
+    let mut published_identity =
+        take_published_identity(staged_file, *staged_identity, entry.contents)?;
     #[cfg(not(unix))]
-    let published_identity = PublishedIdentity::Bytes(entry.contents.as_bytes().to_vec());
-    #[cfg(unix)]
-    if !verify_published_handle_intact(&mut published_identity) {
+    let mut published_identity = PublishedIdentity::Bytes(entry.contents.as_bytes().to_vec());
+    if !matches_published_identity(&entry.final_path, &mut published_identity) {
         let note = format!(
             "original {} preserved at {} (staging file changed concurrently)",
             entry.label,
@@ -1861,11 +2005,18 @@ fn publish_existing_entry(
         );
         return Err(attach_recovery_notes(err, &[note]));
     }
+    #[cfg(unix)]
+    let backup_identity = {
+        use std::os::unix::fs::MetadataExt;
+        Some((post_meta.dev(), post_meta.ino()))
+    };
     Ok(PublishedBackup {
         label: entry.label.to_string(),
         backup_description: "original",
         final_path: entry.final_path.clone(),
         backup_path: Some(bak),
+        #[cfg(unix)]
+        backup_identity,
         published_identity: Some(published_identity),
     })
 }
@@ -1914,21 +2065,11 @@ fn publish_new_entry(
     }
     *committed = true;
     #[cfg(unix)]
-    let mut published_identity = {
-        let Some(owned_file) = staged_file.take() else {
-            bail!("internal error: missing staged temp file handle after publish");
-        };
-        PublishedIdentity::Unix {
-            file: owned_file,
-            dev: staged_identity.0,
-            ino: staged_identity.1,
-            bytes: entry.contents.as_bytes().to_vec(),
-        }
-    };
+    let mut published_identity =
+        take_published_identity(staged_file, *staged_identity, entry.contents)?;
     #[cfg(not(unix))]
-    let published_identity = PublishedIdentity::Bytes(entry.contents.as_bytes().to_vec());
-    #[cfg(unix)]
-    if !verify_published_handle_intact(&mut published_identity) {
+    let mut published_identity = PublishedIdentity::Bytes(entry.contents.as_bytes().to_vec());
+    if !matches_published_identity(&entry.final_path, &mut published_identity) {
         bail!(
             "{} staging file {} changed concurrently during publication",
             entry.label,
@@ -1940,6 +2081,8 @@ fn publish_new_entry(
         backup_description: "original",
         final_path: entry.final_path.clone(),
         backup_path: None,
+        #[cfg(unix)]
+        backup_identity: None,
         published_identity: Some(published_identity),
     })
 }
@@ -1972,7 +2115,7 @@ fn publish_staged_reports_with(
         }
     }
     for guard in published {
-        guard.commit();
+        guard.commit(forbidden, ops);
     }
     Ok(())
 }
@@ -4855,6 +4998,8 @@ ModuleNotFoundError: No module named 'pydantic'"
                 backup_description: "original",
                 final_path: existing_md.clone(),
                 backup_path: Some(bak.clone()),
+                #[cfg(unix)]
+                backup_identity: None,
                 published_identity: replacement_id,
             };
             assert!(guard.rollback(&[], &mut ops).is_none());
@@ -4873,6 +5018,8 @@ ModuleNotFoundError: No module named 'pydantic'"
                 backup_description: "original",
                 final_path: deleted_target.clone(),
                 backup_path: Some(deleted_bak.clone()),
+                #[cfg(unix)]
+                backup_identity: None,
                 published_identity: None,
             };
             assert!(del_guard.rollback(&[], &mut ops).is_none());
@@ -4892,6 +5039,8 @@ ModuleNotFoundError: No module named 'pydantic'"
                 backup_description: "original",
                 final_path: fresh.clone(),
                 backup_path: None,
+                #[cfg(unix)]
+                backup_identity: None,
                 published_identity: fresh_id,
             };
             assert!(fresh_guard.rollback(&[], &mut ops).is_none());
@@ -4921,6 +5070,8 @@ ModuleNotFoundError: No module named 'pydantic'"
                 backup_description: "original",
                 final_path: eio_target.clone(),
                 backup_path: Some(eio_bak.clone()),
+                #[cfg(unix)]
+                backup_identity: None,
                 published_identity: test_published_identity(&eio_target, "published"),
             };
             let note = eio_guard
@@ -6022,6 +6173,228 @@ ModuleNotFoundError: No module named 'pydantic'"
                             "Drop must not delete a foreign file placed at the staging path"
                         );
                     }
+                }
+
+                // Renaming the staged temp aside (keeping `nlink == 1`) and planting a foreign
+                // file right at `exchange`/`noreplace` must fail closed for both existing and new
+                // destinations, never exiting `Ok` or deleting the original backup.
+                for existed_dest in [true, false] {
+                    let aside_dir = root.join(format!("staging-rename-aside-{existed_dest}"));
+                    std::fs::create_dir_all(&aside_dir).unwrap();
+                    let dest_path = aside_dir.join("out.md");
+                    if existed_dest {
+                        std::fs::write(&dest_path, "orig-aside").unwrap();
+                    }
+                    let d1 = super::resolve_report_destination(
+                        &dest_path,
+                        "--markdown-output",
+                        &aside_dir,
+                    )
+                    .unwrap();
+                    let forb = vec![d1.path().to_path_buf()];
+                    let mut st = vec![super::stage_one_report(
+                        dest_path.as_path(),
+                        "--markdown-output",
+                        "expected-aside",
+                        d1,
+                        &forb,
+                    )
+                    .unwrap()];
+                    let staged_tmp = match &st[0].target {
+                        super::StagedTarget::Temp { tmp_path, .. } => tmp_path.clone(),
+                        super::StagedTarget::Direct(_) => unreachable!(),
+                    };
+                    let saved = aside_dir.join("saved-staged");
+                    let planted = std::cell::Cell::new(false);
+                    let mut hook_noreplace = |from: &std::path::Path, to: &std::path::Path| {
+                        if from == staged_tmp.as_path() && !planted.get() {
+                            planted.set(true);
+                            std::fs::rename(&staged_tmp, &saved).unwrap();
+                            std::fs::write(&staged_tmp, "foreign").unwrap();
+                        }
+                        super::rename_noreplace_path(from, to)
+                    };
+                    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                    let mut hook_exchange = |left: &std::path::Path, right: &std::path::Path| {
+                        if left == staged_tmp.as_path() && !planted.get() {
+                            planted.set(true);
+                            std::fs::rename(&staged_tmp, &saved).unwrap();
+                            std::fs::write(&staged_tmp, "foreign").unwrap();
+                        }
+                        super::rename_exchange_path(left, right)
+                    };
+                    let mut apply_perms = super::apply_staged_permissions;
+                    let mut ops = super::PublishOps {
+                        noreplace: &mut hook_noreplace,
+                        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                        exchange: &mut hook_exchange,
+                        apply_permissions: &mut apply_perms,
+                    };
+                    let aside_err = super::publish_staged_reports_with(&mut st, &forb, &mut ops)
+                        .expect_err("rename-aside staging replacement must fail closed");
+                    drop(st);
+                    assert!(
+                        format!("{aside_err:#}").contains("staging file"),
+                        "{aside_err:#}"
+                    );
+                    if existed_dest {
+                        assert!(
+                            format!("{aside_err:#}")
+                                .contains("original --markdown-output preserved"),
+                            "{aside_err:#}"
+                        );
+                        let all_contents: Vec<String> = std::fs::read_dir(&aside_dir)
+                            .unwrap()
+                            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+                            .collect();
+                        assert!(
+                            all_contents.contains(&"orig-aside".to_string()),
+                            "original must survive: {all_contents:?}"
+                        );
+                    }
+                }
+
+                // Replacing a parked backup with another writer's file must neither delete that
+                // file on commit nor install it into the destination on rollback.
+                for fail_second in [false, true] {
+                    let bak_dir = root.join(format!("backup-replaced-{fail_second}"));
+                    std::fs::create_dir_all(&bak_dir).unwrap();
+                    let r1 = bak_dir.join("first.md");
+                    let r2 = bak_dir.join("second.json");
+                    std::fs::write(&r1, "orig-r1").unwrap();
+                    let d1 = super::resolve_report_destination(&r1, "--markdown-output", &bak_dir)
+                        .unwrap();
+                    let d2 =
+                        super::resolve_report_destination(&r2, "--json-output", &bak_dir).unwrap();
+                    let forb = vec![d1.path().to_path_buf(), d2.path().to_path_buf()];
+                    let mut st = vec![
+                        super::stage_one_report(
+                            r1.as_path(),
+                            "--markdown-output",
+                            "pub-r1",
+                            d1,
+                            &forb,
+                        )
+                        .unwrap(),
+                        super::stage_one_report(r2.as_path(), "--json-output", "{}", d2, &forb)
+                            .unwrap(),
+                    ];
+                    let r1_tmp = match &st[0].target {
+                        super::StagedTarget::Temp { tmp_path, .. } => tmp_path.clone(),
+                        super::StagedTarget::Direct(_) => unreachable!(),
+                    };
+                    let saved_orig = bak_dir.join("saved-original");
+                    let mut replaced_bak = false;
+                    let mut hook_noreplace = |from: &std::path::Path, to: &std::path::Path| {
+                        if to == r2.as_path() && !replaced_bak {
+                            replaced_bak = true;
+                            let bak_path = if r1_tmp.exists() {
+                                r1_tmp.clone()
+                            } else {
+                                std::fs::read_dir(&bak_dir)
+                                    .unwrap()
+                                    .map(|e| e.unwrap().path())
+                                    .find(|p| {
+                                        p.file_name().is_some_and(|n| {
+                                            n.to_string_lossy().starts_with(".gnr8-report-bak-")
+                                        })
+                                    })
+                                    .unwrap()
+                            };
+                            std::fs::rename(&bak_path, &saved_orig).unwrap();
+                            std::fs::write(&bak_path, "another writer's file").unwrap();
+                            if fail_second {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::AlreadyExists,
+                                    "injected EEXIST on second report",
+                                ));
+                            }
+                        }
+                        super::rename_noreplace_path(from, to)
+                    };
+                    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                    let mut real_exchange = super::rename_exchange_path;
+                    let mut apply_perms = super::apply_staged_permissions;
+                    let mut ops = super::PublishOps {
+                        noreplace: &mut hook_noreplace,
+                        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                        exchange: &mut real_exchange,
+                        apply_permissions: &mut apply_perms,
+                    };
+                    let res = super::publish_staged_reports_with(&mut st, &forb, &mut ops);
+                    drop(st);
+                    let all_contents: Vec<String> = std::fs::read_dir(&bak_dir)
+                        .unwrap()
+                        .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+                        .collect();
+                    assert!(
+                        all_contents.contains(&"another writer's file".to_string()),
+                        "foreign file placed at backup path must not be deleted: {all_contents:?}"
+                    );
+                    if fail_second {
+                        let err = res.expect_err("failed second report must error");
+                        assert!(
+                            format!("{err:#}").contains("backup at")
+                                && format!("{err:#}").contains("was replaced concurrently"),
+                            "replaced backup must surface a recovery warning: {err:#}"
+                        );
+                        assert_ne!(
+                            std::fs::read_to_string(&r1).unwrap(),
+                            "another writer's file",
+                            "rollback must never install another writer's file into destination"
+                        );
+                    } else {
+                        res.expect("commit with replaced backup must still succeed safely");
+                    }
+                }
+
+                // A concurrent `chmod 0644` on the staged temp file between staging and publish
+                // must be reconciled back to the destination's `0600` mode rather than trusting
+                // cached permissions.
+                {
+                    let chmod_dir = root.join("staging-chmod-reconcile");
+                    std::fs::create_dir_all(&chmod_dir).unwrap();
+                    let target = chmod_dir.join("secret.md");
+                    std::fs::write(&target, "secret-old").unwrap();
+                    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))
+                        .unwrap();
+                    let d1 =
+                        super::resolve_report_destination(&target, "--markdown-output", &chmod_dir)
+                            .unwrap();
+                    let forb = vec![d1.path().to_path_buf()];
+                    let mut st = vec![super::stage_one_report(
+                        target.as_path(),
+                        "--markdown-output",
+                        "secret-new",
+                        d1,
+                        &forb,
+                    )
+                    .unwrap()];
+                    let staged_tmp = match &st[0].target {
+                        super::StagedTarget::Temp { tmp_path, .. } => tmp_path.clone(),
+                        super::StagedTarget::Direct(_) => unreachable!(),
+                    };
+                    std::fs::set_permissions(&staged_tmp, std::fs::Permissions::from_mode(0o644))
+                        .unwrap();
+                    let mut real_noreplace = super::rename_noreplace_path;
+                    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                    let mut real_exchange = super::rename_exchange_path;
+                    let mut apply_perms = super::apply_staged_permissions;
+                    let mut ops = super::PublishOps {
+                        noreplace: &mut real_noreplace,
+                        #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+                        exchange: &mut real_exchange,
+                        apply_permissions: &mut apply_perms,
+                    };
+                    super::publish_staged_reports_with(&mut st, &forb, &mut ops)
+                        .expect("reconciled staging permissions must publish cleanly");
+                    drop(st);
+                    assert_eq!(std::fs::read_to_string(&target).unwrap(), "secret-new");
+                    assert_eq!(
+                        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                        0o600,
+                        "widened staging permissions must be reconciled back to 0600"
+                    );
                 }
             }
         }
