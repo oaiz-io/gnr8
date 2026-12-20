@@ -29,13 +29,14 @@ must move the minor version.
   content-addressed filenames (`goextract-<hash>`), serialized with a per-key build lock and
   verified against a sidecar `goextract.meta.json` length, BLAKE3 digest, and owner-only
   permissions via no-follow opens, falling back to a private per-user `$TMPDIR/gnr8-goextract-<uid>`
-  directory when sharing is off or the store is unavailable. Go toolchain probing uses `go env -json`
-  (with credential-redacted error summaries), tracks `GOEXPERIMENT`, `GOFIPS140`, `GO111MODULE`, and
-  Go architecture feature build-tag settings (`GOAMD64`, `GOARM64`, etc.), strips only validated
+  directory when sharing is off, the store is unavailable, or direct execution from the store is
+  denied (staging the exact verified bytes locally). Go toolchain probing uses `go env -json` (with
+  credential-redacted error summaries), tracks `GOEXPERIMENT`, `GOFIPS140`, `GO111MODULE`, and Go
+  architecture feature build-tag settings (`GOAMD64`, `GOARM64`, etc.), strips only validated
   `-p=N`/`--p=N` parallelism flags from target cache identity, compiles `goextract` as an isolated
   pure-Go host binary (`CGO_ENABLED=0`, `GO111MODULE=on`, `GOFIPS140=off`, `GOOS=GOHOSTOS`,
-  `GOARCH=GOHOSTARCH`, `-buildvcs=false`, `-trimpath`, `GOWORK=off`, `GOENV=off`, empty
-  `GOFLAGS`/`GOEXPERIMENT`) while forwarding download/VCS/cache settings (`GOPROXY`, `GOVCS`,
+  `GOARCH=GOHOSTARCH`, `-mod=readonly`, `-buildvcs=false`, `-trimpath`, `GOWORK=off`, `GOENV=off`,
+  empty `GOFLAGS`/`GOEXPERIMENT`) while forwarding download/VCS/cache settings (`GOPROXY`, `GOVCS`,
   `GOMODCACHE`, etc.), and invokes `goextract` with `--compact`.
 - **Single-pass Action change reporting and CI/test cache reuse.** `scripts/run-action-changes.sh`
   renders JSON and Markdown in one `gnr8 changes --json --markdown-output` invocation when supported
