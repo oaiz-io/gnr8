@@ -110,16 +110,21 @@ enum DirectStream {
     Stdout,
     Stderr,
     /// Another open fd alias (e.g. `/dev/fd/3`, `/proc/<pid>/fd/3`) that may target a regular
-    /// file, pipe, or device; pinned on Unix to the `(dev, ino)` observed at resolution.
+    /// file, pipe, or device; pinned on Unix to the underlying descriptor's `(dev, ino)` and
+    /// regular-file status (`fstat` via `/dev/fd/N` on macOS/FreeBSD, `stat` on Linux).
     FdAliasAppend {
         #[cfg(unix)]
         expected_identity: (u64, u64),
+        #[cfg(unix)]
+        is_regular_file: bool,
     },
     /// Non-regular special file (FIFO, `/dev/null`, `/dev/full`, etc.) that must remain
     /// non-regular and match its observed `(dev, ino)` on Unix when opened for writing.
     SpecialAppend {
         #[cfg(unix)]
         expected_identity: (u64, u64),
+        #[cfg(unix)]
+        expect_fifo: bool,
     },
 }
 
@@ -227,14 +232,14 @@ fn linux_fd_is_read_only(fdinfo_path: &str) -> Option<bool> {
     None
 }
 
-// Linux inspects `/proc/.../fdinfo` for read-only descriptors and can return `Err`; other targets
-// classify fd aliases infallibly.
-#[cfg_attr(not(target_os = "linux"), allow(clippy::unnecessary_wraps))]
+// Unix targets inspect fd metadata (via `/proc/.../fdinfo` on Linux or `fstat` of `/dev/fd/N` on
+// macOS/FreeBSD) and can return `Err`; non-Unix targets classify fd aliases infallibly.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
 fn resolve_fd_alias(
     alias: FdAlias,
     original: &Path,
     label: &str,
-    #[cfg(unix)] expected_identity: (u64, u64),
+    #[cfg(unix)] path_meta: &std::fs::Metadata,
 ) -> Result<DirectStream> {
     #[cfg(target_os = "linux")]
     {
@@ -249,15 +254,64 @@ fn resolve_fd_alias(
             );
         }
     }
+    #[cfg(not(unix))]
     let _ = (original, label);
     Ok(match alias {
         FdAlias::OwnFd(0) => DirectStream::Stdin,
         FdAlias::OwnFd(1) => DirectStream::Stdout,
         FdAlias::OwnFd(2) => DirectStream::Stderr,
-        FdAlias::OwnFd(_) | FdAlias::ForeignFd { .. } => DirectStream::FdAliasAppend {
-            #[cfg(unix)]
-            expected_identity,
-        },
+        #[cfg(target_os = "linux")]
+        FdAlias::OwnFd(_) | FdAlias::ForeignFd { .. } => {
+            use std::os::unix::fs::MetadataExt;
+            DirectStream::FdAliasAppend {
+                expected_identity: (path_meta.dev(), path_meta.ino()),
+                is_regular_file: path_meta.file_type().is_file(),
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        FdAlias::OwnFd(fd_num) => {
+            use std::os::unix::fs::MetadataExt;
+            let _ = path_meta;
+            // On macOS (devfs) and FreeBSD (fdescfs), `stat("/dev/fd/N")` reports the virtual
+            // filesystem's `st_dev` (and truncated pipe inode), whereas opening `/dev/fd/N`
+            // duplicates fd `N` so `fstat` returns the underlying descriptor's real `(dev, ino)`.
+            let fd_path = format!("/dev/fd/{fd_num}");
+            #[cfg(target_vendor = "apple")]
+            let dup_file = {
+                use rustix::fs::{openat, Mode, OFlags, CWD};
+                let fd = openat(
+                    CWD,
+                    fd_path.as_str(),
+                    OFlags::WRONLY | OFlags::APPEND | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)
+                .with_context(|| format!("failed to open {label} at {}", original.display()))?;
+                std::fs::File::from(fd)
+            };
+            #[cfg(not(target_vendor = "apple"))]
+            let dup_file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&fd_path)
+                .with_context(|| format!("failed to open {label} at {}", original.display()))?;
+            let fd_meta = dup_file
+                .metadata()
+                .with_context(|| format!("failed to inspect {label} at {}", original.display()))?;
+            DirectStream::FdAliasAppend {
+                expected_identity: (fd_meta.dev(), fd_meta.ino()),
+                is_regular_file: fd_meta.file_type().is_file(),
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        FdAlias::ForeignFd { .. } => {
+            use std::os::unix::fs::MetadataExt;
+            DirectStream::FdAliasAppend {
+                expected_identity: (path_meta.dev(), path_meta.ino()),
+                is_regular_file: path_meta.file_type().is_file(),
+            }
+        }
+        #[cfg(not(unix))]
+        FdAlias::OwnFd(_) | FdAlias::ForeignFd { .. } => DirectStream::FdAliasAppend {},
     })
 }
 
@@ -342,17 +396,12 @@ fn resolve_report_destination(path: &Path, label: &str, cwd: &Path) -> Result<Re
                 bail!("{label} path {} is a directory", path.display());
             }
             if let Some(alias) = detect_fd_alias_in_chain(&abs, path, &mut alias_expansions)? {
-                #[cfg(unix)]
-                let expected_identity = {
-                    use std::os::unix::fs::MetadataExt;
-                    (meta.dev(), meta.ino())
-                };
                 let stream = resolve_fd_alias(
                     alias,
                     path,
                     label,
                     #[cfg(unix)]
-                    expected_identity,
+                    &meta,
                 )?;
                 return Ok(ResolvedDestination::Direct { path: abs, stream });
             }
@@ -364,6 +413,11 @@ fn resolve_report_destination(path: &Path, label: &str, cwd: &Path) -> Result<Re
                         expected_identity: {
                             use std::os::unix::fs::MetadataExt;
                             (meta.dev(), meta.ino())
+                        },
+                        #[cfg(unix)]
+                        expect_fifo: {
+                            use std::os::unix::fs::FileTypeExt;
+                            meta.file_type().is_fifo()
                         },
                     },
                 });
@@ -398,6 +452,11 @@ fn resolve_report_destination(path: &Path, label: &str, cwd: &Path) -> Result<Re
                                 expected_identity: {
                                     use std::os::unix::fs::MetadataExt;
                                     (meta.dev(), meta.ino())
+                                },
+                                #[cfg(unix)]
+                                expect_fifo: {
+                                    use std::os::unix::fs::FileTypeExt;
+                                    meta.file_type().is_fifo()
                                 },
                             },
                         });
@@ -505,6 +564,22 @@ fn paths_refer_to_same_existing_file(left: &Path, right: &Path) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn resolved_existing_file_identity(dest: &ResolvedDestination) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    if let Some(DirectStream::FdAliasAppend {
+        expected_identity,
+        is_regular_file,
+    }) = dest.stream()
+    {
+        return is_regular_file.then_some(expected_identity);
+    }
+    let meta = std::fs::metadata(dest.path()).ok()?;
+    meta.file_type()
+        .is_file()
+        .then_some((meta.dev(), meta.ino()))
+}
+
 fn check_distinct_resolved_destinations(
     md_raw: &Path,
     md_dest: &ResolvedDestination,
@@ -517,7 +592,14 @@ fn check_distinct_resolved_destinations(
             | (Some(DirectStream::Stdout), Some(DirectStream::Stdout))
             | (Some(DirectStream::Stderr), Some(DirectStream::Stderr))
     );
+    #[cfg(unix)]
+    let same_regular_target = resolved_existing_file_identity(md_dest)
+        .zip(resolved_existing_file_identity(js_dest))
+        .is_some_and(|(a, b)| a == b);
+    #[cfg(not(unix))]
+    let same_regular_target = false;
     if same_stream
+        || same_regular_target
         || md_dest.path() == js_dest.path()
         || paths_refer_to_same_existing_file(md_dest.path(), js_dest.path())
     {
@@ -540,13 +622,21 @@ fn check_distinct_from_stdio_with(
     stderr_meta: Option<&std::fs::Metadata>,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    let Ok(dest_meta) = std::fs::metadata(dest.path()) else {
-        return Ok(());
+    let dest_id = if let Some(DirectStream::FdAliasAppend {
+        expected_identity, ..
+    }) = dest.stream()
+    {
+        expected_identity
+    } else {
+        let Ok(dest_meta) = std::fs::metadata(dest.path()) else {
+            return Ok(());
+        };
+        (dest_meta.dev(), dest_meta.ino())
     };
     let matches_regular = |stdio_meta: Option<&std::fs::Metadata>| {
         stdio_meta
             .filter(|m| m.file_type().is_file())
-            .is_some_and(|m| dest_meta.dev() == m.dev() && dest_meta.ino() == m.ino())
+            .is_some_and(|m| (m.dev(), m.ino()) == dest_id)
     };
     let matches_stdout = matches_regular(stdout_meta);
     let matches_stderr = matches_regular(stderr_meta);
@@ -911,18 +1001,14 @@ struct ParkedBackup {
 }
 
 fn apply_staged_permissions(
-    file: Option<&std::fs::File>,
-    path: &Path,
+    file: &std::fs::File,
     perms: std::fs::Permissions,
 ) -> std::io::Result<()> {
-    if let Some(f) = file {
-        return f.set_permissions(perms);
-    }
-    std::fs::set_permissions(path, perms)
+    file.set_permissions(perms)
 }
 
 type ApplyPermissionsFn<'a> =
-    &'a mut dyn FnMut(Option<&std::fs::File>, &Path, std::fs::Permissions) -> std::io::Result<()>;
+    &'a mut dyn FnMut(&std::fs::File, std::fs::Permissions) -> std::io::Result<()>;
 
 struct PublishOps<'a> {
     noreplace: &'a mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
@@ -1828,13 +1914,65 @@ fn write_duplicated_stdio(
         .with_context(|| format!("failed to write {label} to {}", path.display()))
 }
 
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn open_append_file(path: &Path, label: &str, allow_fifo_block: bool) -> Result<std::fs::File> {
+    use rustix::fs::{openat, Mode, OFlags, CWD};
+    let mut flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CLOEXEC;
+    if !allow_fifo_block {
+        flags |= OFlags::NONBLOCK;
+    }
+    match openat(CWD, path, flags, Mode::empty()) {
+        Ok(fd) => Ok(std::fs::File::from(fd)),
+        Err(rustix::io::Errno::NXIO) if !allow_fifo_block => {
+            bail!(
+                "{label} target {} was replaced concurrently before writing",
+                path.display()
+            );
+        }
+        Err(err) => Err(std::io::Error::from(err))
+            .with_context(|| format!("failed to open {label} at {}", path.display())),
+    }
+}
+
 fn write_verified_append_path(
     path: &Path,
     label: &str,
     contents: &str,
     require_non_regular: bool,
     #[cfg(unix)] expected_identity: (u64, u64),
+    #[cfg(unix)] allow_fifo_block: bool,
 ) -> Result<()> {
+    #[cfg(unix)]
+    if allow_fifo_block {
+        use std::os::unix::fs::MetadataExt;
+        let pre = std::fs::metadata(path)
+            .with_context(|| format!("failed to inspect {label} at {}", path.display()))?;
+        if require_non_regular && pre.file_type().is_file() {
+            bail!(
+                "{label} target {} changed from a special file to a regular file before writing",
+                path.display()
+            );
+        }
+        if (pre.dev(), pre.ino()) != expected_identity {
+            bail!(
+                "{label} target {} was replaced concurrently before writing",
+                path.display()
+            );
+        }
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
+    if !allow_fifo_block {
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::metadata(path).is_ok_and(|pre| pre.file_type().is_fifo()) {
+            bail!(
+                "{label} target {} was replaced concurrently before writing",
+                path.display()
+            );
+        }
+    }
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    let mut file = open_append_file(path, label, allow_fifo_block)?;
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(path)
@@ -1856,6 +1994,17 @@ fn write_verified_append_path(
                 "{label} target {} was replaced concurrently before writing",
                 path.display()
             );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if !allow_fifo_block {
+        // Restore blocking mode on our independent open file description after verifying identity
+        // so large writes to pipes never fail with `EAGAIN`.
+        use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
+        if let Ok(flags) = fcntl_getfl(&file) {
+            if flags.contains(OFlags::NONBLOCK) {
+                let _ = fcntl_setfl(&file, flags & !OFlags::NONBLOCK);
+            }
         }
     }
     file.write_all(contents.as_bytes())
@@ -1920,6 +2069,7 @@ fn write_direct_report(
         DirectStream::FdAliasAppend {
             #[cfg(unix)]
             expected_identity,
+            ..
         } => write_verified_append_path(
             path,
             label,
@@ -1927,10 +2077,14 @@ fn write_direct_report(
             false,
             #[cfg(unix)]
             expected_identity,
+            #[cfg(unix)]
+            false,
         ),
         DirectStream::SpecialAppend {
             #[cfg(unix)]
             expected_identity,
+            #[cfg(unix)]
+            expect_fifo,
         } => write_verified_append_path(
             path,
             label,
@@ -1938,6 +2092,8 @@ fn write_direct_report(
             true,
             #[cfg(unix)]
             expected_identity,
+            #[cfg(unix)]
+            expect_fifo,
         ),
     }
 }
@@ -2284,6 +2440,7 @@ fn verify_staged_temp_intact(
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 fn sync_verified_staged_permissions_non_unix(
     desired: std::fs::Permissions,
     path: &Path,
@@ -2291,23 +2448,21 @@ fn sync_verified_staged_permissions_non_unix(
     expected_contents: &str,
     label: &str,
     raw_path: &Path,
+    stage_desc: &str,
+    phase: &str,
     apply_permissions: ApplyPermissionsFn<'_>,
 ) -> Result<()> {
     if is_unverified_backup(staged_identity) {
         bail!(
-            "{label} staging file {} could not be verified before publication",
+            "{label} {stage_desc} {} could not be verified {phase}",
             path.display()
         );
     }
-    let meta = std::fs::symlink_metadata(path).with_context(|| {
-        format!(
-            "{label} staging file {} changed before publication",
-            path.display()
-        )
-    })?;
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("{label} {stage_desc} {} changed {phase}", path.display()))?;
     if !meta.file_type().is_file() {
         bail!(
-            "{label} staging file {} was replaced concurrently before publication",
+            "{label} {stage_desc} {} was replaced concurrently {phase}",
             path.display()
         );
     }
@@ -2317,36 +2472,29 @@ fn sync_verified_staged_permissions_non_unix(
         .open(path)
         .with_context(|| {
             format!(
-                "failed to verify {label} staging file {} before publication",
+                "failed to verify {label} {stage_desc} {} {phase}",
                 path.display()
             )
         })?;
     if !matches_open_file_identity(&mut file, staged_identity) {
         bail!(
-            "{label} staging file {} was replaced concurrently before publication",
+            "{label} {stage_desc} {} was replaced concurrently {phase}",
             path.display()
         );
     }
     let actual = read_file_from_start(&mut file).with_context(|| {
         format!(
-            "failed to verify {label} staging file {} before publication",
+            "failed to verify {label} {stage_desc} {} {phase}",
             path.display()
         )
     })?;
     if actual != expected_contents.as_bytes() {
         bail!(
-            "{label} staging file {} was modified concurrently before publication",
+            "{label} {stage_desc} {} was modified concurrently {phase}",
             path.display()
         );
     }
-    sync_staged_permissions(
-        desired,
-        Some(&file),
-        path,
-        label,
-        raw_path,
-        apply_permissions,
-    )
+    sync_staged_permissions(desired, &file, label, raw_path, apply_permissions)
 }
 
 fn rollback_published_with_notes(
@@ -2373,28 +2521,24 @@ fn attach_recovery_notes(err: anyhow::Error, notes: &[String]) -> anyhow::Error 
 
 fn sync_staged_permissions(
     desired: std::fs::Permissions,
-    file: Option<&std::fs::File>,
-    path: &Path,
+    file: &std::fs::File,
     label: &str,
     raw_path: &Path,
     apply_permissions: ApplyPermissionsFn<'_>,
 ) -> Result<()> {
-    // Always inspect the actual current mode of the staged file rather than a cached copy, so
-    // any concurrent `chmod` on the staging file is reconciled before or immediately after publish.
-    let current = if let Some(f) = file {
-        f.metadata()
-    } else {
-        std::fs::symlink_metadata(path)
-    }
-    .with_context(|| {
-        format!(
-            "failed to inspect permissions for {label} at {}",
-            raw_path.display()
-        )
-    })?
-    .permissions();
+    // Always inspect and update permissions through the verified open handle (never by pathname)
+    // so concurrent `chmod` is reconciled without ever touching an unrelated replacement.
+    let current = file
+        .metadata()
+        .with_context(|| {
+            format!(
+                "failed to inspect permissions for {label} at {}",
+                raw_path.display()
+            )
+        })?
+        .permissions();
     if current != desired {
-        apply_permissions(file, path, desired).with_context(|| {
+        apply_permissions(file, desired).with_context(|| {
             format!(
                 "failed to preserve permissions for {label} at {}",
                 raw_path.display()
@@ -2430,17 +2574,16 @@ fn prepare_existing_publish(
     )?;
     #[cfg(unix)]
     {
+        let Some(file_ref) = staged_file.as_mut() else {
+            bail!("internal error: missing staged temp file handle");
+        };
         sync_staged_permissions(
             pre_meta.permissions(),
-            staged_file.as_ref(),
-            tmp_path.as_path(),
+            file_ref,
             entry.label,
             entry.raw_path,
             apply_permissions,
         )?;
-        let Some(file_ref) = staged_file.as_mut() else {
-            bail!("internal error: missing staged temp file handle");
-        };
         verify_staged_temp_intact(
             tmp_path,
             file_ref,
@@ -2457,6 +2600,8 @@ fn prepare_existing_publish(
         entry.contents,
         entry.label,
         entry.raw_path,
+        "staging file",
+        "before publication",
         apply_permissions,
     )
 }
@@ -2592,14 +2737,20 @@ fn publish_existing_entry(
         );
         return Err(attach_recovery_notes(err, &[note]));
     }
-    let f = guard
+    let Some(f) = guard
         .published_identity
         .as_ref()
-        .map(PublishedIdentity::file_ref);
+        .map(PublishedIdentity::file_ref)
+    else {
+        let notes: Vec<String> = guard.rollback(forbidden, ops).into_iter().collect();
+        return Err(attach_recovery_notes(
+            anyhow::anyhow!("internal error: missing published file handle"),
+            &notes,
+        ));
+    };
     if let Err(err) = sync_staged_permissions(
         post_meta.permissions(),
         f,
-        &entry.final_path,
         entry.label,
         entry.raw_path,
         ops.apply_permissions,
@@ -2846,14 +2997,18 @@ fn publish_existing_entry(
         bail!("internal error: expected staged temp target");
     };
     #[cfg(unix)]
-    let sync_res = sync_staged_permissions(
-        post_meta.permissions(),
-        staged_file.as_ref(),
-        tmp_path.as_path(),
-        entry.label,
-        entry.raw_path,
-        ops.apply_permissions,
-    );
+    let sync_res = match staged_file.as_ref() {
+        Some(f) => sync_staged_permissions(
+            post_meta.permissions(),
+            f,
+            entry.label,
+            entry.raw_path,
+            ops.apply_permissions,
+        ),
+        None => Err(anyhow::anyhow!(
+            "internal error: missing staged temp file handle"
+        )),
+    };
     #[cfg(not(unix))]
     let sync_res = sync_verified_staged_permissions_non_unix(
         post_meta.permissions(),
@@ -2862,6 +3017,8 @@ fn publish_existing_entry(
         entry.contents,
         entry.label,
         entry.raw_path,
+        "staging file",
+        "before publication",
         ops.apply_permissions,
     );
     if let Err(err) = sync_res {
@@ -2908,11 +3065,61 @@ fn publish_existing_entry(
     )
 }
 
+fn prepare_new_publish(
+    entry: &mut StagedReport<'_>,
+    apply_permissions: ApplyPermissionsFn<'_>,
+) -> Result<()> {
+    let StagedTarget::Temp {
+        tmp_path,
+        #[cfg(unix)]
+        staged_file,
+        staged_identity,
+        initial_perms,
+        ..
+    } = &mut entry.target
+    else {
+        bail!("internal error: expected staged temp target");
+    };
+    #[cfg(unix)]
+    {
+        let Some(file_ref) = staged_file.as_mut() else {
+            bail!("internal error: missing staged temp file handle");
+        };
+        sync_staged_permissions(
+            initial_perms.clone(),
+            file_ref,
+            entry.label,
+            entry.raw_path,
+            apply_permissions,
+        )?;
+        verify_staged_temp_intact(
+            tmp_path,
+            file_ref,
+            *staged_identity,
+            entry.contents,
+            entry.label,
+        )
+    }
+    #[cfg(not(unix))]
+    sync_verified_staged_permissions_non_unix(
+        initial_perms.clone(),
+        tmp_path.as_path(),
+        staged_identity,
+        entry.contents,
+        entry.label,
+        entry.raw_path,
+        "staging file",
+        "before publication",
+        apply_permissions,
+    )
+}
+
 fn publish_new_entry(
     entry: &mut StagedReport<'_>,
     forbidden: &[PathBuf],
     ops: &mut PublishOps<'_>,
 ) -> Result<PublishedBackup> {
+    prepare_new_publish(entry, ops.apply_permissions)?;
     let StagedTarget::Temp {
         tmp_path,
         #[cfg(unix)]
@@ -2925,37 +3132,6 @@ fn publish_new_entry(
     else {
         bail!("internal error: expected staged temp target");
     };
-    #[cfg(unix)]
-    {
-        sync_staged_permissions(
-            initial_perms.clone(),
-            staged_file.as_ref(),
-            tmp_path.as_path(),
-            entry.label,
-            entry.raw_path,
-            ops.apply_permissions,
-        )?;
-        let Some(file_ref) = staged_file.as_mut() else {
-            bail!("internal error: missing staged temp file handle");
-        };
-        verify_staged_temp_intact(
-            tmp_path,
-            file_ref,
-            *staged_identity,
-            entry.contents,
-            entry.label,
-        )?;
-    }
-    #[cfg(not(unix))]
-    sync_verified_staged_permissions_non_unix(
-        initial_perms.clone(),
-        tmp_path.as_path(),
-        staged_identity,
-        entry.contents,
-        entry.label,
-        entry.raw_path,
-        ops.apply_permissions,
-    )?;
 
     if let Err(err) = (ops.noreplace)(tmp_path, &entry.final_path) {
         let detail = format_publish_error_detail(&err, true);
@@ -2988,17 +3164,22 @@ fn publish_new_entry(
         published_identity: Some(published_identity),
     };
     #[cfg(unix)]
-    let post_sync = sync_staged_permissions(
-        initial_perms.clone(),
-        guard
-            .published_identity
-            .as_ref()
-            .map(PublishedIdentity::file_ref),
-        &entry.final_path,
-        entry.label,
-        entry.raw_path,
-        ops.apply_permissions,
-    );
+    let post_sync = match guard
+        .published_identity
+        .as_ref()
+        .map(PublishedIdentity::file_ref)
+    {
+        Some(f) => sync_staged_permissions(
+            initial_perms.clone(),
+            f,
+            entry.label,
+            entry.raw_path,
+            ops.apply_permissions,
+        ),
+        None => Err(anyhow::anyhow!(
+            "internal error: missing published file handle"
+        )),
+    };
     #[cfg(not(unix))]
     let post_sync = sync_verified_staged_permissions_non_unix(
         initial_perms.clone(),
@@ -3007,6 +3188,8 @@ fn publish_new_entry(
         entry.contents,
         entry.label,
         entry.raw_path,
+        "published file",
+        "after publication",
         ops.apply_permissions,
     );
     if let Err(err) = post_sync {
@@ -6264,6 +6447,7 @@ ModuleNotFoundError: No module named 'pydantic'"
                     path: fd_alias_path.clone(),
                     stream: super::DirectStream::FdAliasAppend {
                         expected_identity: (dual_meta.dev(), dual_meta.ino()),
+                        is_regular_file: true,
                     },
                 };
                 let fd_out_err = super::check_distinct_from_stdio_with(
@@ -6372,6 +6556,7 @@ ModuleNotFoundError: No module named 'pydantic'"
                     path: pipe_fd_path.clone(),
                     stream: super::DirectStream::FdAliasAppend {
                         expected_identity: (pipe_meta.dev(), pipe_meta.ino()),
+                        is_regular_file: false,
                     },
                 };
                 super::check_distinct_from_stdio_with(
@@ -7033,12 +7218,9 @@ ModuleNotFoundError: No module named 'pydantic'"
                         }
                         super::rename_exchange_path(left, right)
                     };
-                    let mut fail_perms =
-                        |_: Option<&std::fs::File>,
-                         _: &std::path::Path,
-                         _: std::fs::Permissions| {
-                            Err(std::io::Error::other("injected fchmod EIO"))
-                        };
+                    let mut fail_perms = |_: &std::fs::File, _: std::fs::Permissions| {
+                        Err(std::io::Error::other("injected fchmod EIO"))
+                    };
                     let mut ops = super::PublishOps {
                         noreplace: &mut hook_noreplace,
                         #[cfg(any(target_os = "linux", target_vendor = "apple"))]
@@ -8760,6 +8942,186 @@ ModuleNotFoundError: No module named 'pydantic'"
                             "concurrent",
                             "replacement regular file must not be modified"
                         );
+
+                        // Replacing a resolved FIFO with a different unread FIFO must fail
+                        // immediately without blocking.
+                        let fifo_a = fifo_dir.join("fifo-a");
+                        let fifo_b = fifo_dir.join("fifo-b");
+                        assert!(std::process::Command::new("mkfifo")
+                            .arg(&fifo_a)
+                            .status()
+                            .unwrap()
+                            .success());
+                        assert!(std::process::Command::new("mkfifo")
+                            .arg(&fifo_b)
+                            .status()
+                            .unwrap()
+                            .success());
+                        let res_a =
+                            super::resolve_report_destination(&fifo_a, "--json-output", &fifo_dir)
+                                .expect("fifo_a must resolve");
+                        let stream_a = res_a.stream().expect("expected Direct stream for fifo_a");
+                        std::fs::rename(&fifo_b, &fifo_a).unwrap();
+                        let swap_err = super::write_direct_report(
+                            res_a.path(),
+                            stream_a,
+                            "--json-output",
+                            "{}\n",
+                        )
+                        .expect_err("FIFO swapped for another unread FIFO must fail immediately");
+                        assert!(
+                            swap_err.to_string().contains("was replaced concurrently"),
+                            "unexpected error: {swap_err:#}"
+                        );
+
+                        // Replacing a resolved fd-alias symlink with an unread FIFO must fail
+                        // immediately (non-blocking open -> ENXIO), never hanging for a reader.
+                        let alias_backing = fifo_dir.join("alias-backing.log");
+                        let backing_file = std::fs::OpenOptions::new()
+                            .create(true)
+                            .truncate(true)
+                            .write(true)
+                            .open(&alias_backing)
+                            .unwrap();
+                        let dev_fd_target = PathBuf::from(format!(
+                            "/dev/fd/{}",
+                            std::os::fd::AsRawFd::as_raw_fd(&backing_file)
+                        ));
+                        let alias_link = fifo_dir.join("fd-alias-link");
+                        std::os::unix::fs::symlink(&dev_fd_target, &alias_link).unwrap();
+                        let res_alias = super::resolve_report_destination(
+                            &alias_link,
+                            "--markdown-output",
+                            &fifo_dir,
+                        )
+                        .expect("/dev/fd/N symlink must resolve as FdAliasAppend");
+                        let stream_alias = res_alias
+                            .stream()
+                            .expect("expected Direct stream for /dev/fd/N");
+                        // First verify the genuine `/dev/fd/N` target writes cleanly on every Unix.
+                        super::write_direct_report(
+                            res_alias.path(),
+                            stream_alias,
+                            "--markdown-output",
+                            "ok-via-dev-fd\n",
+                        )
+                        .expect("/dev/fd/N regular-file write must succeed");
+                        assert_eq!(
+                            std::fs::read_to_string(&alias_backing).unwrap(),
+                            "ok-via-dev-fd\n"
+                        );
+                        // Now replace the symlink with an unread FIFO: must return Err immediately!
+                        let unread_fifo = fifo_dir.join("unread.fifo");
+                        assert!(std::process::Command::new("mkfifo")
+                            .arg(&unread_fifo)
+                            .status()
+                            .unwrap()
+                            .success());
+                        std::fs::rename(&unread_fifo, &alias_link).unwrap();
+                        let nonblock_err = super::write_direct_report(
+                            res_alias.path(),
+                            stream_alias,
+                            "--markdown-output",
+                            "must-not-hang\n",
+                        )
+                        .expect_err("fd alias replaced by unread FIFO must fail without hanging");
+                        assert!(
+                            nonblock_err
+                                .to_string()
+                                .contains("was replaced concurrently"),
+                            "unexpected error: {nonblock_err:#}"
+                        );
+                        drop(backing_file);
+
+                        // Also verify `/dev/fd/N` backed by a pipe succeeds end-to-end on Unix.
+                        let mut pipe_sink = std::process::Command::new("cat")
+                            .stdin(std::process::Stdio::piped())
+                            .stdout(std::process::Stdio::piped())
+                            .spawn()
+                            .expect("spawn cat for /dev/fd/N pipe test");
+                        let pipe_in = pipe_sink.stdin.take().expect("piped stdin");
+                        let pipe_fd_path = PathBuf::from(format!(
+                            "/dev/fd/{}",
+                            std::os::fd::AsRawFd::as_raw_fd(&pipe_in)
+                        ));
+                        let pipe_res = super::resolve_report_destination(
+                            &pipe_fd_path,
+                            "--json-output",
+                            &fifo_dir,
+                        )
+                        .expect("/dev/fd/N pipe must resolve");
+                        let pipe_stream = pipe_res.stream().expect("expected Direct stream");
+                        super::write_direct_report(
+                            pipe_res.path(),
+                            pipe_stream,
+                            "--json-output",
+                            "{\"pipe\":true}\n",
+                        )
+                        .expect("/dev/fd/N pipe write must succeed");
+                        drop(pipe_in);
+                        let pipe_out = pipe_sink.wait_with_output().unwrap();
+                        assert!(pipe_out.status.success());
+                        assert_eq!(
+                            String::from_utf8(pipe_out.stdout).unwrap(),
+                            "{\"pipe\":true}\n"
+                        );
+                    }
+
+                    // (j) Missing staged file handle must fail BEFORE touching permissions on any
+                    // file sitting at `tmp_path` (no pathname fallback).
+                    {
+                        let nohandle_dir = notes_dir.join("missing-handle-no-chmod");
+                        std::fs::create_dir_all(&nohandle_dir).unwrap();
+                        let dest_j = nohandle_dir.join("dest.md");
+                        std::fs::write(&dest_j, "orig-j").unwrap();
+                        std::fs::set_permissions(&dest_j, std::fs::Permissions::from_mode(0o644))
+                            .unwrap();
+                        let d_j = super::resolve_report_destination(
+                            &dest_j,
+                            "--markdown-output",
+                            &nohandle_dir,
+                        )
+                        .unwrap();
+                        let forb_j = vec![d_j.path().to_path_buf()];
+                        let mut st_j = super::stage_one_report(
+                            dest_j.as_path(),
+                            "--markdown-output",
+                            "pub-j",
+                            d_j,
+                            &forb_j,
+                        )
+                        .unwrap();
+                        let repl_j = nohandle_dir.join("repl-j.tmp");
+                        std::fs::write(&repl_j, "unrelated-j").unwrap();
+                        std::fs::set_permissions(&repl_j, std::fs::Permissions::from_mode(0o600))
+                            .unwrap();
+                        let tmp_j_path = match &mut st_j.target {
+                            super::StagedTarget::Temp {
+                                tmp_path,
+                                staged_file,
+                                ..
+                            } => {
+                                *staged_file = None;
+                                std::fs::rename(&repl_j, tmp_path.as_path()).unwrap();
+                                tmp_path.clone()
+                            }
+                            super::StagedTarget::Direct(_) => unreachable!(),
+                        };
+                        let mut apply_j = super::apply_staged_permissions;
+                        let err_j = super::prepare_existing_publish(&mut st_j, &mut apply_j)
+                            .expect_err("missing staged handle must fail closed");
+                        assert!(
+                            err_j
+                                .to_string()
+                                .contains("missing staged temp file handle"),
+                            "unexpected error: {err_j:#}"
+                        );
+                        assert_eq!(
+                            std::fs::metadata(&tmp_j_path).unwrap().permissions().mode() & 0o777,
+                            0o600,
+                            "replacement permissions must remain untouched when handle is missing"
+                        );
+                        drop(st_j);
                     }
 
                     // (g) `commit` must verify backup identity inside its private slot and refuse
