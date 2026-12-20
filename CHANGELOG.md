@@ -26,6 +26,15 @@ must move the minor version.
 
 ### Changed
 
+- **Narrowed Go source-cache hashing and TOCTOU-bracketed local replacement validation.** `GoGin`
+  source caching now hashes only the `go/build`-visible header of valid `*_test.go` files
+  (build constraints, `package`, and `import` declarations, failing closed to full-file hashing on
+  malformed syntax, `"embed"`, or `"C"` imports), records the resolved module closure via
+  `goextract --include-loaded-modules --goroot <dir>` so edits to unimported external `replace`
+  directories remain cache hits while used or overlapping replacements invalidate accurately,
+  brackets pre/post extraction digests before writing to cache or `Store`, verifies every loaded
+  local package directory against walked directories, handles external directory symlinks (such as
+  `node_modules`) safely, and uses bounded no-follow atomic I/O for local cache entries.
 - **Persisted integrity-checked `goextract` helper binaries and normalized `GOFLAGS` cache identity.**
   `goextract` helper binaries are persisted under `helpers/goextract/` in `GNR8_CACHE_STORE` under
   content-addressed filenames (`goextract-<hash>`), serialized with a per-key build lock and

@@ -142,8 +142,12 @@ Changes in this iteration:
    - the configured input dir and package pattern list
    - a stable content hash of the **enclosing Go module's build inputs** — its Go sources and module
      manifests, under the nearest `go.mod` at or above the input dir, resolved no higher than the
-     project root, plus any local directory that `go.mod` `replace`s a module with, since `go`
-     compiles that directory in the replaced module's place
+     project root (for `*_test.go` files, hashing only the `go/build`-visible header up through
+     `package`/`import` declarations and failing closed to full-file hashing on malformed headers or
+     `"embed"`/`"C"` imports), plus manifest digests for all local `go.mod` `replace` targets and
+     full-tree digests recorded per entry for every external local replacement touched by the
+     extracted module closure (verified with pre/post TOCTOU bracketing and `loaded_package_dirs`
+     coverage before caching)
 
    This skips `go/packages` extraction when source inputs are unchanged while still rerunning transforms
    and target generation when `.gnr8` config changes.

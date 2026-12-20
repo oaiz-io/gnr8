@@ -126,6 +126,12 @@ impl ExtractorIdentity {
         &self.toolchain.identity
     }
 
+    /// The analyzed module's effective `go env GOWORK` reading (empty or `"off"` when no Go
+    /// workspace is active; otherwise the workspace file path).
+    pub(crate) fn gowork(&self) -> &str {
+        &self.toolchain.gowork
+    }
+
     /// Build an identity from literal values, without a toolchain or a compiled binary.
     ///
     /// The cache key is a pure function of these two strings and the analyzed tree, so a test
@@ -147,6 +153,8 @@ impl ExtractorIdentity {
                 identity: module_toolchain.to_string(),
                 helper_identity: module_toolchain.to_string(),
                 helper_download_env: Vec::new(),
+                goroot: String::new(),
+                gowork: String::new(),
             },
             binary: PathBuf::new(),
             binary_len: 0,
@@ -199,12 +207,17 @@ pub(crate) fn run_goextract(target_dir: &str) -> Result<facts::GoFacts, CoreErro
 fn build_goextract_invocation(
     binary: &std::path::Path,
     target_dir: &str,
+    goroot: &str,
     route_patterns: &[String],
     schema_patterns: &[String],
 ) -> Command {
     let mut cmd = Command::new(binary);
     cmd.arg(target_dir);
     cmd.arg("--compact");
+    cmd.arg("--include-loaded-modules");
+    if !goroot.is_empty() {
+        cmd.args(["--goroot", goroot]);
+    }
     for pattern in route_patterns {
         cmd.args(["--route-package", pattern]);
     }
@@ -231,6 +244,7 @@ pub(crate) fn run_goextract_with_identity(
     let parsed = match run_goextract_command(build_goextract_invocation(
         &identity.binary,
         target_dir,
+        &identity.toolchain.goroot,
         route_patterns,
         schema_patterns,
     )) {
@@ -254,6 +268,7 @@ pub(crate) fn run_goextract_with_identity(
             run_goextract_command(build_goextract_invocation(
                 &staged,
                 target_dir,
+                &identity.toolchain.goroot,
                 route_patterns,
                 schema_patterns,
             ))?
@@ -334,6 +349,14 @@ struct GoToolchain {
     /// build so corporate proxies, private modules, `GOVCS`, and custom caches keep working
     /// without affecting `helper_identity`.
     helper_download_env: Vec<(&'static str, String)>,
+    /// The target toolchain's `GOROOT` (passed to `goextract --goroot` so standard-library
+    /// packages are excluded from `loaded_package_dirs` without calling deprecated
+    /// `runtime.GOROOT()`). Excluded from cache identity keys.
+    goroot: String,
+    /// The target toolchain's effective `GOWORK` reading (empty or `"off"` when no Go workspace
+    /// governs the target; otherwise a workspace path, including one configured via `go env -w`).
+    /// Excluded from cache identity keys.
+    gowork: String,
 }
 
 /// All Go architecture feature build-tag settings (`go help buildconstraint`).
@@ -670,6 +693,16 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
             (!val.is_empty()).then(|| (setting, val.to_string()))
         })
         .collect::<Vec<_>>();
+    let goroot = env_map
+        .get("GOROOT")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let gowork = env_map
+        .get("GOWORK")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     Ok(GoToolchain {
         version,
         selection,
@@ -678,6 +711,8 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         identity,
         helper_identity,
         helper_download_env,
+        goroot,
+        gowork,
     })
 }
 
@@ -700,6 +735,8 @@ fn go_toolchain(go_bin: &str, target_dir: &str) -> Result<GoToolchain, CoreError
         .arg("-json")
         .args(GO_ENV_SETTINGS)
         .args(GO_HELPER_DOWNLOAD_ENV_SETTINGS)
+        .arg("GOROOT")
+        .arg("GOWORK")
         .current_dir(target_dir);
     go_toolchain_with_command(cmd)
 }
@@ -2849,6 +2886,8 @@ mod tests {
                 .arg("-json")
                 .args(GO_ENV_SETTINGS)
                 .args(GO_HELPER_DOWNLOAD_ENV_SETTINGS)
+                .arg("GOROOT")
+                .arg("GOWORK")
                 .env("GOENV", &env_file)
                 .env_remove("GOPROXY")
                 .env_remove("GOMODCACHE")
@@ -2868,6 +2907,8 @@ mod tests {
                 .arg("-json")
                 .args(GO_ENV_SETTINGS)
                 .args(GO_HELPER_DOWNLOAD_ENV_SETTINGS)
+                .arg("GOROOT")
+                .arg("GOWORK")
                 .env("GOENV", "off")
                 .env_remove("GOPROXY")
                 .env_remove("GOMODCACHE")
@@ -2883,6 +2924,10 @@ mod tests {
 
             // Download/cache/target-feature/cgo settings must NOT pollute helper_identity.
             assert_eq!(tc_with_proxy.helper_identity, tc_plain.helper_identity);
+            assert!(
+                !tc_with_proxy.goroot.is_empty(),
+                "probed Go toolchain must capture GOROOT for stdlib exclusion"
+            );
 
             // Applying helper build env under GOENV=off must preserve the user's GOPROXY,
             // GOMODCACHE, GOCACHE, GONOPROXY, and GOVCS from the env file while isolating

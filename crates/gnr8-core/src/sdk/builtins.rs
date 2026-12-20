@@ -37,10 +37,9 @@ use crate::graph::{
 use crate::lower::model::{OpenApiDoc, SchemaObject};
 use crate::sdk::docs::write_sdk_docs;
 use crate::sdk::emit_common::{kebab, quoted_string_literal};
-use crate::sdk::hash_files;
 use crate::sdk::model::SdkModel;
 use crate::sdk::model_style::PyModelStyle;
-use crate::sdk::resolved_lexically;
+use crate::sdk::{digest_file_bytes, hash_files_with, resolved_lexically, UNREADABLE_FILE_DIGEST};
 use crate::store::{Namespace, Store};
 use crate::verify::{
     CliHelpSuite, CliHelpTarget, ContractTestLanguage, ContractTestSuite, GoVerificationModule,
@@ -419,34 +418,70 @@ impl SourceExec for GoGin {
         // Naming the extractor means a `go env` probe and hashing the compiled helper; keying the
         // cache means walking and hashing the analyzed module. Neither needs the other's answer, so
         // they are read at the same time.
-        let (extractor, scope_digest) = crate::parallel::join(
+        let has_escaping_pattern = self
+            .route_package_patterns
+            .iter()
+            .chain(self.schema_package_patterns.iter())
+            .any(|pattern| pattern_escapes_module(pattern));
+        let (extractor, scope_surface) = crate::parallel::join(
             || crate::analyze::helper::goextract_identity(&target, store),
-            || Ok(go_gin_scope_digest(&resolved, cx)),
+            || {
+                if has_escaping_pattern {
+                    Ok(None)
+                } else {
+                    Ok(go_gin_scope_surface(&resolved, cx))
+                }
+            },
         )?;
-        let cache_key = go_gin_cache_key(
-            &resolved,
-            &self.route_package_patterns,
-            &self.schema_package_patterns,
-            &extractor,
-            cx,
-            scope_digest,
-        );
-        if let Some(cached) = cache_key
-            .as_deref()
-            .and_then(|key| load_go_gin_cache(cx, key, store))
-        {
-            return Ok(cached);
+        let gowork_active = !extractor.gowork().is_empty() && extractor.gowork() != "off";
+        let scope_surface = if gowork_active { None } else { scope_surface };
+        let cache_key = scope_surface.as_ref().map(|surface| {
+            go_gin_base_cache_key(
+                &resolved,
+                &self.route_package_patterns,
+                &self.schema_package_patterns,
+                &extractor,
+                cx,
+                surface,
+            )
+        });
+        if let (Some(key), Some(surface)) = (cache_key.as_deref(), scope_surface.as_ref()) {
+            if let Some(cached) = load_go_gin_cache(cx, key, store, Some(surface)) {
+                return Ok(cached);
+            }
         }
-        let graph = crate::analyze::build_go_graph_with_package_scopes(
+        let pre_rep_digests = scope_surface
+            .as_ref()
+            .and_then(|surface| snapshot_external_replacement_digests(surface, &cx.project_root));
+        let loaded = crate::analyze::build_go_graph_with_package_scopes(
             &target,
             &extractor,
             &self.route_package_patterns,
             &self.schema_package_patterns,
         )?;
-        if let Some(key) = cache_key.as_deref() {
-            save_go_gin_cache(cx, key, store, &graph);
+        if let (Some(key), Some(surface)) = (cache_key.as_deref(), scope_surface.as_ref()) {
+            if let Some((resolved_closure, used_replacements)) = verify_go_gin_cache_bracket(
+                &resolved,
+                cx,
+                surface,
+                pre_rep_digests.as_ref(),
+                &loaded.loaded_modules,
+                &loaded.loaded_package_dirs,
+                &loaded.loaded_package_paths,
+                &self.route_package_patterns,
+                &self.schema_package_patterns,
+            ) {
+                save_go_gin_cache_with_replacements(
+                    cx,
+                    key,
+                    store,
+                    resolved_closure,
+                    &used_replacements,
+                    &loaded.graph,
+                );
+            }
         }
-        Ok(graph)
+        Ok(loaded.graph)
     }
 }
 
@@ -461,9 +496,29 @@ fn single_input_cache_root(
 }
 
 /// The envelope schema version for a stored Go source-analysis graph.
-const GO_GIN_SOURCE_CACHE_VERSION: u32 = 2;
+const GO_GIN_SOURCE_CACHE_VERSION: u32 = 4;
 
-/// One stored Go source-analysis result, with the key it was computed under.
+/// Relative path segments beneath `project_root` for project-local Go source cache entries.
+const GO_GIN_LOCAL_CACHE_SEGMENTS: [&str; 4] = [
+    crate::lifecycle::WORKSPACE_DIR,
+    "cache",
+    "sources",
+    "go-gin",
+];
+
+/// Maximum serialized Go source cache entry size (128 MiB) accepted from disk or `Store`.
+const MAX_GO_GIN_SOURCE_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// One local `replace` module directory whose full contents contributed to a cached extraction.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RecordedReplacementDigest {
+    module_path: String,
+    dir: String,
+    digest: String,
+}
+
+/// One stored Go source-analysis result, with the key and resolved local replacement digests it was
+/// computed under.
 ///
 /// The key is recorded INSIDE the entry, not just in its file name, so a restored or rewritten
 /// cache directory cannot present an entry as an answer to a question it did not answer.
@@ -471,6 +526,8 @@ const GO_GIN_SOURCE_CACHE_VERSION: u32 = 2;
 struct GoGinSourceCacheEntry {
     version: u32,
     key: String,
+    resolved_closure: bool,
+    used_replacements: Vec<RecordedReplacementDigest>,
     graph: ApiGraph,
 }
 
@@ -479,7 +536,51 @@ struct GoGinSourceCacheEntry {
 struct GoGinSourceCacheRecord<'a> {
     version: u32,
     key: &'a str,
+    resolved_closure: bool,
+    used_replacements: &'a [RecordedReplacementDigest],
     graph: &'a ApiGraph,
+}
+
+/// One local filesystem `replace` directive in the main module's `go.mod`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LocalReplacement {
+    module_path: String,
+    dir: PathBuf,
+    raw_target: String,
+}
+
+/// One external local replacement tracked independently of `main_digest`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalReplacement {
+    rep: LocalReplacement,
+    /// When true, the replacement cannot be safely omitted even if absent from `loaded_modules`
+    /// (for example, it lives under a skipped/symlinked directory inside `scope` or traverses a
+    /// symlink whose reachability cannot be bounded strictly by module closure).
+    must_hash_conservatively: bool,
+}
+
+/// The bounded Go module input surface computed prior to looking up the source cache.
+#[derive(Debug, Clone)]
+struct GoScopeSurface {
+    scope: PathBuf,
+    main_digest: String,
+    /// Directories actually visited while hashing `main_digest` (both lexical and root-canonical),
+    /// used to prove every loaded local package directory was enumerated and never skipped beneath
+    /// e.g. `.git`, `.gnr8`, or an unwalked external directory symlink.
+    main_visited_dirs: Vec<PathBuf>,
+    /// External symlinked directories encountered under `scope` that were NOT walked (recorded
+    /// in `main_digest` so removal/retargeting/replacement still invalidates).
+    main_unwalked_symlink_dirs: Vec<PathBuf>,
+    /// Every local replacement declared in the main module's `go.mod` (including those covered by
+    /// `main_digest`), so unwalked external symlinks inside in-scope replacements are checked under
+    /// the replacement's Go module path as well as the main module's path.
+    all_local_replacements: Vec<LocalReplacement>,
+    /// Local replacement directories not proven to be enumerated by `main_digest` (either outside
+    /// `scope` or reached through a symlinked/skipped directory inside `scope`).
+    external_replacements: Vec<ExternalReplacement>,
+    /// Digest over all local replacement declarations, resolved canonical targets, and each
+    /// replacement's `go.mod` manifest.
+    replacement_manifests_digest: String,
 }
 
 /// The Go module directory whose full contents are the extractor's provable input surface.
@@ -510,54 +611,218 @@ fn go_gin_cache_scope(project_root: &Path, input: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Every directory this `go.mod` compiles in place of a module, in the order it declares them.
-///
-/// A `replace` whose right-hand side is a filesystem path makes `go` build THAT directory instead of
-/// the named module, so its sources are as much an input to the analysis as the module's own — and a
-/// path leaving the module sits outside the tree the scope walk covers. Hashing those directories
-/// too is what keeps the key a name for everything the extractor reads: a monorepo that points its
-/// service module at `../sdks/go` gets a key that moves when that SDK changes, and two checkouts
-/// share an entry only when both trees match.
-///
-/// One level is the whole of it: `go` applies only the MAIN module's replacements and ignores a
-/// dependency's, so there is nothing below these to follow.
-///
-/// A right-hand side that is a module path and version instead is left alone — `go.sum` already pins
-/// that by content. `None` when `go.mod` cannot be read, because an input surface that cannot be
-/// proven gets no cache key at all.
-///
-/// `go.mod` is the module manifest the Go toolchain itself consumes and `=>` is its own syntax;
-/// nothing here reads a convention another tool invented.
-fn local_replacement_dirs(scope: &Path) -> Option<Vec<PathBuf>> {
-    let text = std::fs::read_to_string(scope.join("go.mod")).ok()?;
-    let mut dirs = Vec::new();
-    for line in text.lines() {
-        let statement = line.split_once("//").map_or(line, |(code, _)| code);
-        let Some((_, replacement)) = statement.split_once("=>") else {
-            continue;
-        };
-        let Some(target) = replacement.split_whitespace().next() else {
-            continue;
-        };
-        if !is_local_module_path(target) {
+/// Tokenize one `go.mod` line (stripping `//` comments outside quotes) supporting Go double-quoted
+/// (`"..."`) and raw backtick-quoted (`` `...` ``) strings. Returns `None` on malformed quoting.
+fn tokenize_go_mod_line(line: &str) -> Option<Vec<String>> {
+    let bytes = line.as_bytes();
+    let mut pos = 0;
+    let mut tokens = Vec::new();
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        if bytes[pos] == b'/' && pos + 1 < bytes.len() && bytes[pos + 1] == b'/' {
+            break;
+        }
+        if bytes[pos] == b'(' || bytes[pos] == b')' {
+            tokens.push((bytes[pos] as char).to_string());
+            pos += 1;
             continue;
         }
-        let path = Path::new(target);
-        dirs.push(if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            resolved_lexically(scope, path)
-        });
+        if bytes[pos] == b'"' {
+            pos += 1;
+            let mut out = String::new();
+            let mut closed = false;
+            while pos < bytes.len() {
+                let ch = line[pos..].chars().next()?;
+                if ch == '"' {
+                    pos += 1;
+                    closed = true;
+                    break;
+                }
+                if ch == '\\' {
+                    pos += 1;
+                    let esc = line.get(pos..)?.chars().next()?;
+                    match esc {
+                        '\\' => out.push('\\'),
+                        '"' => out.push('"'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        _ => return None,
+                    }
+                    pos += esc.len_utf8();
+                } else {
+                    out.push(ch);
+                    pos += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return None;
+            }
+            tokens.push(out);
+            continue;
+        }
+        if bytes[pos] == b'`' {
+            pos += 1;
+            let start = pos;
+            while pos < bytes.len() && bytes[pos] != b'`' {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                return None;
+            }
+            tokens.push(line[start..pos].to_string());
+            pos += 1;
+            continue;
+        }
+        let start = pos;
+        while pos < bytes.len()
+            && !bytes[pos].is_ascii_whitespace()
+            && bytes[pos] != b'('
+            && bytes[pos] != b')'
+            && !(bytes[pos] == b'/' && pos + 1 < bytes.len() && bytes[pos + 1] == b'/')
+        {
+            if bytes[pos] == b'"' || bytes[pos] == b'`' {
+                return None;
+            }
+            pos += 1;
+        }
+        tokens.push(line[start..pos].to_string());
     }
-    Some(dirs)
+    Some(tokens)
+}
+
+enum ParsedReplaceSpec {
+    Local(LocalReplacement),
+    Remote,
+    Malformed,
+}
+
+fn parse_replace_spec(tokens: &[String], scope: &Path) -> ParsedReplaceSpec {
+    if tokens.iter().any(|tok| tok == "(" || tok == ")") {
+        return ParsedReplaceSpec::Malformed;
+    }
+    let Some(arrow) = tokens.iter().position(|tok| tok == "=>") else {
+        return ParsedReplaceSpec::Malformed;
+    };
+    let Some(lhs) = tokens.get(..arrow) else {
+        return ParsedReplaceSpec::Malformed;
+    };
+    let Some(rhs) = tokens.get(arrow + 1..) else {
+        return ParsedReplaceSpec::Malformed;
+    };
+    if lhs.is_empty() || lhs.len() > 2 || rhs.is_empty() || rhs.len() > 2 {
+        return ParsedReplaceSpec::Malformed;
+    }
+    let module_path = lhs[0].clone();
+    let target = &rhs[0];
+    if !is_local_module_path(target) {
+        return ParsedReplaceSpec::Remote;
+    }
+    if rhs.len() > 1 {
+        return ParsedReplaceSpec::Malformed;
+    }
+    let path = Path::new(target);
+    let dir = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        resolved_lexically(scope, path)
+    };
+    ParsedReplaceSpec::Local(LocalReplacement {
+        module_path,
+        dir,
+        raw_target: target.clone(),
+    })
+}
+
+/// Every local-directory `replace` directive in `scope/go.mod`, sorted and deduplicated.
+///
+/// Supports both single-line `replace` statements and `replace (...)` blocks, including quoted
+/// paths (`"..."` and `` `...` ``). Returns `None` if `go.mod` cannot be read or contains malformed
+/// `replace` syntax (fail-closed: decline caching rather than miss an input).
+fn parse_local_replacements(scope: &Path) -> Option<Vec<LocalReplacement>> {
+    let text = std::fs::read_to_string(scope.join("go.mod")).ok()?;
+    let mut replacements = Vec::new();
+    let mut in_replace_block = false;
+    for line in text.lines() {
+        let tokens = tokenize_go_mod_line(line)?;
+        if tokens.is_empty() {
+            continue;
+        }
+        if in_replace_block {
+            if tokens[0] == ")" {
+                if tokens.len() != 1 {
+                    return None;
+                }
+                in_replace_block = false;
+                continue;
+            }
+            match parse_replace_spec(&tokens, scope) {
+                ParsedReplaceSpec::Local(rep) => replacements.push(rep),
+                ParsedReplaceSpec::Remote => {}
+                ParsedReplaceSpec::Malformed => return None,
+            }
+            continue;
+        }
+        if tokens[0] == "replace" {
+            if tokens.len() == 2 && tokens[1] == "(" {
+                in_replace_block = true;
+                continue;
+            }
+            if tokens.len() >= 3
+                && tokens[1] == "("
+                && tokens.last().map(String::as_str) == Some(")")
+            {
+                let inner = &tokens[2..tokens.len() - 1];
+                if !inner.is_empty() {
+                    match parse_replace_spec(inner, scope) {
+                        ParsedReplaceSpec::Local(rep) => replacements.push(rep),
+                        ParsedReplaceSpec::Remote => {}
+                        ParsedReplaceSpec::Malformed => return None,
+                    }
+                }
+                continue;
+            }
+            match parse_replace_spec(&tokens[1..], scope) {
+                ParsedReplaceSpec::Local(rep) => replacements.push(rep),
+                ParsedReplaceSpec::Remote => {}
+                ParsedReplaceSpec::Malformed => return None,
+            }
+        }
+    }
+    if in_replace_block {
+        return None;
+    }
+    replacements.sort();
+    replacements.dedup();
+    Some(replacements)
+}
+
+/// Read the declared `module <path>` directive from a `go.mod` file, or `None` if missing/malformed.
+fn parse_go_mod_module_path(go_mod_path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(go_mod_path).ok()?;
+    for line in text.lines() {
+        let tokens = tokenize_go_mod_line(line)?;
+        if tokens.len() == 2 && tokens[0] == "module" {
+            return Some(tokens[1].clone());
+        }
+    }
+    None
 }
 
 /// Whether a `replace` target names a directory rather than a module version.
 ///
-/// Go's own rule: the right-hand side is a local directory when it is absolute or begins with `./`
-/// or `../`. Everything else is a module path, which the module graph resolves and `go.sum` verifies.
+/// Go's own rule (`modfile.IsDirectoryPath`): the right-hand side is a local directory when it is
+/// `.`, `..`, absolute, or begins with `./` or `../` (or backslash equivalents). Everything else
+/// is a module path, which the module graph resolves and `go.sum` verifies.
 fn is_local_module_path(target: &str) -> bool {
-    Path::new(target).is_absolute()
+    target == "."
+        || target == ".."
+        || Path::new(target).is_absolute()
         || matches!(
             target.split(['/', '\\']).next(),
             Some("." | "..") if target.contains(['/', '\\'])
@@ -599,26 +864,126 @@ fn is_go_module_input(name: &str) -> bool {
     if name == "modules.txt" {
         return true;
     }
-    // The compiled-source extensions `go build` accepts, including the cgo ones.
+    // The compiled-source extensions `go/build` accepts, including assembly, cgo, Fortran, and SWIG.
     matches!(
         name.rsplit_once('.').map(|(_, extension)| extension),
-        Some("go" | "s" | "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" | "m" | "syso")
+        Some(
+            "go" | "s"
+                | "S"
+                | "sx"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "cxx"
+                | "hh"
+                | "hpp"
+                | "hxx"
+                | "m"
+                | "mm"
+                | "f"
+                | "F"
+                | "for"
+                | "f90"
+                | "syso"
+                | "swig"
+                | "swigcxx"
+        )
     )
+}
+
+/// The files, visited directories, and symlinked directory edges discovered while walking
+/// one Go module scope.
+struct GoScopeWalk {
+    files: Vec<PathBuf>,
+    symlink_dirs: Vec<(PathBuf, PathBuf)>,
+    /// External symlinked directories (`canon_target` outside `canon_scope`) that were not
+    /// descended into: `(link_path, raw_target, canon_target)`.
+    unwalked_symlink_dirs: Vec<(PathBuf, PathBuf, PathBuf)>,
+    visited_dirs: Vec<PathBuf>,
+}
+
+fn normalize_lexical_go_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        Some(PathBuf::from(format!(r"\\{unc}")))
+    } else {
+        raw.strip_prefix(r"\\?\").map(PathBuf::from)
+    }
+}
+
+fn record_visited_dir_forms(
+    dir: &Path,
+    scope_root: &Path,
+    canon_scope: &Path,
+    visited_dirs: &mut Vec<PathBuf>,
+) {
+    let norm = normalize_lexical_go_path(dir);
+    visited_dirs.push(norm.clone());
+    if let Ok(rel) = dir.strip_prefix(scope_root) {
+        let with_canon_root = normalize_lexical_go_path(&canon_scope.join(rel));
+        #[cfg(windows)]
+        if let Some(stripped) = strip_windows_verbatim_prefix(&with_canon_root) {
+            if stripped != norm && stripped != with_canon_root {
+                visited_dirs.push(stripped);
+            }
+        }
+        if with_canon_root != norm {
+            visited_dirs.push(with_canon_root);
+        }
+    }
+}
+
+/// Whether `canon_target` matches `cur` or any ancestor directory up to `scope_root`.
+fn is_ancestor_of_dir(canon_target: &Path, mut cur: &Path, scope_root: &Path) -> Option<bool> {
+    loop {
+        if std::fs::canonicalize(cur).ok()? == canon_target {
+            return Some(true);
+        }
+        if cur == scope_root {
+            return Some(false);
+        }
+        let Some(parent) = cur.parent() else {
+            return Some(false);
+        };
+        cur = parent;
+    }
 }
 
 /// Every Go build input under `scope`, or `None` when the tree cannot be enumerated exactly.
 ///
-/// An unreadable directory or an entry that cannot be classified makes the membership of the tree
-/// unprovable, and an unprovable input set must never key a cache entry. Symlinked directories are
-/// skipped because `go` does not follow them when matching package patterns either, so they are not
-/// part of the module's own source set; `.git`, `.gnr8`, and `node_modules` hold no Go sources the
-/// module compiles.
-fn go_gin_cache_scope_files(scope: &Path) -> Option<Vec<PathBuf>> {
+/// An unreadable directory, dangling symlink, cyclic symlinked directory, or an entry that cannot
+/// be classified makes the membership of the tree unprovable, and an unprovable input set must
+/// never key a cache entry. Acyclic symlinked directories that resolve strictly inside `scope` are
+/// followed and recorded. External symlinked directories (e.g. pnpm/npm links in `node_modules`)
+/// are NOT descended into and are instead recorded in `unwalked_symlink_dirs`; caching is allowed
+/// only when the extraction had zero load errors, every loaded local package dir was visited, and
+/// no configured package pattern traverses any unwalked symlink. Only `.git` and `.gnr8` are
+/// skipped (Go's `./...` walks non-dot directories such as `node_modules`, and
+/// `loaded_package_dirs` still declines caching if any loaded package lives under a skipped dir).
+fn go_gin_cache_scope_walk(scope: &Path) -> Option<GoScopeWalk> {
     /// How many directories the frontier has to hold before the rest of the walk is handed out.
     ///
     /// Descending costs one `read_dir` per directory, so a narrow frontier is cheaper to widen here
     /// than to spread; a Go module's top level is a handful of directories and its second is dozens.
     const SPREAD_AT: usize = 32;
+
+    let canon_scope = std::fs::canonicalize(scope).ok()?;
 
     // Reading one directory says nothing about any other, and a module is hundreds of them holding
     // thousands of files. So the walk descends a level at a time, in one place, only until the
@@ -626,50 +991,102 @@ fn go_gin_cache_scope_files(scope: &Path) -> Option<Vec<PathBuf>> {
     // once. What comes back is a SET, sorted before it is returned, so how the walk was spread
     // cannot reach the digest taken over it.
     let mut files = Vec::new();
+    let mut symlink_dirs = Vec::new();
+    let mut unwalked_symlink_dirs = Vec::new();
+    let mut visited_dirs = Vec::new();
     let mut frontier = vec![scope.to_path_buf()];
     while !frontier.is_empty() && frontier.len() < SPREAD_AT {
         let mut deeper = Vec::new();
         for dir in &frontier {
-            read_go_module_dir(dir, &mut files, &mut deeper)?;
+            read_go_module_dir(
+                dir,
+                scope,
+                &canon_scope,
+                &mut files,
+                &mut symlink_dirs,
+                &mut unwalked_symlink_dirs,
+                &mut visited_dirs,
+                &mut deeper,
+            )?;
         }
         frontier = deeper;
     }
-    let subtrees =
-        crate::parallel::map_ordered_blocks(&frontier, |dir| Ok(walk_go_module_subtree(dir)))
-            .ok()?;
+    let subtrees = crate::parallel::map_ordered_blocks(&frontier, |dir| {
+        Ok(walk_go_module_subtree(dir, scope, &canon_scope))
+    })
+    .ok()?;
     for subtree in subtrees {
         let mut subtree = subtree?;
-        files.append(&mut subtree);
+        files.append(&mut subtree.files);
+        symlink_dirs.append(&mut subtree.symlink_dirs);
+        unwalked_symlink_dirs.append(&mut subtree.unwalked_symlink_dirs);
+        visited_dirs.append(&mut subtree.visited_dirs);
     }
     files.sort();
-    Some(files)
+    symlink_dirs.sort();
+    unwalked_symlink_dirs.sort();
+    Some(GoScopeWalk {
+        files,
+        symlink_dirs,
+        unwalked_symlink_dirs,
+        visited_dirs,
+    })
 }
 
 /// Sort one directory's entries into this module's build inputs and the directories below it.
 ///
 /// `None` for anything the walk cannot account for — an unreadable directory, a name that is not
-/// UTF-8, an entry that is neither file, directory, nor symlink. A tree gnr8 cannot bound is a tree
-/// it will not key on.
+/// UTF-8, a dangling symlink, a cyclic symlinked directory, or an entry that is neither file,
+/// directory, nor symlink. A tree gnr8 cannot bound is a tree it will not key on.
+#[allow(clippy::too_many_arguments)]
 fn read_go_module_dir(
     dir: &Path,
+    scope_root: &Path,
+    canon_scope: &Path,
     files: &mut Vec<PathBuf>,
+    symlink_dirs: &mut Vec<(PathBuf, PathBuf)>,
+    unwalked_symlink_dirs: &mut Vec<(PathBuf, PathBuf, PathBuf)>,
+    visited_dirs: &mut Vec<PathBuf>,
     deeper: &mut Vec<PathBuf>,
 ) -> Option<()> {
+    record_visited_dir_forms(dir, scope_root, canon_scope, visited_dirs);
     for entry in std::fs::read_dir(dir).ok()? {
         let entry = entry.ok()?;
         let path = entry.path();
         let name = path.file_name().and_then(|name| name.to_str())?;
         let kind = entry.file_type().ok()?;
         if kind.is_symlink() {
-            // A symlinked file is read like any other file; a symlinked directory is outside the
-            // module's own source set (`go` does not walk into one).
-            if path.is_file() && is_go_module_input(name) {
-                files.push(path);
+            // A symlinked file is read like any other build input; an acyclic in-scope symlinked
+            // directory is followed and hashed. An external symlinked directory (such as a pnpm
+            // dependency link inside `node_modules`) is not followed because Go's wildcard walks
+            // (`./...`, `mod/...`) ignore directory symlinks; it is recorded in
+            // `unwalked_symlink_dirs` and validated against `loaded_package_dirs` and configured
+            // patterns before any cache write.
+            let meta = std::fs::metadata(&path).ok()?;
+            if meta.is_file() {
+                if is_go_module_input(name) {
+                    files.push(path);
+                }
+                continue;
             }
-            continue;
+            if meta.is_dir() {
+                let canon_target = std::fs::canonicalize(&path).ok()?;
+                if is_ancestor_of_dir(&canon_target, dir, scope_root)? {
+                    return None;
+                }
+                if !canon_target.starts_with(canon_scope) {
+                    let raw_target = std::fs::read_link(&path).ok()?;
+                    unwalked_symlink_dirs.push((path, raw_target, canon_target));
+                    continue;
+                }
+                symlink_dirs.push((path.clone(), canon_target));
+                deeper.push(path);
+                continue;
+            }
+            return None;
         }
         if kind.is_dir() {
-            if matches!(name, ".git" | ".gnr8" | "node_modules") {
+            if matches!(name, ".git" | ".gnr8") {
                 continue;
             }
             deeper.push(path);
@@ -685,64 +1102,518 @@ fn read_go_module_dir(
 }
 
 /// Every build input under one subtree, walked in one thread.
-fn walk_go_module_subtree(root: &Path) -> Option<Vec<PathBuf>> {
+fn walk_go_module_subtree(
+    root: &Path,
+    scope_root: &Path,
+    canon_scope: &Path,
+) -> Option<GoScopeWalk> {
     let mut files = Vec::new();
+    let mut symlink_dirs = Vec::new();
+    let mut unwalked_symlink_dirs = Vec::new();
+    let mut visited_dirs = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
-        read_go_module_dir(&dir, &mut files, &mut pending)?;
+        read_go_module_dir(
+            &dir,
+            scope_root,
+            canon_scope,
+            &mut files,
+            &mut symlink_dirs,
+            &mut unwalked_symlink_dirs,
+            &mut visited_dirs,
+            &mut pending,
+        )?;
     }
-    Some(files)
+    Some(GoScopeWalk {
+        files,
+        symlink_dirs,
+        unwalked_symlink_dirs,
+        visited_dirs,
+    })
 }
 
-/// The cache key for one Go source analysis, or `None` when the inputs cannot be proven.
+fn skip_go_ws_comments(text: &str, pos: &mut usize) -> Option<bool> {
+    let mut saw_newline = false;
+    let b = text.as_bytes();
+    while *pos < b.len() {
+        match b[*pos] {
+            b' ' | b'\t' | b'\r' => *pos += 1,
+            b'\n' => {
+                saw_newline = true;
+                *pos += 1;
+            }
+            b'/' if *pos + 1 < b.len() && b[*pos + 1] == b'/' => {
+                *pos += 2;
+                while *pos < b.len() && b[*pos] != b'\n' {
+                    *pos += 1;
+                }
+            }
+            b'/' if *pos + 1 < b.len() && b[*pos + 1] == b'*' => {
+                *pos += 2;
+                let mut closed = false;
+                while *pos + 1 < b.len() {
+                    if b[*pos] == b'\n' {
+                        saw_newline = true;
+                    }
+                    if b[*pos] == b'*' && b[*pos + 1] == b'/' {
+                        *pos += 2;
+                        closed = true;
+                        break;
+                    }
+                    *pos += 1;
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            _ => break,
+        }
+    }
+    Some(saw_newline)
+}
+
+fn read_go_ident<'a>(text: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let rest = text.get(*pos..)?;
+    let mut chars = rest.char_indices();
+    let (_, first) = chars.next()?;
+    if !(first.is_alphabetic() || first == '_') {
+        return None;
+    }
+    let mut end = first.len_utf8();
+    for (idx, ch) in chars {
+        if ch.is_alphanumeric() || ch == '_' {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let ident = &rest[..end];
+    *pos += end;
+    Some(ident)
+}
+
+fn read_go_import_path<'a>(text: &'a str, pos: &mut usize) -> Option<&'a str> {
+    let b = text.as_bytes();
+    let quote = *b.get(*pos)?;
+    if quote == b'"' {
+        *pos += 1;
+        let start = *pos;
+        while *pos < b.len() {
+            match b[*pos] {
+                b'"' => {
+                    let inner = &text[start..*pos];
+                    *pos += 1;
+                    return Some(inner);
+                }
+                // Fail closed on escapes or newlines inside import strings so an escaped
+                // `"embed"`/`"C"` import can never bypass full-file hashing.
+                b'\n' | b'\\' => return None,
+                _ => {
+                    let ch = text.get(*pos..)?.chars().next()?;
+                    *pos += ch.len_utf8();
+                }
+            }
+        }
+        None
+    } else if quote == b'`' {
+        *pos += 1;
+        let start = *pos;
+        while *pos < b.len() {
+            if b[*pos] == b'`' {
+                let inner = &text[start..*pos];
+                *pos += 1;
+                return Some(inner);
+            }
+            // Go strips `\r` from raw string literals, so `` `em\rbed` `` and `` `C\r` ``
+            // normalize to `"embed"`/`"C"`. Fail closed and hash the full file.
+            if b[*pos] == b'\r' {
+                return None;
+            }
+            *pos += 1;
+        }
+        None
+    } else {
+        None
+    }
+}
+
+fn read_go_import_spec(text: &str, pos: &mut usize) -> Option<()> {
+    let b = text.as_bytes();
+    let first = *b.get(*pos)?;
+    let import_path = if first == b'"' || first == b'`' {
+        read_go_import_path(text, pos)?
+    } else {
+        if first == b'.' {
+            *pos += 1;
+        } else {
+            read_go_ident(text, pos)?;
+        }
+        if skip_go_ws_comments(text, pos)? {
+            return None;
+        }
+        read_go_import_path(text, pos)?
+    };
+    // `import "embed"` makes `go/build` scan the rest of the file for `//go:embed` directives,
+    // and `import "C"` activates cgo scanning; hash the full file for either.
+    if matches!(import_path, "embed" | "C") {
+        return None;
+    }
+    Some(())
+}
+
+/// Extract the header prefix of a `*_test.go` file that `go/build` reads even when `Tests: false`
+/// (build tags, comments, `package <ident>`, and all leading `import` declarations up to the first
+/// non-import top-level declaration `func`/`type`/`var`/`const`).
 ///
-/// The key covers the extractor's whole input surface: the enclosing Go module's build inputs, the
-/// configured input dir and package scopes (which decide WHICH packages are loaded), the compiled
-/// extractor and the toolchain it runs under, and the gnr8 version. `None` means "no cache for this
-/// run" — the analysis is recomputed, which is the same single derivation, only slower.
+/// Fail-closed: returns `None` on any invalid UTF-8, NUL byte, unterminated comment/string, missing
+/// or malformed `package`/`import` clause, missing statement separator, `"embed"`/`"C"` import, or
+/// unexpected token, so the caller hashes the ENTIRE file instead.
+fn go_test_file_header_prefix(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut pos = if text.starts_with('\u{FEFF}') {
+        '\u{FEFF}'.len_utf8()
+    } else {
+        0
+    };
+
+    // 1. `package <ident>`
+    skip_go_ws_comments(text, &mut pos)?;
+    if read_go_ident(text, &mut pos)? != "package" {
+        return None;
+    }
+    if skip_go_ws_comments(text, &mut pos)? {
+        return None;
+    }
+    if read_go_ident(text, &mut pos)? == "_" {
+        return None;
+    }
+
+    // 2. Zero or more `import` declarations, then first non-import top-level keyword.
+    loop {
+        let mut saw_sep = skip_go_ws_comments(text, &mut pos)?;
+        while text.as_bytes().get(pos) == Some(&b';') {
+            saw_sep = true;
+            pos += 1;
+            saw_sep |= skip_go_ws_comments(text, &mut pos)?;
+        }
+        if pos >= text.len() {
+            return Some(bytes);
+        }
+        if !saw_sep {
+            return None;
+        }
+        let decl_start = pos;
+        match read_go_ident(text, &mut pos)? {
+            "import" => {
+                if skip_go_ws_comments(text, &mut pos)? {
+                    return None;
+                }
+                if text.as_bytes().get(pos) == Some(&b'(') {
+                    pos += 1;
+                    let mut first_in_group = true;
+                    loop {
+                        let mut group_sep = skip_go_ws_comments(text, &mut pos)?;
+                        while text.as_bytes().get(pos) == Some(&b';') {
+                            group_sep = true;
+                            pos += 1;
+                            group_sep |= skip_go_ws_comments(text, &mut pos)?;
+                        }
+                        if text.as_bytes().get(pos) == Some(&b')') {
+                            pos += 1;
+                            break;
+                        }
+                        if !first_in_group && !group_sep {
+                            return None;
+                        }
+                        read_go_import_spec(text, &mut pos)?;
+                        first_in_group = false;
+                    }
+                } else {
+                    read_go_import_spec(text, &mut pos)?;
+                }
+            }
+            "func" | "type" | "var" | "const" => return Some(&bytes[..decl_start]),
+            _ => return None,
+        }
+    }
+}
+
+fn is_go_test_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with("_test.go"))
+}
+
+fn digest_go_input_file(path: &Path) -> String {
+    let Ok(bytes) = std::fs::read(path) else {
+        return UNREADABLE_FILE_DIGEST.to_string();
+    };
+    if is_go_test_file(path) {
+        if let Some(header) = go_test_file_header_prefix(&bytes) {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"test-header\0");
+            hasher.update(header);
+            return hasher.finalize().to_hex().to_string();
+        }
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"full\0");
+    hasher.update(&bytes);
+    hasher.finalize().to_hex().to_string()
+}
+
+fn hash_go_scope_walk(walk: &GoScopeWalk, root: &Path) -> Option<String> {
+    let files_digest = hash_files_with(&walk.files, root, digest_go_input_file).ok()?;
+    if walk.symlink_dirs.is_empty() && walk.unwalked_symlink_dirs.is_empty() {
+        return Some(files_digest);
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"with-symlink-dirs-v2\0");
+    hasher.update(files_digest.as_bytes());
+    hasher.update(b"\0");
+    for (link_path, canon_target) in &walk.symlink_dirs {
+        hasher.update(project_relative_key_path(root, link_path).as_bytes());
+        hasher.update(b"\0");
+        hasher.update(canon_target.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(b"unwalked-symlink-dirs\0");
+    for (link_path, raw_target, canon_target) in &walk.unwalked_symlink_dirs {
+        hasher.update(project_relative_key_path(root, link_path).as_bytes());
+        hasher.update(b"\0");
+        hasher.update(raw_target.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(canon_target.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+fn hash_go_scope_dir(dir: &Path, project_root: &Path) -> Option<String> {
+    let walk = go_gin_cache_scope_walk(dir)?;
+    hash_go_scope_walk(&walk, project_root)
+}
+
+/// Whether `dir` is provably enumerated by `go_gin_cache_scope_walk(scope)`.
 ///
-/// The extractor is named by the CONTENT HASH of the compiled binary, not by the `go env` reading
-/// that predicts it. Under `GOTOOLCHAIN=auto`, `go env GOVERSION` reports the version the module
-/// SELECTS, which is byte-identical whether the `go` on `PATH` is that version or an older one
-/// auto-switching to it — so a helper built by the older one produced a graph full of load errors
-/// under a key that never moved when the user corrected their `PATH` (issue #67). Hashing the
-/// binary names the artifact whose behaviour is being cached.
+/// `read_go_module_dir` skips symlinked directories outside `scope` as well as `.git` and `.gnr8`.
+/// A replacement nested inside `scope` is covered by `main_digest` ONLY when every intermediate
+/// component from `scope` to `dir` is a real non-symlinked directory not in that skip list.
+fn is_covered_by_main_scope_walk(scope: &Path, dir: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(scope) else {
+        return false;
+    };
+    let mut cur = scope.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return false;
+        };
+        let Some(name) = seg.to_str() else {
+            return false;
+        };
+        if matches!(name, ".git" | ".gnr8") {
+            return false;
+        }
+        cur.push(seg);
+        let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether resolving `raw_target` from `scope` traverses any symlink (or cannot be inspected).
+fn replace_target_traverses_symlink(scope: &Path, raw_target: &str) -> bool {
+    let target = Path::new(raw_target);
+    let mut cur = if target.is_absolute() {
+        PathBuf::new()
+    } else {
+        scope.to_path_buf()
+    };
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                    return true;
+                };
+                if meta.file_type().is_symlink() {
+                    return true;
+                }
+                if !cur.pop() {
+                    return true;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                cur.push(comp.as_os_str());
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                let Ok(meta) = std::fs::symlink_metadata(&cur) else {
+                    return true;
+                };
+                if meta.file_type().is_symlink() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether two Go module paths are equal or one is a slash-delimited prefix of the other.
 ///
-/// Pure with respect to the toolchain: the caller resolves [`ExtractorIdentity`] once and hands it
-/// in, so the key and the run can never describe two different helpers.
-/// The analyzed module's directory and one digest over every build input it and its replacements hold.
+/// When a local replacement overlaps any loaded module (in either direction), adding or removing a
+/// package under the unused replacement can steal or ambiguously conflict with an import in the
+/// loaded module, so the replacement must be hashed conservatively.
+fn module_paths_overlap(left: &str, right: &str) -> bool {
+    left == right
+        || left
+            .strip_prefix(right)
+            .is_some_and(|rest| rest.starts_with('/'))
+        || right
+            .strip_prefix(left)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether `pattern` uses filesystem-escaping or `go/packages` query syntax (`..`, `../`, leading
+/// `/`, `\`, `=`, `:`, or any `..` path segment) whose target cannot be bounded to the module
+/// surface prior to loading.
+fn pattern_escapes_module(pattern: &str) -> bool {
+    pattern.is_empty()
+        || pattern == ".."
+        || pattern.starts_with("../")
+        || pattern.starts_with('/')
+        || pattern.contains('\\')
+        || pattern.contains('=')
+        || pattern.contains(':')
+        || pattern.split('/').any(|seg| seg == "..")
+}
+
+/// Whether a configured Go package pattern might match packages inside `module_path`.
 ///
-/// `None` whenever the input surface cannot be proven exactly — no enclosing module inside the
-/// project, a Go workspace, or a tree that cannot be enumerated — which means no cache key, which
-/// means the analysis is simply recomputed.
+/// Mirrors Go's `TreeCanMatchPattern` semantics: when a wildcard `...` is present, the prefix
+/// before `...` does not need to end at a `/` boundary (so `example.org/a...` can match
+/// `example.org/abc`). Fails closed (`true`) for any filesystem pattern that can leave the module
+/// (`..`, `../...`, `./../...`, absolute paths, Windows separators, or `go/packages` query prefixes
+/// like `file=`).
+fn pattern_may_match_module(pattern: &str, module_path: &str) -> bool {
+    if pattern_escapes_module(pattern) {
+        return true;
+    }
+    if pattern == "." || pattern.starts_with("./") {
+        return false;
+    }
+    if pattern == "all" || pattern == "..." || pattern.starts_with("...") {
+        return true;
+    }
+    if let Some((head, _)) = pattern.split_once("...") {
+        if head.is_empty() {
+            return true;
+        }
+        let trimmed = head.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return true;
+        }
+        return module_path.starts_with(head) || module_paths_overlap(trimmed, module_path);
+    }
+    module_paths_overlap(pattern.trim_end_matches('/'), module_path)
+}
+
+/// Compute the main module surface and replacement manifest summary for `input`, without eagerly
+/// walking unused external local replacement directories.
+fn go_gin_scope_surface(input: &Path, cx: &Cx) -> Option<GoScopeSurface> {
+    let scope = go_gin_cache_scope(&cx.project_root, input)?;
+    let main_walk = go_gin_cache_scope_walk(&scope)?;
+    let main_digest = hash_go_scope_walk(&main_walk, &cx.project_root)?;
+    let replacements = parse_local_replacements(&scope)?;
+    let canon_project_root = std::fs::canonicalize(&cx.project_root).ok()?;
+
+    let mut manifest_hasher = blake3::Hasher::new();
+    manifest_hasher.update(b"gnr8-go-replace-manifests-v2\n");
+    let mut external_replacements = Vec::new();
+    for rep in &replacements {
+        // Every local replacement directory must exist and be readable to prove the surface.
+        std::fs::read_dir(&rep.dir).ok()?;
+        let canon_dir = std::fs::canonicalize(&rep.dir).ok()?;
+        let rel_dir = project_relative_key_path(&cx.project_root, &rep.dir);
+        let canon_rel_dir = project_relative_key_path(&canon_project_root, &canon_dir);
+        manifest_hasher.update(rep.module_path.as_bytes());
+        manifest_hasher.update(b"\0");
+        manifest_hasher.update(rel_dir.as_bytes());
+        manifest_hasher.update(b"\0");
+        manifest_hasher.update(canon_rel_dir.as_bytes());
+        manifest_hasher.update(b"\0");
+        let go_mod_digest = std::fs::read(rep.dir.join("go.mod")).map_or_else(
+            |_| UNREADABLE_FILE_DIGEST.to_string(),
+            |b| digest_file_bytes(&b),
+        );
+        manifest_hasher.update(go_mod_digest.as_bytes());
+        manifest_hasher.update(b"\0");
+        if !is_covered_by_main_scope_walk(&scope, &rep.dir) {
+            let must_hash_conservatively = rep.dir.starts_with(&scope)
+                || replace_target_traverses_symlink(&scope, &rep.raw_target);
+            external_replacements.push(ExternalReplacement {
+                rep: rep.clone(),
+                must_hash_conservatively,
+            });
+        }
+    }
+
+    let main_unwalked_symlink_dirs = main_walk
+        .unwalked_symlink_dirs
+        .into_iter()
+        .map(|(link_path, _, _)| link_path)
+        .collect();
+    Some(GoScopeSurface {
+        scope,
+        main_digest,
+        main_visited_dirs: main_walk.visited_dirs,
+        main_unwalked_symlink_dirs,
+        all_local_replacements: replacements,
+        external_replacements,
+        replacement_manifests_digest: manifest_hasher.finalize().to_hex().to_string(),
+    })
+}
+
+/// The full conservative scope digest covering the main module AND every local replacement dir.
+#[cfg(test)]
 fn go_gin_scope_digest(input: &Path, cx: &Cx) -> Option<(PathBuf, String)> {
     let scope = go_gin_cache_scope(&cx.project_root, input)?;
-    let mut files = go_gin_cache_scope_files(&scope)?;
-    // What `go.mod` replaces a module with is compiled in that module's place, so it is part of the
-    // same input surface — a directory the walk above cannot reach when the replacement leaves the
-    // module. One that cannot be enumerated leaves the surface unprovable, which means no key.
-    for replacement in local_replacement_dirs(&scope)? {
-        files.extend(go_gin_cache_scope_files(&replacement)?);
+    let mut walk = go_gin_cache_scope_walk(&scope)?;
+    for replacement in parse_local_replacements(&scope)? {
+        let mut rep_walk = go_gin_cache_scope_walk(&replacement.dir)?;
+        walk.files.append(&mut rep_walk.files);
+        walk.symlink_dirs.append(&mut rep_walk.symlink_dirs);
+        walk.unwalked_symlink_dirs
+            .append(&mut rep_walk.unwalked_symlink_dirs);
     }
-    // A replacement pointing back inside the module names files the walk already found; the digest
-    // is over a SET of inputs, so it must not depend on how many directives mentioned one.
-    files.sort();
-    files.dedup();
-    let digest = hash_files(&files, &cx.project_root).ok()?;
+    walk.files.sort();
+    walk.files.dedup();
+    walk.symlink_dirs.sort();
+    walk.symlink_dirs.dedup();
+    walk.unwalked_symlink_dirs.sort();
+    walk.unwalked_symlink_dirs.dedup();
+    let digest = hash_go_scope_walk(&walk, &cx.project_root)?;
     Some((scope, digest))
 }
 
-fn go_gin_cache_key(
+fn go_gin_base_cache_key(
     input: &Path,
     route_package_patterns: &[String],
     schema_package_patterns: &[String],
     extractor: &ExtractorIdentity,
     cx: &Cx,
-    scope_digest: Option<(PathBuf, String)>,
-) -> Option<String> {
-    let (scope, files_digest) = scope_digest?;
+    surface: &GoScopeSurface,
+) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gnr8-go-gin-source-cache-v6\n");
+    hasher.update(b"gnr8-go-gin-source-cache-v8\n");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b"\n");
     hasher.update(b"extractor\n");
@@ -751,8 +1622,48 @@ fn go_gin_cache_key(
     hasher.update(b"toolchain\n");
     hasher.update(extractor.module_toolchain().as_bytes());
     hasher.update(b"\n");
-    // The loaded package set depends on the input dir and the scopes, so both are part of the key:
-    // two inputs inside ONE module hash the same tree and must not share an entry.
+    hasher.update(b"scope\n");
+    hasher.update(project_relative_key_path(&cx.project_root, &surface.scope).as_bytes());
+    hasher.update(b"\n");
+    hasher.update(b"input\n");
+    hasher.update(project_relative_key_path(&cx.project_root, input).as_bytes());
+    hasher.update(b"\n");
+    hasher.update(b"routes\n");
+    for pattern in route_package_patterns {
+        hasher.update(pattern.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(b"schemas\n");
+    for pattern in schema_package_patterns {
+        hasher.update(pattern.as_bytes());
+        hasher.update(b"\0");
+    }
+    hasher.update(b"main\n");
+    hasher.update(surface.main_digest.as_bytes());
+    hasher.update(b"\nreplace-manifests\n");
+    hasher.update(surface.replacement_manifests_digest.as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+#[cfg(test)]
+fn go_gin_cache_key(
+    input: &Path,
+    route_package_patterns: &[String],
+    schema_package_patterns: &[String],
+    extractor: &ExtractorIdentity,
+    cx: &Cx,
+) -> Option<String> {
+    let (scope, files_digest) = go_gin_scope_digest(input, cx)?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"gnr8-go-gin-source-cache-v7-full\n");
+    hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
+    hasher.update(b"\n");
+    hasher.update(b"extractor\n");
+    hasher.update(extractor.binary_hash().as_bytes());
+    hasher.update(b"\n");
+    hasher.update(b"toolchain\n");
+    hasher.update(extractor.module_toolchain().as_bytes());
+    hasher.update(b"\n");
     hasher.update(b"scope\n");
     hasher.update(project_relative_key_path(&cx.project_root, &scope).as_bytes());
     hasher.update(b"\n");
@@ -773,11 +1684,430 @@ fn go_gin_cache_key(
     Some(hasher.finalize().to_hex().to_string())
 }
 
+fn snapshot_external_replacement_digests(
+    surface: &GoScopeSurface,
+    project_root: &Path,
+) -> Option<HashMap<(String, String), String>> {
+    if surface.external_replacements.is_empty() {
+        return Some(HashMap::new());
+    }
+    let pairs = crate::parallel::map_ordered(&surface.external_replacements, |ext| {
+        let digest = hash_go_scope_dir(&ext.rep.dir, project_root);
+        Ok((
+            ext.rep.module_path.clone(),
+            project_relative_key_path(project_root, &ext.rep.dir),
+            digest,
+        ))
+    })
+    .ok()?;
+    let mut out = HashMap::with_capacity(pairs.len());
+    for (module_path, rel_dir, digest) in pairs {
+        if let Some(digest) = digest {
+            out.insert((module_path, rel_dir), digest);
+        }
+    }
+    Some(out)
+}
+
+struct ReplacementWalkSummary {
+    resolved_closure: bool,
+    used_replacements: Vec<RecordedReplacementDigest>,
+    visited_dirs: Vec<PathBuf>,
+    /// Unwalked external directory symlinks encountered inside used replacement modules.
+    unwalked_symlinks: Vec<PathBuf>,
+}
+
+/// Module-relative Go import paths corresponding to an unwalked external symlinked directory
+/// `link_path` inside `root`, or `None` when they cannot be proven.
+fn unwalked_symlink_import_paths(
+    root: &Path,
+    module_paths: Option<&[String]>,
+    link_path: &Path,
+) -> Option<Vec<String>> {
+    let norm_root = normalize_lexical_go_path(root);
+    let norm_link = normalize_lexical_go_path(link_path);
+    let rel_to_root = norm_link
+        .strip_prefix(&norm_root)
+        .ok()?
+        .to_string_lossy()
+        .replace('\\', "/");
+    if rel_to_root.is_empty() {
+        return None;
+    }
+    let mod_paths = module_paths.filter(|paths| !paths.is_empty())?;
+    Some(
+        mod_paths
+            .iter()
+            .map(|mod_path| format!("{mod_path}/{rel_to_root}"))
+            .collect(),
+    )
+}
+
+/// Whether an unwalked external symlinked directory `link_path` inside `root` could shadow any
+/// loaded Go package import path (for example, `mod-a/b` shadowing a loaded `example.org/a/b`
+/// package from an overlapping module `mod-a-b` once Go files are added under `mod-a/b`'s target).
+fn unwalked_symlink_shadows_loaded_import(
+    root: &Path,
+    module_paths: Option<&[String]>,
+    link_path: &Path,
+    loaded_package_paths: &[String],
+) -> bool {
+    let Some(link_imports) = unwalked_symlink_import_paths(root, module_paths, link_path) else {
+        return true;
+    };
+    link_imports.iter().any(|link_import| {
+        loaded_package_paths.iter().any(|loaded_pkg| {
+            loaded_pkg == link_import
+                || loaded_pkg
+                    .strip_prefix(link_import.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    })
+}
+
+/// Whether `pattern` may explicitly traverse, target, or match an unwalked external symlinked
+/// directory `link_path` inside `root`.
+///
+/// Relative patterns (`.` / `./...` / `./sub/...`) are resolved against `pattern_base` (the actual
+/// extraction input directory Go receives in `packages.Config.Dir`, NOT necessarily the module
+/// root!). Unsupported or ambiguous pattern spellings (`..`, `../`, leading `/`, `\`, `=`, etc.)
+/// fail closed.
+fn pattern_may_traverse_unwalked_symlink(
+    pattern_base: &Path,
+    root: &Path,
+    module_paths: Option<&[String]>,
+    link_path: &Path,
+    pattern: &str,
+) -> bool {
+    if pattern_escapes_module(pattern) {
+        return true;
+    }
+    let norm_base = normalize_lexical_go_path(pattern_base);
+    let norm_link = normalize_lexical_go_path(link_path);
+    if pattern == "." || pattern == "./..." {
+        return norm_base.starts_with(&norm_link);
+    }
+    if let Some(rel_pat) = pattern.strip_prefix("./") {
+        if norm_base.starts_with(&norm_link) {
+            return true;
+        }
+        let Ok(rel_to_base_path) = norm_link.strip_prefix(&norm_base) else {
+            return false;
+        };
+        let rel_to_base = rel_to_base_path.to_string_lossy().replace('\\', "/");
+        let fixed = rel_pat
+            .split("...")
+            .next()
+            .unwrap_or(rel_pat)
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect::<Vec<_>>()
+            .join("/");
+        return !fixed.is_empty()
+            && (fixed == rel_to_base
+                || fixed
+                    .strip_prefix(&rel_to_base)
+                    .is_some_and(|rest| rest.starts_with('/')));
+    }
+    let Some(link_imports) = unwalked_symlink_import_paths(root, module_paths, link_path) else {
+        return true;
+    };
+    link_imports
+        .iter()
+        .any(|link_import| pattern_may_match_module(pattern, link_import))
+}
+
+/// Bracket a completed `goextract` run against pre-extraction snapshots before writing to cache or
+/// `Store`.
+///
+/// Returns `None` if ANY input in `main_digest`, `replacement_manifests_digest`, or any used
+/// external replacement changed while `goextract` was executing (or lacked a pre-extraction
+/// snapshot), preventing a concurrent edit from publishing a graph extracted from state A under
+/// digests computed from state B.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn verify_go_gin_cache_bracket(
+    resolved_input: &Path,
+    cx: &Cx,
+    before: &GoScopeSurface,
+    pre_rep_digests: Option<&HashMap<(String, String), String>>,
+    loaded_modules: &[String],
+    loaded_package_dirs: &[String],
+    loaded_package_paths: &[String],
+    route_package_patterns: &[String],
+    schema_package_patterns: &[String],
+) -> Option<(bool, Vec<RecordedReplacementDigest>)> {
+    if route_package_patterns
+        .iter()
+        .chain(schema_package_patterns.iter())
+        .any(|pat| pattern_escapes_module(pat))
+    {
+        return None;
+    }
+    let after = go_gin_scope_surface(resolved_input, cx)?;
+    if after.main_digest != before.main_digest
+        || after.replacement_manifests_digest != before.replacement_manifests_digest
+    {
+        return None;
+    }
+    let summary = compute_used_replacement_digests(
+        &after,
+        loaded_modules,
+        route_package_patterns,
+        schema_package_patterns,
+        &cx.project_root,
+    )?;
+    let has_unwalked_symlinks =
+        !after.main_unwalked_symlink_dirs.is_empty() || !summary.unwalked_symlinks.is_empty();
+    if has_unwalked_symlinks {
+        // External symlinked directories are not walked. Caching is sound only when the Go load
+        // completed with zero loader/parse/type errors (`!loaded_modules.is_empty()`), reported
+        // loaded local package dirs and import paths, every loaded dir was visited outside
+        // unwalked symlinks, no unwalked symlink could shadow a loaded Go package import path, and
+        // no configured package pattern traverses or matches any unwalked symlink.
+        if loaded_modules.is_empty()
+            || loaded_package_dirs.is_empty()
+            || loaded_package_paths.is_empty()
+        {
+            return None;
+        }
+        let main_mod_paths = parse_go_mod_module_path(&after.scope.join("go.mod")).map(|m| vec![m]);
+        // Every module root that could claim an unwalked symlink's directory: the main module PLUS
+        // every local replacement (including in-scope replacements covered by `main_digest`).
+        let mut module_roots: Vec<(PathBuf, Option<Vec<String>>)> =
+            Vec::with_capacity(1 + after.all_local_replacements.len());
+        module_roots.push((normalize_lexical_go_path(&after.scope), main_mod_paths));
+        for rep in &after.all_local_replacements {
+            let declared_mod = parse_go_mod_module_path(&rep.dir.join("go.mod"));
+            let mod_paths = declared_mod.map(|m| {
+                if m == rep.module_path {
+                    vec![m]
+                } else {
+                    vec![rep.module_path.clone(), m]
+                }
+            });
+            module_roots.push((normalize_lexical_go_path(&rep.dir), mod_paths));
+        }
+
+        let default_patterns = ["./..."];
+        let effective_route_patterns: Vec<&str> = if route_package_patterns.is_empty() {
+            default_patterns.to_vec()
+        } else {
+            route_package_patterns.iter().map(String::as_str).collect()
+        };
+        let effective_schema_patterns: Vec<&str> = if schema_package_patterns.is_empty() {
+            default_patterns.to_vec()
+        } else {
+            schema_package_patterns.iter().map(String::as_str).collect()
+        };
+
+        let all_unwalked_links: Vec<&Path> = after
+            .main_unwalked_symlink_dirs
+            .iter()
+            .chain(summary.unwalked_symlinks.iter())
+            .map(PathBuf::as_path)
+            .collect();
+        for link in all_unwalked_links {
+            let norm_link = normalize_lexical_go_path(link);
+            let mut matched_any_root = false;
+            for (root, mod_paths) in &module_roots {
+                if !norm_link.starts_with(root) || norm_link == *root {
+                    continue;
+                }
+                matched_any_root = true;
+                if unwalked_symlink_shadows_loaded_import(
+                    root,
+                    mod_paths.as_deref(),
+                    &norm_link,
+                    loaded_package_paths,
+                ) {
+                    return None;
+                }
+                if effective_route_patterns
+                    .iter()
+                    .chain(effective_schema_patterns.iter())
+                    .any(|pat| {
+                        pattern_may_traverse_unwalked_symlink(
+                            resolved_input,
+                            root,
+                            mod_paths.as_deref(),
+                            &norm_link,
+                            pat,
+                        )
+                    })
+                {
+                    return None;
+                }
+            }
+            if !matched_any_root {
+                return None;
+            }
+        }
+    }
+    if !loaded_package_dirs.is_empty() {
+        let mut visited: std::collections::HashSet<PathBuf> =
+            after.main_visited_dirs.iter().cloned().collect();
+        visited.extend(summary.visited_dirs);
+        for pkg_dir in loaded_package_dirs {
+            let norm = normalize_lexical_go_path(Path::new(pkg_dir));
+            if !visited.contains(&norm) {
+                return None;
+            }
+        }
+    }
+    if !summary.used_replacements.is_empty() {
+        let pre = pre_rep_digests?;
+        for used in &summary.used_replacements {
+            let expected = pre.get(&(used.module_path.clone(), used.dir.clone()))?;
+            if expected != &used.digest {
+                return None;
+            }
+        }
+    }
+    Some((summary.resolved_closure, summary.used_replacements))
+}
+
+fn compute_used_replacement_digests(
+    surface: &GoScopeSurface,
+    loaded_modules: &[String],
+    route_package_patterns: &[String],
+    schema_package_patterns: &[String],
+    project_root: &Path,
+) -> Option<ReplacementWalkSummary> {
+    if surface.external_replacements.is_empty() {
+        return Some(ReplacementWalkSummary {
+            resolved_closure: true,
+            used_replacements: Vec::new(),
+            visited_dirs: Vec::new(),
+            unwalked_symlinks: Vec::new(),
+        });
+    }
+    let resolved_closure = !loaded_modules.is_empty();
+    let mut out = Vec::new();
+    let mut visited_dirs = Vec::new();
+    let mut unwalked_symlinks = Vec::new();
+    for ext in &surface.external_replacements {
+        let rep = &ext.rep;
+        let declared_mod = parse_go_mod_module_path(&rep.dir.join("go.mod"));
+        let needed = if resolved_closure && !ext.must_hash_conservatively {
+            let overlaps_loaded = |candidate: &str| {
+                loaded_modules
+                    .iter()
+                    .any(|loaded| module_paths_overlap(candidate, loaded))
+            };
+            let overlaps_patterns = |candidate: &str| {
+                route_package_patterns
+                    .iter()
+                    .chain(schema_package_patterns.iter())
+                    .any(|pattern| pattern_may_match_module(pattern, candidate))
+            };
+            overlaps_loaded(&rep.module_path)
+                || overlaps_patterns(&rep.module_path)
+                || declared_mod
+                    .as_deref()
+                    .is_none_or(|m| overlaps_loaded(m) || overlaps_patterns(m))
+        } else {
+            true
+        };
+        if !needed {
+            continue;
+        }
+        let walk = go_gin_cache_scope_walk(&rep.dir)?;
+        let digest = hash_go_scope_walk(&walk, project_root)?;
+        visited_dirs.extend(walk.visited_dirs);
+        if !walk.unwalked_symlink_dirs.is_empty() {
+            unwalked_symlinks.extend(
+                walk.unwalked_symlink_dirs
+                    .into_iter()
+                    .map(|(link_path, _, _)| link_path),
+            );
+        }
+        out.push(RecordedReplacementDigest {
+            module_path: rep.module_path.clone(),
+            dir: project_relative_key_path(project_root, &rep.dir),
+            digest,
+        });
+    }
+    Some(ReplacementWalkSummary {
+        resolved_closure,
+        used_replacements: out,
+        visited_dirs,
+        unwalked_symlinks,
+    })
+}
+
+fn verify_replacement_digests(
+    entry: &GoGinSourceCacheEntry,
+    surface: &GoScopeSurface,
+    project_root: &Path,
+) -> bool {
+    let mut by_key: HashMap<(&str, String), &Path> =
+        HashMap::with_capacity(surface.external_replacements.len());
+    for ext in &surface.external_replacements {
+        by_key.insert(
+            (
+                ext.rep.module_path.as_str(),
+                project_relative_key_path(project_root, &ext.rep.dir),
+            ),
+            ext.rep.dir.as_path(),
+        );
+    }
+    let recorded_keys: BTreeSet<(&str, &str)> = entry
+        .used_replacements
+        .iter()
+        .map(|r| (r.module_path.as_str(), r.dir.as_str()))
+        .collect();
+    if entry.resolved_closure {
+        // Any external replacement marked conservative (symlinked or under a skipped directory)
+        // must also be recorded and verified.
+        for ext in &surface.external_replacements {
+            if ext.must_hash_conservatively {
+                let rel_dir = project_relative_key_path(project_root, &ext.rep.dir);
+                if !recorded_keys.contains(&(ext.rep.module_path.as_str(), rel_dir.as_str())) {
+                    return false;
+                }
+            }
+        }
+    } else {
+        // Incomplete loads decline narrowed caching: every external replacement must be recorded
+        // and verified.
+        if by_key
+            .keys()
+            .any(|(module_path, dir)| !recorded_keys.contains(&(*module_path, dir.as_str())))
+        {
+            return false;
+        }
+    }
+    for recorded in &entry.used_replacements {
+        let Some(&dir) = by_key.get(&(recorded.module_path.as_str(), recorded.dir.clone())) else {
+            return false;
+        };
+        let Some(current_digest) = hash_go_scope_dir(dir, project_root) else {
+            return false;
+        };
+        if current_digest != recorded.digest {
+            return false;
+        }
+    }
+    true
+}
+
 fn project_relative_key_path(project_root: &Path, path: &Path) -> String {
     path.strip_prefix(project_root)
         .unwrap_or(path)
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+enum CacheDecodeOutcome {
+    Hit(Box<ApiGraph>),
+    /// Entry matched `key` and schema version, but a referenced local replacement changed on disk.
+    ReplacementMismatch,
+    /// Entry was corrupt, wrong version, or belonged to another key — safe to discard.
+    Invalid,
+}
+
+fn go_gin_cache_file_name(key: &str) -> String {
+    format!("{key}.json")
 }
 
 /// Read the stored analysis for `key`, discarding any entry that cannot prove it belongs to it.
@@ -790,77 +2120,124 @@ fn project_relative_key_path(project_root: &Path, path: &Path) -> String {
 /// SAME rule, and a hit in either is the answer this key already had. A store hit is written into the
 /// project's cache on the way through, so the checkout ends the run in exactly the state a local
 /// recompute would have left it in.
-fn load_go_gin_cache(cx: &Cx, key: &str, store: Option<&Store>) -> Option<ApiGraph> {
-    let path = go_gin_cache_path(cx, key);
-    if let Ok(bytes) = std::fs::read(&path) {
-        if let Some(graph) = decode_go_gin_cache(&bytes, key) {
-            return Some(graph);
+fn load_go_gin_cache(
+    cx: &Cx,
+    key: &str,
+    store: Option<&Store>,
+    surface: Option<&GoScopeSurface>,
+) -> Option<ApiGraph> {
+    let file_name = go_gin_cache_file_name(key);
+    if let Some(bytes) = crate::store::read_bounded_under(
+        &cx.project_root,
+        &GO_GIN_LOCAL_CACHE_SEGMENTS,
+        &file_name,
+        MAX_GO_GIN_SOURCE_CACHE_BYTES,
+    ) {
+        match decode_go_gin_cache(&bytes, key, surface, &cx.project_root) {
+            CacheDecodeOutcome::Hit(graph) => return Some(*graph),
+            CacheDecodeOutcome::ReplacementMismatch => {}
+            CacheDecodeOutcome::Invalid => {
+                crate::store::remove_file_under(
+                    &cx.project_root,
+                    &GO_GIN_LOCAL_CACHE_SEGMENTS,
+                    &file_name,
+                );
+            }
         }
-        let _ = std::fs::remove_file(&path);
     }
     let store = store?;
-    let bytes = store.read(Namespace::GoGinSource, key)?;
-    let Some(graph) = decode_go_gin_cache(&bytes, key) else {
-        store.discard(Namespace::GoGinSource, key);
-        return None;
+    let bytes = store.read_bounded(Namespace::GoGinSource, key, MAX_GO_GIN_SOURCE_CACHE_BYTES)?;
+    match decode_go_gin_cache(&bytes, key, surface, &cx.project_root) {
+        CacheDecodeOutcome::Hit(graph) => {
+            write_go_gin_cache_file(cx, key, &bytes);
+            Some(*graph)
+        }
+        CacheDecodeOutcome::ReplacementMismatch => None,
+        CacheDecodeOutcome::Invalid => {
+            store.discard(Namespace::GoGinSource, key);
+            None
+        }
+    }
+}
+
+/// The graph an entry holds, if the entry proves it answers `key` under a schema this gnr8 reads
+/// and every local replacement module it depends on still matches on disk.
+fn decode_go_gin_cache(
+    bytes: &[u8],
+    key: &str,
+    surface: Option<&GoScopeSurface>,
+    project_root: &Path,
+) -> CacheDecodeOutcome {
+    let Ok(entry) = serde_json::from_slice::<GoGinSourceCacheEntry>(bytes) else {
+        return CacheDecodeOutcome::Invalid;
     };
-    write_go_gin_cache_file(&path, &bytes);
-    Some(graph)
+    if entry.version != GO_GIN_SOURCE_CACHE_VERSION || entry.key != key {
+        return CacheDecodeOutcome::Invalid;
+    }
+    if let Some(surface) = surface {
+        if !verify_replacement_digests(&entry, surface, project_root) {
+            return CacheDecodeOutcome::ReplacementMismatch;
+        }
+    } else if !entry.used_replacements.is_empty() {
+        return CacheDecodeOutcome::ReplacementMismatch;
+    }
+    CacheDecodeOutcome::Hit(Box::new(entry.graph))
 }
 
-/// The graph an entry holds, if the entry proves it answers `key` under a schema this gnr8 reads.
-fn decode_go_gin_cache(bytes: &[u8], key: &str) -> Option<ApiGraph> {
-    serde_json::from_slice::<GoGinSourceCacheEntry>(bytes)
-        .ok()
-        .filter(|entry| entry.version == GO_GIN_SOURCE_CACHE_VERSION && entry.key == key)
-        .map(|entry| entry.graph)
-}
-
+#[cfg(test)]
 fn save_go_gin_cache(cx: &Cx, key: &str, store: Option<&Store>, graph: &ApiGraph) {
+    save_go_gin_cache_with_replacements(cx, key, store, true, &[], graph);
+}
+
+fn save_go_gin_cache_with_replacements(
+    cx: &Cx,
+    key: &str,
+    store: Option<&Store>,
+    resolved_closure: bool,
+    used_replacements: &[RecordedReplacementDigest],
+    graph: &ApiGraph,
+) {
     let record = GoGinSourceCacheRecord {
         version: GO_GIN_SOURCE_CACHE_VERSION,
         key,
+        resolved_closure,
+        used_replacements,
         graph,
     };
     let Ok(bytes) = serde_json::to_vec(&record) else {
         return;
     };
-    write_go_gin_cache_file(&go_gin_cache_path(cx, key), &bytes);
+    if !u64::try_from(bytes.len()).is_ok_and(|len| len <= MAX_GO_GIN_SOURCE_CACHE_BYTES) {
+        return;
+    }
+    write_go_gin_cache_file(cx, key, &bytes);
     if let Some(store) = store {
         store.publish(Namespace::GoGinSource, key, &bytes);
     }
 }
 
-/// Write one cache entry so a concurrent reader sees either the whole file or no file.
-///
-/// Two `gnr8` processes in one project can reach this at the same time. A torn entry would only cost
-/// a recompute — it does not parse, and the loader treats that as no entry — but write-then-rename
-/// removes the window entirely. The temporary is named for the entry AND the writer's pid, the same
-/// discipline the build stamp uses, so no two writers can ever be holding the same one.
-fn write_go_gin_cache_file(path: &Path, bytes: &[u8]) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let Some(name) = path.file_name().map(std::ffi::OsStr::to_string_lossy) else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let temporary = parent.join(format!(".{name}.{}.tmp", std::process::id()));
-    if std::fs::write(&temporary, bytes).is_err() || std::fs::rename(&temporary, path).is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
+/// Write one project-local cache entry atomically without following symlinks in any directory
+/// segment or temporary file.
+fn write_go_gin_cache_file(cx: &Cx, key: &str, bytes: &[u8]) {
+    let file_name = go_gin_cache_file_name(key);
+    let _ = crate::store::write_atomically_under(
+        &cx.project_root,
+        &GO_GIN_LOCAL_CACHE_SEGMENTS,
+        &file_name,
+        bytes,
+    );
 }
 
+#[cfg(test)]
 fn go_gin_cache_path(cx: &Cx, key: &str) -> std::path::PathBuf {
     cache_dir(cx)
         .join("sources")
         .join("go-gin")
-        .join(format!("{key}.json"))
+        .join(go_gin_cache_file_name(key))
 }
 
 /// The project's gnr8 cache directory: where a run keeps everything it may recompute but need not.
+#[cfg(test)]
 fn cache_dir(cx: &Cx) -> std::path::PathBuf {
     cx.project_root
         .join(crate::lifecycle::WORKSPACE_DIR)
@@ -5317,12 +6694,14 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::{
-        create_unique_postprocess_dir, go_gin_cache_path, load_go_gin_cache,
-        operation_selector_matches, save_go_gin_cache, sdk_package, source_input_roots,
+        cache_dir, create_unique_postprocess_dir, go_gin_cache_path, go_gin_scope_surface,
+        go_test_file_header_prefix, is_local_module_path, load_go_gin_cache,
+        operation_selector_matches, parse_local_replacements, save_go_gin_cache, sdk_package,
+        snapshot_external_replacement_digests, source_input_roots, verify_go_gin_cache_bracket,
         ApiOverrides, ApplySecurity, ConfigurePagination, ConfigureSdkRuntime, Cx,
         DiagnosticPolicy, EnumOrder, ExtractorIdentity, FastApi, Flask, FormatCommand, GoGin,
-        GoSdk, GroupOperations, Header, MarkIdempotent, NestJs, OpenApi31, OpenApi31Json,
-        OpenApiFieldPatch, OpenApiMetadata, OpenApiSchemaPatch, OperationSelector,
+        GoGinSourceCacheEntry, GoSdk, GroupOperations, Header, MarkIdempotent, NestJs, OpenApi31,
+        OpenApi31Json, OpenApiFieldPatch, OpenApiMetadata, OpenApiSchemaPatch, OperationSelector,
         ParameterOverride, PostExec, PySdk, RenameType, RequestParameter, ResponseOverride,
         SdkPackageMetadata, SecurityOverride, SetBasePath, SetEnumOrder,
         SetOperationSuccessResponse, SetSchemaFieldType, SetTitle, SourceExec, StaticFiles,
@@ -5337,6 +6716,8 @@ mod tests {
     };
     use crate::verify::ContractTestLanguage;
     use gnr8::sdk::{BuiltinSource, BuiltinTarget};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::sdk::layout::SdkFileLayout;
     use crate::sdk::model::SdkModel;
@@ -5354,14 +6735,7 @@ mod tests {
         extractor: &ExtractorIdentity,
         cx: &Cx,
     ) -> Option<String> {
-        super::go_gin_cache_key(
-            input,
-            routes,
-            schemas,
-            extractor,
-            cx,
-            super::go_gin_scope_digest(input, cx),
-        )
+        super::go_gin_cache_key(input, routes, schemas, extractor, cx)
     }
 
     /// A stand-in extractor identity for the cache-key tests.
@@ -5770,7 +7144,7 @@ mod tests {
         let foreign = go_gin_cache_path(&cx, &"b".repeat(64));
         std::fs::copy(&foreign, &path).expect("plant a foreign entry under this key");
 
-        let loaded = load_go_gin_cache(&cx, &key, None);
+        let loaded = load_go_gin_cache(&cx, &key, None, None);
 
         let missing = !path.exists();
         let _ = std::fs::remove_dir_all(&cx.project_root);
@@ -5787,7 +7161,7 @@ mod tests {
         let key = "d".repeat(64);
         save_go_gin_cache(&produced, &key, Some(&store), &ApiGraph::default());
 
-        let loaded = load_go_gin_cache(&consumed, &key, Some(&store));
+        let loaded = load_go_gin_cache(&consumed, &key, Some(&store), None);
 
         let landed = go_gin_cache_path(&consumed, &key).is_file();
         let _ = std::fs::remove_dir_all(&produced.project_root);
@@ -5813,7 +7187,7 @@ mod tests {
         store.publish(crate::store::Namespace::GoGinSource, &planted, &bytes);
         let _ = std::fs::remove_dir_all(cx.project_root.join(".gnr8"));
 
-        let loaded = load_go_gin_cache(&cx, &planted, Some(&store));
+        let loaded = load_go_gin_cache(&cx, &planted, Some(&store), None);
 
         let discarded = store
             .read(crate::store::Namespace::GoGinSource, &planted)
@@ -5841,7 +7215,7 @@ mod tests {
         save_go_gin_cache(&produced, &key, None, &ApiGraph::default());
 
         let shared = store.read(crate::store::Namespace::GoGinSource, &key);
-        let loaded = load_go_gin_cache(&consumed, &key, Some(&store));
+        let loaded = load_go_gin_cache(&consumed, &key, Some(&store), None);
 
         let _ = std::fs::remove_dir_all(&produced.project_root);
         let _ = std::fs::remove_dir_all(&consumed.project_root);
@@ -5856,7 +7230,7 @@ mod tests {
         let key = "c".repeat(64);
         save_go_gin_cache(&cx, &key, None, &ApiGraph::default());
 
-        let loaded = load_go_gin_cache(&cx, &key, None);
+        let loaded = load_go_gin_cache(&cx, &key, None, None);
 
         let _ = std::fs::remove_dir_all(&cx.project_root);
         assert!(loaded.is_some(), "an entry must load under its own key");
@@ -9683,5 +11057,1911 @@ func (s Server) create(c *gin.Context) {
             err.to_string().contains("NoSuchSchema"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn go_test_file_header_prefix_ignores_only_valid_test_bodies() {
+        let valid_a = b"//go:build unit\npackage app\n\nimport (\n\t\"testing\"\n)\n\nfunc TestOne(t *testing.T) {\n\tprintln(\"a\")\n}\n";
+        let valid_b = b"//go:build unit\npackage app\n\nimport (\n\t\"testing\"\n)\n\nfunc TestOne(t *testing.T) {\n\tprintln(\"b\")\n\t// extra body\n}\n";
+        assert_eq!(
+            go_test_file_header_prefix(valid_a),
+            go_test_file_header_prefix(valid_b),
+            "editing only the test function body must keep the header prefix identical"
+        );
+        assert!(go_test_file_header_prefix(valid_a).is_some());
+
+        // Changing build tag, package name, or imports changes the header prefix.
+        let diff_build = b"//go:build integration\npackage app\n\nimport (\n\t\"testing\"\n)\n\nfunc TestOne(t *testing.T) {}\n";
+        let diff_pkg = b"//go:build unit\npackage app_test\n\nimport (\n\t\"testing\"\n)\n\nfunc TestOne(t *testing.T) {}\n";
+        let diff_import = b"//go:build unit\npackage app\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nfunc TestOne(t *testing.T) {}\n";
+        assert_ne!(
+            go_test_file_header_prefix(valid_a),
+            go_test_file_header_prefix(diff_build)
+        );
+        assert_ne!(
+            go_test_file_header_prefix(valid_a),
+            go_test_file_header_prefix(diff_pkg)
+        );
+        assert_ne!(
+            go_test_file_header_prefix(valid_a),
+            go_test_file_header_prefix(diff_import)
+        );
+
+        // Malformed headers, missing separators, unterminated comments/strings, and embed/C
+        // imports must fail closed (`None`) so the entire file is hashed.
+        for fail_closed in [
+            &b"package\n"[..],
+            &b"package _\nfunc TestX() {}\n"[..],
+            &b"package p func TestX() {}\n"[..],
+            &b"/* unterminated\npackage p\nfunc TestX() {}\n"[..],
+            &b"package p\nimport \"unterminated\nfunc TestX() {}\n"[..],
+            &b"package p\nimport \"fmt\" \"os\"\nfunc TestX() {}\n"[..],
+            &b"package p\ngarbage token\nfunc TestX() {}\n"[..],
+            &b"package p\nimport \"embed\"\n//go:embed data.txt\nvar data string\n"[..],
+            &b"package p\nimport _ \"embed\"\nfunc TestX() {}\n"[..],
+            &b"package p\nimport \"C\"\nfunc TestX() {}\n"[..],
+            &b"package p\nimport \"\\x65mbed\"\nfunc TestX() {}\n"[..],
+        ] {
+            assert!(
+                go_test_file_header_prefix(fail_closed).is_none(),
+                "expected fail-closed full hashing for {:?}",
+                String::from_utf8_lossy(fail_closed)
+            );
+        }
+    }
+
+    #[test]
+    fn parse_local_replacements_handles_quoted_paths_and_blocks() {
+        let cx = go_module_cx("parse-quoted-replace");
+        let dir_with_space = cx.project_root.join("dir with space");
+        let dir_raw = cx.project_root.join("raw-mod");
+        std::fs::create_dir_all(&dir_with_space).expect("create spaced dir");
+        std::fs::create_dir_all(&dir_raw).expect("create raw dir");
+        std::fs::write(
+            cx.project_root.join("go.mod"),
+            concat!(
+                "module example.com/root\n\n",
+                "go 1.22\n\n",
+                "replace example.com/one => \"./dir with space\" // trailing comment\n",
+                "replace (\n",
+                "    example.com/two v1.0.0 => `./raw-mod`\n",
+                "    example.com/remote => example.com/other v1.2.3\n",
+                ")\n",
+            ),
+        )
+        .expect("write go.mod");
+
+        let reps = parse_local_replacements(&cx.project_root).expect("parse replacements");
+        let _ = std::fs::remove_dir_all(&cx.project_root);
+        assert_eq!(reps.len(), 2);
+        assert_eq!(reps[0].module_path, "example.com/one");
+        assert_eq!(reps[0].dir, dir_with_space);
+        assert_eq!(reps[1].module_path, "example.com/two");
+        assert_eq!(reps[1].dir, dir_raw);
+    }
+
+    /// Helper: make an isolated temporary workspace with a pure-stdlib Go module under `core/` and
+    /// two sibling local replacement modules under `used/` and `unused/`.
+    fn make_go_differential_workspace(label: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-diff-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let core = root.join("core");
+        let used = root.join("used");
+        let unused = root.join("unused");
+        std::fs::create_dir_all(core.join("pkg")).expect("create core/pkg");
+        std::fs::create_dir_all(&used).expect("create used");
+        std::fs::create_dir_all(&unused).expect("create unused");
+
+        std::fs::write(used.join("go.mod"), "module example.com/used\n\ngo 1.22\n")
+            .expect("used/go.mod");
+        std::fs::write(
+            used.join("used.go"),
+            "package used\n\ntype UsedModel struct {\n\tAlpha string `json:\"alpha\"`\n}\n",
+        )
+        .expect("used/used.go");
+
+        std::fs::write(
+            unused.join("go.mod"),
+            "module example.com/unused\n\ngo 1.22\n",
+        )
+        .expect("unused/go.mod");
+        std::fs::write(
+            unused.join("unused.go"),
+            "package unused\n\ntype UnusedModel struct {\n\tQuiet string `json:\"quiet\"`\n}\n",
+        )
+        .expect("unused/unused.go");
+
+        std::fs::write(
+            core.join("go.mod"),
+            concat!(
+                "module example.com/core\n\n",
+                "go 1.22\n\n",
+                "require (\n",
+                "\texample.com/used v0.0.0\n",
+                "\texample.com/unused v0.0.0\n",
+                ")\n\n",
+                "replace (\n",
+                "\texample.com/used => ../used\n",
+                "\texample.com/unused => ../unused\n",
+                ")\n",
+            ),
+        )
+        .expect("core/go.mod");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            concat!(
+                "package pkg\n\n",
+                "import \"example.com/used\"\n\n",
+                "type CoreModel struct {\n",
+                "\tNested used.UsedModel `json:\"nested\"`\n",
+                "}\n",
+            ),
+        )
+        .expect("core/pkg/app.go");
+        std::fs::write(
+            core.join("pkg/app_test.go"),
+            concat!(
+                "package pkg\n\n",
+                "import \"testing\"\n\n",
+                "func TestCore(t *testing.T) {\n",
+                "\t_ = CoreModel{}\n",
+                "}\n",
+            ),
+        )
+        .expect("core/pkg/app_test.go");
+
+        (root, core, used, unused)
+    }
+
+    fn go_gin_cache_entries(cx: &Cx) -> Vec<PathBuf> {
+        let dir = cache_dir(cx).join("sources").join("go-gin");
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let mut out: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn go_gin_differential_test_file_body_hits_cache_while_header_and_malformed_edits_invalidate() {
+        let (root, core, _used, _unused) = make_go_differential_workspace("test-files");
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+
+        // 1. Warm cache.
+        let initial = src.load(&cx, None).expect("initial GoGin load");
+        let entries_before = go_gin_cache_entries(&cx);
+        assert_eq!(
+            entries_before.len(),
+            1,
+            "initial load must write one cache entry"
+        );
+        let key_before = entries_before[0].clone();
+
+        // 2. Edit ONLY the body of `app_test.go`: must reuse the exact same cache key (HIT) and
+        // match a fresh uncached extraction.
+        std::fs::write(
+            core.join("pkg/app_test.go"),
+            concat!(
+                "package pkg\n\n",
+                "import \"testing\"\n\n",
+                "func TestCore(t *testing.T) {\n",
+                "\t_ = CoreModel{}\n",
+                "\t// edited body only\n",
+                "}\n",
+            ),
+        )
+        .expect("edit test body");
+        let after_body_edit = src.load(&cx, None).expect("load after test body edit");
+        assert_eq!(
+            go_gin_cache_entries(&cx),
+            vec![key_before.clone()],
+            "editing only a *_test.go function body must hit the existing cache key"
+        );
+        assert_eq!(initial, after_body_edit);
+
+        // 3. Conflicting test package name in `app_test.go` must invalidate cache and match fresh
+        // extraction diagnostics.
+        std::fs::write(
+            core.join("pkg/app_test.go"),
+            "package wrongname\n\nimport \"testing\"\n\nfunc TestCore(t *testing.T) {}\n",
+        )
+        .expect("write conflicting test package name");
+        let cached_conflict = src.load(&cx, None).expect("load with conflicting test pkg");
+        assert_eq!(
+            go_gin_cache_entries(&cx).len(),
+            2,
+            "changing package name in *_test.go must invalidate the cache key"
+        );
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let fresh_conflict = src
+            .load(&cx, None)
+            .expect("fresh load with conflicting test pkg");
+        assert_eq!(
+            cached_conflict, fresh_conflict,
+            "conflicting test package diagnostics must match fresh extraction"
+        );
+
+        // 4. Malformed header in `app_test.go` must invalidate cache and match fresh extraction.
+        std::fs::write(
+            core.join("pkg/app_test.go"),
+            "package pkg func Broken() {}\n",
+        )
+        .expect("write malformed test header");
+        let cached_malformed = src
+            .load(&cx, None)
+            .expect("load with malformed test header");
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let fresh_malformed = src
+            .load(&cx, None)
+            .expect("fresh load with malformed test header");
+        assert_eq!(
+            cached_malformed, fresh_malformed,
+            "malformed *_test.go header diagnostics must match fresh extraction"
+        );
+
+        // 5. Adding a test-only package must invalidate cache and match fresh extraction.
+        std::fs::create_dir_all(core.join("testonly")).expect("create testonly dir");
+        std::fs::write(
+            core.join("testonly/only_test.go"),
+            "package testonly\n\nimport \"testing\"\n\nfunc TestOnly(t *testing.T) {}\n",
+        )
+        .expect("write testonly file");
+        let entries_before_testonly = go_gin_cache_entries(&cx);
+        let cached_testonly = src.load(&cx, None).expect("load with test-only pkg");
+        assert_ne!(
+            go_gin_cache_entries(&cx),
+            entries_before_testonly,
+            "adding a test-only package must change the cache key"
+        );
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let fresh_testonly = src.load(&cx, None).expect("fresh load with test-only pkg");
+        assert_eq!(cached_testonly, fresh_testonly);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn read_single_go_gin_cache_entry(cx: &Cx) -> (PathBuf, GoGinSourceCacheEntry) {
+        let entry_path = go_gin_cache_entries(cx)
+            .into_iter()
+            .next()
+            .expect("cache entry written");
+        let entry: GoGinSourceCacheEntry =
+            serde_json::from_slice(&std::fs::read(&entry_path).expect("read entry"))
+                .expect("decode entry");
+        (entry_path, entry)
+    }
+
+    #[test]
+    fn go_gin_differential_local_replacement_closure_hit_and_miss() {
+        let (root, _core, used, unused) = make_go_differential_workspace("replacements-hit-miss");
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+
+        // 1. Initial load: `example.com/used` is imported, `example.com/unused` is not.
+        let initial = src.load(&cx, None).expect("initial load");
+        let (entry_path, initial_entry) = read_single_go_gin_cache_entry(&cx);
+        assert!(
+            initial_entry.resolved_closure,
+            "clean load must record a resolved module closure"
+        );
+        assert_eq!(
+            initial_entry
+                .used_replacements
+                .iter()
+                .map(|r| r.module_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["example.com/used"],
+            "only the imported local replacement must be recorded in used_replacements"
+        );
+
+        // 2. Edit the UNIMPORTED local replacement `.go` file: must HIT cache (no new entry,
+        // cache bytes untouched).
+        let entry_bytes_before = std::fs::read(&entry_path).expect("read entry bytes");
+        std::fs::write(
+            unused.join("unused.go"),
+            "package unused\n\ntype UnusedModel struct {\n\tChanged string `json:\"changed\"`\n}\n",
+        )
+        .expect("edit unused replacement");
+        let after_unused_edit = src.load(&cx, None).expect("load after unused edit");
+        assert_eq!(after_unused_edit, initial);
+        assert_eq!(
+            std::fs::read(&entry_path).expect("read entry bytes after"),
+            entry_bytes_before,
+            "editing an unimported local replacement must hit the cached entry without rewriting"
+        );
+
+        // 3. Edit the IMPORTED local replacement `.go` file: `verify_replacement_digests` must
+        // MISS and re-extract, updating the cache with the new digest and graph.
+        std::fs::write(
+            used.join("used.go"),
+            concat!(
+                "package used\n\n",
+                "type UsedModel struct {\n",
+                "\tAlpha string `json:\"alpha\"`\n",
+                "\tBeta  int    `json:\"beta\"`\n",
+                "}\n",
+            ),
+        )
+        .expect("edit used replacement");
+        let after_used_edit = src.load(&cx, None).expect("load after used edit");
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let fresh_after_used = src.load(&cx, None).expect("fresh load after used edit");
+        assert_eq!(
+            after_used_edit, fresh_after_used,
+            "editing an imported local replacement must miss cache and match fresh extraction"
+        );
+        let (_, updated_entry) = read_single_go_gin_cache_entry(&cx);
+        assert_ne!(
+            updated_entry.used_replacements[0].digest, initial_entry.used_replacements[0].digest,
+            "updated entry must record the new replacement digest"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_differential_local_replacement_new_import_and_incomplete_load() {
+        let (root, core, _used, unused) = make_go_differential_workspace("replacements-new-import");
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+
+        // 1. Newly import the previously-unimported replacement in `core/pkg/app.go`: base key
+        // misses, new entry records BOTH replacements, and subsequent edits to `unused/` now miss.
+        std::fs::write(
+            core.join("pkg/app.go"),
+            concat!(
+                "package pkg\n\n",
+                "import (\n",
+                "\t\"example.com/unused\"\n",
+                "\t\"example.com/used\"\n",
+                ")\n\n",
+                "type CoreModel struct {\n",
+                "\tNested used.UsedModel     `json:\"nested\"`\n",
+                "\tAdded  unused.UnusedModel `json:\"added\"`\n",
+                "}\n",
+            ),
+        )
+        .expect("add import of unused replacement");
+        let _after_new_import = src.load(&cx, None).expect("load after importing unused");
+        let (both_entry_path, both_entry) = read_single_go_gin_cache_entry(&cx);
+        assert_eq!(
+            both_entry
+                .used_replacements
+                .iter()
+                .map(|r| r.module_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["example.com/unused", "example.com/used"],
+            "newly imported replacement must now be tracked in used_replacements"
+        );
+        let both_bytes_before = std::fs::read(&both_entry_path).expect("read both bytes");
+        std::fs::write(
+            unused.join("unused.go"),
+            "package unused\n\ntype UnusedModel struct {\n\tChanged string `json:\"changed\"`\n\tExtra bool `json:\"extra\"`\n}\n",
+        )
+        .expect("edit newly imported replacement");
+        let _ = src
+            .load(&cx, None)
+            .expect("load after editing newly imported");
+        assert_ne!(
+            std::fs::read(&both_entry_path).expect("read both bytes after"),
+            both_bytes_before,
+            "editing a newly imported replacement must invalidate and refresh the cache entry"
+        );
+
+        // 2. Incomplete load with diagnostics must decline narrowed caching (`resolved_closure =
+        // false`) and record EVERY external replacement.
+        std::fs::write(
+            core.join("pkg/app.go"),
+            "package pkg\n\ntype Broken struct {\n\tMissing UnknownType\n}\n",
+        )
+        .expect("introduce compile error");
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let _broken = src.load(&cx, None).expect("load with type error");
+        let (_, broken_entry) = read_single_go_gin_cache_entry(&cx);
+        assert!(
+            !broken_entry.resolved_closure,
+            "diagnostic-bearing incomplete load must decline narrowed closure caching"
+        );
+        assert_eq!(
+            broken_entry
+                .used_replacements
+                .iter()
+                .map(|r| r.module_path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["example.com/unused", "example.com/used"],
+            "incomplete load must conservatively record every external replacement"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_test_header_fails_closed_on_carriage_return_in_raw_import_literal() {
+        assert!(
+            go_test_file_header_prefix(b"package p\nimport `em\rbed`\nfunc TestA() {}\n")
+                .is_none(),
+            "raw backtick import containing \\r must fail closed so `em\\rbed` cannot bypass embed detection"
+        );
+        assert!(
+            go_test_file_header_prefix(b"package p\nimport `C\r`\nfunc TestA() {}\n").is_none(),
+            "raw backtick import containing \\r must fail closed so `C\\r` cannot bypass cgo detection"
+        );
+    }
+
+    #[test]
+    fn is_local_module_path_accepts_bare_dot_and_dotdot() {
+        assert!(is_local_module_path("."));
+        assert!(is_local_module_path(".."));
+        assert!(is_local_module_path("./sub"));
+        assert!(is_local_module_path("../sub"));
+        assert!(!is_local_module_path("example.org/a"));
+        assert!(!is_local_module_path("..foo"));
+        assert!(!is_local_module_path(".foo"));
+    }
+
+    #[test]
+    fn go_gin_cache_bracket_rejects_concurrent_main_or_replacement_mutation() {
+        let (root, core, used, _unused) = make_go_differential_workspace("toctou-bracket");
+        let cx = Cx::new(root.clone());
+        let before = go_gin_scope_surface(&core, &cx).expect("before surface");
+        let pre_reps =
+            snapshot_external_replacement_digests(&before, &root).expect("pre replacement digests");
+        let loaded_modules = vec![
+            "example.com/core".to_string(),
+            "example.com/used".to_string(),
+        ];
+
+        // Unchanged inputs succeed.
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &before,
+                Some(&pre_reps),
+                &loaded_modules,
+                &[],
+                &[],
+                &[],
+                &[]
+            )
+            .is_some(),
+            "unchanged pre/post snapshots must pass bracket check"
+        );
+        // Missing pre-snapshot for used replacement is rejected.
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &before,
+                None,
+                &loaded_modules,
+                &[],
+                &[],
+                &[],
+                &[]
+            )
+            .is_none(),
+            "missing pre-extraction replacement snapshot must refuse caching"
+        );
+
+        // Concurrent edit to imported replacement during extraction is rejected.
+        std::fs::write(
+            used.join("used.go"),
+            "package used\n\ntype UsedModel struct {\n\tMutated bool `json:\"mutated\"`\n}\n",
+        )
+        .expect("mutate used replacement");
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &before,
+                Some(&pre_reps),
+                &loaded_modules,
+                &[],
+                &[],
+                &[],
+                &[]
+            )
+            .is_none(),
+            "concurrent replacement mutation must refuse caching"
+        );
+
+        // Concurrent edit to main module during extraction is rejected.
+        let before2 = go_gin_scope_surface(&core, &cx).expect("before2 surface");
+        let pre_reps2 =
+            snapshot_external_replacement_digests(&before2, &root).expect("pre2 digests");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            "package pkg\n\ntype Changed struct{}\n",
+        )
+        .expect("mutate main module");
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &before2,
+                Some(&pre_reps2),
+                &loaded_modules,
+                &[],
+                &[],
+                &[],
+                &[]
+            )
+            .is_none(),
+            "concurrent main-module mutation must refuse caching"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_differential_overlapping_module_prefix_invalidates_on_ambiguity() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-overlap-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        let mod_a = root.join("mod-a");
+        let mod_b = root.join("mod-b");
+        std::fs::create_dir_all(core.join("pkg")).expect("mkdir core/pkg");
+        std::fs::create_dir_all(&mod_a).expect("mkdir mod-a");
+        std::fs::create_dir_all(&mod_b).expect("mkdir mod-b");
+
+        std::fs::write(mod_a.join("go.mod"), "module example.org/a\n\ngo 1.22\n")
+            .expect("write mod-a go.mod");
+        std::fs::write(
+            mod_a.join("a.go"),
+            "package a\n\ntype A struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write a.go");
+
+        std::fs::write(mod_b.join("go.mod"), "module example.org/a/b\n\ngo 1.22\n")
+            .expect("write mod-b go.mod");
+        std::fs::write(
+            mod_b.join("b.go"),
+            "package b\n\ntype B struct{ Name string `json:\"name\"` }\n",
+        )
+        .expect("write b.go");
+
+        std::fs::write(
+            core.join("go.mod"),
+            concat!(
+                "module example.org/core\n\ngo 1.22\n\n",
+                "require (\n",
+                "\texample.org/a v0.0.0\n",
+                "\texample.org/a/b v0.0.0\n",
+                ")\n\n",
+                "replace (\n",
+                "\texample.org/a => ../mod-a\n",
+                "\texample.org/a/b => ../mod-b\n",
+                ")\n",
+            ),
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            concat!(
+                "package pkg\n\n",
+                "import \"example.org/a/b\"\n\n",
+                "type AppModel struct {\n",
+                "\tItem b.B `json:\"item\"`\n",
+                "}\n",
+            ),
+        )
+        .expect("write core app.go");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+        let _initial = src.load(&cx, None).expect("initial load");
+        let (_, initial_entry) = read_single_go_gin_cache_entry(&cx);
+        let tracked: Vec<&str> = initial_entry
+            .used_replacements
+            .iter()
+            .map(|r| r.module_path.as_str())
+            .collect();
+        assert!(
+            tracked.contains(&"example.org/a") && tracked.contains(&"example.org/a/b"),
+            "overlapping parent module prefix example.org/a must be tracked alongside example.org/a/b, got {tracked:?}"
+        );
+
+        // Adding `b/conflict.go` under `mod-a` makes `import "example.org/a/b"` ambiguous in Go!
+        std::fs::create_dir_all(mod_a.join("b")).expect("mkdir mod-a/b");
+        std::fs::write(
+            mod_a.join("b/conflict.go"),
+            "package b\n\ntype Conflict struct{}\n",
+        )
+        .expect("write conflicting package");
+
+        let cached_after = src.load(&cx, None).expect("load after ambiguous pkg added");
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let fresh_after = src.load(&cx, None).expect("fresh load after ambiguous pkg");
+        assert_eq!(
+            cached_after, fresh_after,
+            "overlapping-prefix replacement edit must invalidate cache and match fresh extraction"
+        );
+        assert!(
+            !fresh_after.diagnostics.is_empty(),
+            "adding ambiguous package under parent module must surface a Go load diagnostic"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_differential_bare_dotdot_replacement_invalidates() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-dotdot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        std::fs::create_dir_all(core.join("pkg")).expect("mkdir core/pkg");
+
+        // Parent directory (`..` from `core`) is itself a Go module.
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.org/parent\n\ngo 1.22\n",
+        )
+        .expect("write parent go.mod");
+        std::fs::write(
+            root.join("parent.go"),
+            "package parent\n\ntype ParentModel struct{ Alpha string `json:\"alpha\"` }\n",
+        )
+        .expect("write parent.go");
+
+        std::fs::write(
+            core.join("go.mod"),
+            concat!(
+                "module example.org/core\n\ngo 1.22\n\n",
+                "require example.org/parent v0.0.0\n\n",
+                "replace example.org/parent => ..\n",
+            ),
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            concat!(
+                "package pkg\n\n",
+                "import \"example.org/parent\"\n\n",
+                "type CoreModel struct{ parent.ParentModel }\n",
+            ),
+        )
+        .expect("write app.go");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+        let initial = src.load(&cx, None).expect("initial load");
+        let (entry_path, entry) = read_single_go_gin_cache_entry(&cx);
+        assert!(
+            entry
+                .used_replacements
+                .iter()
+                .any(|r| r.module_path == "example.org/parent"),
+            "bare `..` replacement must be recognized as local and tracked"
+        );
+        let before_bytes = std::fs::read(&entry_path).expect("read entry bytes");
+
+        std::fs::write(
+            root.join("parent.go"),
+            concat!(
+                "package parent\n\n",
+                "type ParentModel struct{\n",
+                "\tAlpha string `json:\"alpha\"`\n",
+                "\tBeta  int    `json:\"beta\"`\n",
+                "}\n",
+            ),
+        )
+        .expect("edit parent.go");
+        let cached_after = src.load(&cx, None).expect("load after parent edit");
+        assert_ne!(
+            std::fs::read(&entry_path).expect("read updated entry"),
+            before_bytes,
+            "editing bare `..` replacement must rewrite the cache entry"
+        );
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let fresh_after = src.load(&cx, None).expect("fresh load after parent edit");
+        assert_ne!(cached_after, initial);
+        assert_eq!(cached_after, fresh_after);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_differential_symlinked_and_skipped_scope_replacements_invalidate() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-symrep-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        let target1 = root.join("target1");
+        let target2 = root.join("target2");
+        let skipped = core.join(".gnr8").join("nm");
+        std::fs::create_dir_all(core.join("pkg")).expect("mkdir core/pkg");
+        std::fs::create_dir_all(&target1).expect("mkdir target1");
+        std::fs::create_dir_all(&target2).expect("mkdir target2");
+        std::fs::create_dir_all(&skipped).expect("mkdir .gnr8/nm");
+
+        let linked_mod = "module example.org/linked\n\ngo 1.22\n";
+        std::fs::write(target1.join("go.mod"), linked_mod).expect("write t1 go.mod");
+        std::fs::write(
+            target1.join("linked.go"),
+            "package linked\n\ntype Linked struct{ V1 string `json:\"v1\"` }\n",
+        )
+        .expect("write t1 linked.go");
+        std::fs::write(target2.join("go.mod"), linked_mod).expect("write t2 go.mod");
+        std::fs::write(
+            target2.join("linked.go"),
+            "package linked\n\ntype Linked struct{ V2 string `json:\"v2\"` }\n",
+        )
+        .expect("write t2 linked.go");
+
+        std::fs::write(skipped.join("go.mod"), "module example.org/nm\n\ngo 1.22\n")
+            .expect("write nm go.mod");
+        std::fs::write(
+            skipped.join("nm.go"),
+            "package nm\n\ntype Nm struct{ One string `json:\"one\"` }\n",
+        )
+        .expect("write nm.go");
+
+        symlink(&target1, root.join("link")).expect("create external symlink");
+        std::fs::write(
+            core.join("go.mod"),
+            concat!(
+                "module example.org/core\n\ngo 1.22\n\n",
+                "require (\n",
+                "\texample.org/linked v0.0.0\n",
+                "\texample.org/nm v0.0.0\n",
+                ")\n\n",
+                "replace (\n",
+                "\texample.org/linked => ../link\n",
+                "\texample.org/nm => ./.gnr8/nm\n",
+                ")\n",
+            ),
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            concat!(
+                "package pkg\n\n",
+                "import (\n",
+                "\t\"example.org/linked\"\n",
+                "\t\"example.org/nm\"\n",
+                ")\n\n",
+                "type App struct {\n",
+                "\tlinked.Linked\n",
+                "\tnm.Nm\n",
+                "}\n",
+            ),
+        )
+        .expect("write app.go");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+        let initial = src.load(&cx, None).expect("initial load");
+        let surface1 = go_gin_scope_surface(&core, &cx).expect("surface1");
+        assert_eq!(
+            surface1.external_replacements.len(),
+            2,
+            "both symlinked and skipped-dir replacements must be tracked externally"
+        );
+        assert!(
+            surface1
+                .external_replacements
+                .iter()
+                .all(|ext| ext.must_hash_conservatively),
+            "symlinked and skipped-dir replacements must be hashed conservatively"
+        );
+
+        // 1. Edit file inside `core/.gnr8/nm`: must invalidate and match fresh load.
+        std::fs::write(
+            skipped.join("nm.go"),
+            "package nm\n\ntype Nm struct{ One string `json:\"one\"`; Two int `json:\"two\"` }\n",
+        )
+        .expect("edit nm.go");
+        let after_nm = src.load(&cx, None).expect("load after nm edit");
+        assert_ne!(after_nm, initial);
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let fresh_nm = src.load(&cx, None).expect("fresh load after nm edit");
+        assert_eq!(after_nm, fresh_nm);
+
+        // 2. Retarget `../link` from `target1` to `target2` (same `go.mod` bytes!):
+        // `replacement_manifests_digest` must change and load must match fresh extraction.
+        std::fs::remove_file(root.join("link")).expect("remove old symlink");
+        symlink(&target2, root.join("link")).expect("retarget symlink");
+        let surface2 = go_gin_scope_surface(&core, &cx).expect("surface2");
+        assert_ne!(
+            surface1.replacement_manifests_digest, surface2.replacement_manifests_digest,
+            "retargeting a symlinked replacement must change replacement_manifests_digest"
+        );
+        let after_retarget = src.load(&cx, None).expect("load after retarget");
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let fresh_retarget = src.load(&cx, None).expect("fresh load after retarget");
+        assert_eq!(after_retarget, fresh_retarget);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_wildcard_prefix_matches_initially_empty_replacement() {
+        assert!(super::pattern_may_match_module(
+            "example.org/a...",
+            "example.org/abc"
+        ));
+        assert!(super::pattern_may_match_module(
+            "example.org/a...",
+            "example.org"
+        ));
+        assert!(!super::pattern_may_match_module(
+            "example.org/ab...",
+            "example.org/a"
+        ));
+        assert!(!super::pattern_may_match_module(
+            "example.org/a/...",
+            "example.org/abc"
+        ));
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-wildcard-rep-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        let rep = root.join("abc");
+        std::fs::create_dir_all(core.join("pkg")).expect("mkdir core/pkg");
+        std::fs::create_dir_all(&rep).expect("mkdir abc");
+        std::fs::write(rep.join("go.mod"), "module example.org/abc\n\ngo 1.22\n")
+            .expect("write rep go.mod");
+        std::fs::write(
+            core.join("go.mod"),
+            concat!(
+                "module example.org/core\n\ngo 1.22\n\n",
+                "require example.org/abc v0.0.0\n\n",
+                "replace example.org/abc => ../abc\n",
+            ),
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("pkg/core.go"),
+            "package pkg\n\ntype Core struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write core.go");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new()
+            .inputs(["core"])
+            .packages(["./pkg", "example.org/a..."]);
+        let before = src.load(&cx, None).expect("initial load with empty abc");
+
+        // Now add a Go file with a load error inside the initially empty `example.org/abc`
+        // replacement; `example.org/a...` matches `example.org/abc` and must invalidate the cache
+        // and surface the new package's load diagnostic.
+        std::fs::write(
+            rep.join("added.go"),
+            "package abc\n\nvar _ = undefinedWildcardSymbol\n",
+        )
+        .expect("write added.go");
+        let after = src
+            .load(&cx, None)
+            .expect("cached load must invalidate for example.org/a... -> example.org/abc");
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let fresh = src.load(&cx, None).expect("fresh load");
+        assert_eq!(after, fresh);
+        assert_ne!(
+            before, after,
+            "mid-component wildcard example.org/a... must observe changes in example.org/abc"
+        );
+        assert!(
+            after
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("undefinedWildcardSymbol")),
+            "expected diagnostic from example.org/abc via example.org/a..., got: {:?}",
+            after.diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_explicitly_imported_symlinked_child_package_inside_replacement_invalidates() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-symchild-rep-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        let rep = root.join("rep");
+        let outside = root.join("outside_pkg");
+        std::fs::create_dir_all(core.join("pkg")).expect("mkdir core/pkg");
+        std::fs::create_dir_all(&rep).expect("mkdir rep");
+        std::fs::create_dir_all(&outside).expect("mkdir outside_pkg");
+
+        std::fs::write(rep.join("go.mod"), "module example.org/rep\n\ngo 1.22\n")
+            .expect("write rep go.mod");
+        std::fs::write(
+            outside.join("child.go"),
+            "package linkedpkg\n\ntype Child struct{ V1 string `json:\"v1\"` }\n",
+        )
+        .expect("write child.go v1");
+        symlink(&outside, rep.join("linkedpkg")).expect("symlink rep/linkedpkg -> outside_pkg");
+
+        std::fs::write(
+            core.join("go.mod"),
+            concat!(
+                "module example.org/core\n\ngo 1.22\n\n",
+                "require example.org/rep v0.0.0\n\n",
+                "replace example.org/rep => ../rep\n",
+            ),
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            concat!(
+                "package pkg\n\n",
+                "import \"example.org/rep/linkedpkg\"\n\n",
+                "type App struct {\n",
+                "\tlinkedpkg.Child\n",
+                "}\n",
+            ),
+        )
+        .expect("write app.go");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+        let before = src.load(&cx, None).expect("initial load");
+        assert!(
+            !cache_dir(&cx).exists()
+                || std::fs::read_dir(cache_dir(&cx))
+                    .expect("read cache dir")
+                    .next()
+                    .is_none(),
+            "explicitly imported external symlinked child dir inside a replacement must decline caching"
+        );
+
+        // Edit the target of the explicitly imported symlinked child package.
+        std::fs::write(
+            outside.join("child.go"),
+            "package linkedpkg\n\ntype Child struct{ V1 string `json:\"v1\"`; V2 int `json:\"v2\"` }\n",
+        )
+        .expect("edit child.go v2");
+        let after = src
+            .load(&cx, None)
+            .expect("load after symlinked child edit");
+        assert_ne!(
+            before, after,
+            "editing an explicitly imported symlinked child package inside a replacement must not serve stale cache"
+        );
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let fresh = src.load(&cx, None).expect("fresh load");
+        assert_eq!(after, fresh);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_explicitly_imported_package_under_node_modules_declines_caching() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-nm-import-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        let rep = root.join("rep");
+        let outside = root.join("outside_nm_pkg");
+        std::fs::create_dir_all(core.join("pkg")).expect("mkdir core/pkg");
+        std::fs::create_dir_all(rep.join("node_modules")).expect("mkdir rep/node_modules");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        std::fs::write(rep.join("go.mod"), "module example.org/rep\n\ngo 1.22\n")
+            .expect("write rep go.mod");
+        std::fs::write(
+            outside.join("nm.go"),
+            "package linkedpkg\n\ntype NmChild struct{ V1 string `json:\"v1\"` }\n",
+        )
+        .expect("write nm.go v1");
+        symlink(&outside, rep.join("node_modules/linkedpkg"))
+            .expect("symlink rep/node_modules/linkedpkg -> outside");
+
+        std::fs::write(
+            core.join("go.mod"),
+            concat!(
+                "module example.org/core\n\ngo 1.22\n\n",
+                "require example.org/rep v0.0.0\n\n",
+                "replace example.org/rep => ../rep\n",
+            ),
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            concat!(
+                "package pkg\n\n",
+                "import \"example.org/rep/node_modules/linkedpkg\"\n\n",
+                "type App struct {\n",
+                "\tlinkedpkg.NmChild\n",
+                "}\n",
+            ),
+        )
+        .expect("write app.go");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+        let before = src.load(&cx, None).expect("initial load");
+        // Cache must NOT have been written because `rep/node_modules/linkedpkg` was skipped by the walker.
+        assert!(
+            !cache_dir(&cx).exists()
+                || std::fs::read_dir(cache_dir(&cx))
+                    .expect("read cache dir")
+                    .next()
+                    .is_none(),
+            "explicitly imported package under node_modules must decline Go source caching"
+        );
+
+        std::fs::write(
+            outside.join("nm.go"),
+            "package linkedpkg\n\ntype NmChild struct{ V1 string `json:\"v1\"`; V2 int `json:\"v2\"` }\n",
+        )
+        .expect("edit nm.go v2");
+        let after = src
+            .load(&cx, None)
+            .expect("load after editing node_modules symlinked package");
+        assert_ne!(
+            before, after,
+            "editing an explicitly imported package under node_modules must not serve stale cache"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_in_scope_symlink_retargeting_invalidates_even_with_identical_contents() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-inscope-sym-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        std::fs::create_dir_all(core.join("a")).expect("mkdir a");
+        std::fs::create_dir_all(core.join("b")).expect("mkdir b");
+        std::fs::write(core.join("go.mod"), "module example.org/core\n\ngo 1.22\n")
+            .expect("write go.mod");
+        let identical = "package sub\n\ntype Same struct{ X string `json:\"x\"` }\n";
+        std::fs::write(core.join("a/sub.go"), identical).expect("write a/sub.go");
+        std::fs::write(core.join("b/sub.go"), identical).expect("write b/sub.go");
+        symlink(core.join("a"), core.join("dir_link")).expect("symlink dir_link -> a");
+
+        let d1 = super::hash_go_scope_dir(&core, &root).expect("digest pointing at a");
+        std::fs::remove_file(core.join("dir_link")).expect("remove dir_link");
+        symlink(core.join("b"), core.join("dir_link")).expect("symlink dir_link -> b");
+        let d2 = super::hash_go_scope_dir(&core, &root).expect("digest pointing at b");
+        assert_ne!(
+            d1, d2,
+            "retargeting an in-scope symlinked directory must invalidate even when targets have identical file contents"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_default_pattern_invalidates_when_go_package_added_under_node_modules() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-nm-add-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        std::fs::create_dir_all(core.join("pkg")).expect("mkdir core/pkg");
+        std::fs::write(core.join("go.mod"), "module example.org/core\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            "package pkg\n\ntype App struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write app.go");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+        let before = src.load(&cx, None).expect("initial load");
+        assert!(
+            !before.schemas.iter().any(|s| s.name == "NodeModulesDTO"),
+            "initial graph should not contain NodeModulesDTO"
+        );
+        assert!(
+            cache_dir(&cx).exists()
+                && std::fs::read_dir(cache_dir(&cx))
+                    .expect("read cache dir")
+                    .next()
+                    .is_some(),
+            "clean default extraction must populate Go source cache"
+        );
+
+        // Go's `./...` walks `node_modules` (only `.`/`_`/`testdata`/`vendor` are ignored by Go).
+        // Adding a Go package under `node_modules/newpkg/dto.go` must invalidate the cache and
+        // extract the new schema rather than returning a stale cache hit.
+        let nm_pkg = core.join("node_modules/newpkg");
+        std::fs::create_dir_all(&nm_pkg).expect("mkdir node_modules/newpkg");
+        std::fs::write(
+            nm_pkg.join("dto.go"),
+            "package newpkg\n\ntype NodeModulesDTO struct{ Name string `json:\"name\"` }\n",
+        )
+        .expect("write node_modules/newpkg/dto.go");
+
+        let after = src
+            .load(&cx, None)
+            .expect("load after adding node_modules/newpkg/dto.go");
+        assert!(
+            after.schemas.iter().any(|s| s.name == "NodeModulesDTO"),
+            "adding a Go package under node_modules must invalidate cache and extract NodeModulesDTO"
+        );
+
+        let _ = std::fs::remove_dir_all(cache_dir(&cx));
+        let fresh = src.load(&cx, None).expect("fresh load");
+        assert_eq!(after, fresh);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_unimported_external_symlink_under_node_modules_caches_cleanly_and_invalidates_on_change(
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-nm-unimported-sym-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        let rep = root.join("rep");
+        let pnpm_store_a = root.join("pnpm_store_a");
+        let pnpm_store_b = root.join("pnpm_store_b");
+        std::fs::create_dir_all(core.join("pkg")).expect("mkdir core/pkg");
+        std::fs::create_dir_all(core.join("eval/node_modules"))
+            .expect("mkdir core/eval/node_modules");
+        std::fs::create_dir_all(rep.join("node_modules")).expect("mkdir rep/node_modules");
+        std::fs::create_dir_all(&pnpm_store_a).expect("mkdir pnpm_store_a");
+        std::fs::create_dir_all(&pnpm_store_b).expect("mkdir pnpm_store_b");
+
+        std::fs::write(pnpm_store_a.join("index.js"), "export const v = 1;\n")
+            .expect("write pnpm_store_a");
+        std::fs::write(pnpm_store_b.join("index.js"), "export const v = 2;\n")
+            .expect("write pnpm_store_b");
+        std::fs::write(rep.join("go.mod"), "module example.org/rep\n\ngo 1.22\n")
+            .expect("write rep go.mod");
+        std::fs::write(
+            rep.join("rep.go"),
+            "package rep\n\ntype RepDTO struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write rep.go");
+        symlink(&pnpm_store_a, rep.join("node_modules/playwright"))
+            .expect("symlink rep/node_modules/playwright");
+        symlink(&pnpm_store_a, core.join("eval/node_modules/playwright"))
+            .expect("symlink core/eval/node_modules/playwright");
+
+        std::fs::write(
+            core.join("go.mod"),
+            concat!(
+                "module example.org/core\n\ngo 1.22\n\n",
+                "require example.org/rep v0.0.0\n\n",
+                "replace example.org/rep => ../rep\n",
+            ),
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            concat!(
+                "package pkg\n\n",
+                "import \"example.org/rep\"\n\n",
+                "type App struct {\n",
+                "\trep.RepDTO\n",
+                "}\n",
+            ),
+        )
+        .expect("write app.go");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+        let first = src.load(&cx, None).expect("initial load");
+        assert!(
+            cache_dir(&cx).exists()
+                && std::fs::read_dir(cache_dir(&cx))
+                    .expect("read cache dir")
+                    .next()
+                    .is_some(),
+            "unimported external directory symlinks (e.g. pnpm node_modules) must still cache cleanly"
+        );
+
+        let before_digest = super::hash_go_scope_dir(&core, &root).expect("core digest before");
+        // Retargeting the symlink must invalidate the digest.
+        std::fs::remove_file(core.join("eval/node_modules/playwright"))
+            .expect("remove old symlink");
+        symlink(&pnpm_store_b, core.join("eval/node_modules/playwright"))
+            .expect("retarget symlink");
+        let after_retarget = super::hash_go_scope_dir(&core, &root).expect("core digest retarget");
+        assert_ne!(
+            before_digest, after_retarget,
+            "retargeting an unwalked external symlink must invalidate the walk digest"
+        );
+
+        // Replacing the symlink with a real Go package directory must invalidate and extract it.
+        std::fs::remove_file(core.join("eval/node_modules/playwright"))
+            .expect("remove symlink before real dir");
+        std::fs::create_dir_all(core.join("eval/node_modules/playwright"))
+            .expect("mkdir real playwright dir");
+        std::fs::write(
+            core.join("eval/node_modules/playwright/dto.go"),
+            "package playwright\n\ntype ReplacedLinkDTO struct{ Name string `json:\"name\"` }\n",
+        )
+        .expect("write dto.go");
+        let second = src
+            .load(&cx, None)
+            .expect("load after replacing symlink with real Go package");
+        assert_ne!(first, second);
+        assert!(
+            second.schemas.iter().any(|s| s.name == "ReplacedLinkDTO"),
+            "replacing an unwalked symlink with a real Go package must invalidate cache and extract it"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_relative_pattern_traversing_empty_external_symlink_declines_caching() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-emptylink-pat-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        let outside_empty = root.join("outside_empty");
+        std::fs::create_dir_all(core.join("pkg")).expect("mkdir core/pkg");
+        std::fs::create_dir_all(&outside_empty).expect("mkdir outside_empty");
+        std::fs::write(core.join("go.mod"), "module example.org/core\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            "package pkg\n\ntype App struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write app.go");
+        symlink(&outside_empty, core.join("emptylink")).expect("symlink core/emptylink");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new()
+            .inputs(["core"])
+            .packages(["./pkg", "./emptylink/..."]);
+        let before = src.load(&cx, None).expect("initial load");
+        assert!(
+            !cache_dir(&cx).exists()
+                || std::fs::read_dir(cache_dir(&cx))
+                    .expect("read cache dir")
+                    .next()
+                    .is_none(),
+            "a configured relative pattern traversing an empty external symlink must decline caching"
+        );
+
+        // Adding a Go file under the external symlink target must be picked up immediately.
+        std::fs::write(
+            outside_empty.join("later.go"),
+            "package emptylink\n\ntype LaterDTO struct{ Flag bool `json:\"flag\"` }\n",
+        )
+        .expect("write later.go");
+        let after = src
+            .load(&cx, None)
+            .expect("load after populating empty external symlink target");
+        assert_ne!(before, after);
+        assert!(
+            after.schemas.iter().any(|s| s.name == "LaterDTO"),
+            "populating an empty external symlink matched by ./emptylink/... must extract LaterDTO"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_subdir_input_relative_pattern_traversing_empty_external_symlink_declines_caching() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-sub-emptylink-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        let sub = core.join("sub");
+        let outside_empty = root.join("outside_empty");
+        std::fs::create_dir_all(sub.join("pkg")).expect("mkdir core/sub/pkg");
+        std::fs::create_dir_all(&outside_empty).expect("mkdir outside_empty");
+        std::fs::write(core.join("go.mod"), "module example.org/core\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            sub.join("pkg/app.go"),
+            "package pkg\n\ntype SubApp struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write app.go");
+        // External symlink sits under `core/sub/foo`, NOT `core/foo`: Go resolves `./foo/...`
+        // relative to `inputs(["core/sub"])`, not the module root `core`.
+        symlink(&outside_empty, sub.join("foo")).expect("symlink core/sub/foo");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new()
+            .inputs(["core/sub"])
+            .packages(["./pkg", "./foo/..."]);
+        let before = src.load(&cx, None).expect("initial load");
+        assert!(
+            !cache_dir(&cx).exists()
+                || std::fs::read_dir(cache_dir(&cx))
+                    .expect("read cache dir")
+                    .next()
+                    .is_none(),
+            "relative pattern ./foo/... under inputs([\"core/sub\"]) traversing empty external symlink core/sub/foo must decline caching"
+        );
+
+        std::fs::write(
+            outside_empty.join("later.go"),
+            "package foo\n\ntype SubLaterDTO struct{ Flag bool `json:\"flag\"` }\n",
+        )
+        .expect("write later.go");
+        let after = src
+            .load(&cx, None)
+            .expect("load after populating core/sub/foo target");
+        assert_ne!(before, after);
+        assert!(
+            after.schemas.iter().any(|s| s.name == "SubLaterDTO"),
+            "populating core/sub/foo target must extract SubLaterDTO without stale cache"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_overlapping_module_empty_external_symlink_shadowing_loaded_import_declines_caching() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-overlap-symshadow-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        let mod_a = root.join("mod-a");
+        let mod_a_b = root.join("mod-a-b");
+        let outside_b = root.join("outside_b");
+        std::fs::create_dir_all(core.join("pkg")).expect("mkdir core/pkg");
+        std::fs::create_dir_all(&mod_a).expect("mkdir mod-a");
+        std::fs::create_dir_all(&mod_a_b).expect("mkdir mod-a-b");
+        std::fs::create_dir_all(&outside_b).expect("mkdir outside_b");
+
+        std::fs::write(mod_a.join("go.mod"), "module example.org/a\n\ngo 1.22\n")
+            .expect("write mod-a go.mod");
+        std::fs::write(mod_a.join("a.go"), "package a\n\ntype OnlyA struct{}\n")
+            .expect("write mod-a/a.go");
+        // Initially empty external symlink `mod-a/b` corresponds to Go import path `example.org/a/b`,
+        // competing with loaded overlapping replacement `example.org/a/b` (`mod-a-b`).
+        symlink(&outside_b, mod_a.join("b")).expect("symlink mod-a/b -> outside_b");
+
+        std::fs::write(
+            mod_a_b.join("go.mod"),
+            "module example.org/a/b\n\ngo 1.22\n",
+        )
+        .expect("write mod-a-b go.mod");
+        std::fs::write(
+            mod_a_b.join("b.go"),
+            "package b\n\ntype FromB struct{ Name string `json:\"name\"` }\n",
+        )
+        .expect("write mod-a-b/b.go");
+
+        std::fs::write(
+            core.join("go.mod"),
+            concat!(
+                "module example.org/core\n\ngo 1.22\n\n",
+                "require (\n",
+                "\texample.org/a v0.0.0\n",
+                "\texample.org/a/b v0.0.0\n",
+                ")\n\n",
+                "replace example.org/a => ../mod-a\n",
+                "replace example.org/a/b => ../mod-a-b\n",
+            ),
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            concat!(
+                "package pkg\n\n",
+                "import \"example.org/a/b\"\n\n",
+                "type App struct {\n",
+                "\tb.FromB\n",
+                "}\n",
+            ),
+        )
+        .expect("write core/pkg/app.go");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+        let before = src.load(&cx, None).expect("initial load");
+        assert!(
+            before.diagnostics.is_empty(),
+            "initial load should succeed cleanly before conflict.go exists: {:?}",
+            before.diagnostics
+        );
+        assert!(
+            !cache_dir(&cx).exists()
+                || std::fs::read_dir(cache_dir(&cx))
+                    .expect("read cache dir")
+                    .next()
+                    .is_none(),
+            "unwalked external symlink mod-a/b whose import path shadows loaded example.org/a/b must decline caching"
+        );
+
+        // Adding conflict.go inside mod-a/b's target creates an ambiguous import error in Go.
+        std::fs::write(
+            outside_b.join("conflict.go"),
+            "package b\n\ntype Conflict struct{}\n",
+        )
+        .expect("write outside_b/conflict.go");
+        let after = src
+            .load(&cx, None)
+            .expect("load after adding conflict.go under mod-a/b");
+        assert!(
+            !after.diagnostics.is_empty(),
+            "adding conflict.go under shadowed external symlink mod-a/b must surface Go's ambiguous-import diagnostic instead of returning stale cached success"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_in_scope_local_replacement_empty_external_symlink_shadowing_loaded_import_declines_caching(
+    ) {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-inscope-rep-symshadow-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        // Replacement `example.org/a` lives INSIDE `core/` (`./mod-a`), so it is covered by the
+        // main scope walk rather than `external_replacements`.
+        let mod_a = core.join("mod-a");
+        let mod_a_b = root.join("mod-a-b");
+        let outside_b = root.join("outside_b");
+        std::fs::create_dir_all(core.join("pkg")).expect("mkdir core/pkg");
+        std::fs::create_dir_all(&mod_a).expect("mkdir core/mod-a");
+        std::fs::create_dir_all(&mod_a_b).expect("mkdir mod-a-b");
+        std::fs::create_dir_all(&outside_b).expect("mkdir outside_b");
+
+        std::fs::write(mod_a.join("go.mod"), "module example.org/a\n\ngo 1.22\n")
+            .expect("write core/mod-a/go.mod");
+        std::fs::write(mod_a.join("a.go"), "package a\n\ntype OnlyA struct{}\n")
+            .expect("write core/mod-a/a.go");
+        // Initially empty external symlink `core/mod-a/b` corresponds to Go import path
+        // `example.org/a/b` under the enclosing in-scope replacement `./mod-a`.
+        symlink(&outside_b, mod_a.join("b")).expect("symlink core/mod-a/b -> outside_b");
+
+        std::fs::write(
+            mod_a_b.join("go.mod"),
+            "module example.org/a/b\n\ngo 1.22\n",
+        )
+        .expect("write mod-a-b go.mod");
+        std::fs::write(
+            mod_a_b.join("b.go"),
+            "package b\n\ntype FromB struct{ Name string `json:\"name\"` }\n",
+        )
+        .expect("write mod-a-b/b.go");
+
+        std::fs::write(
+            core.join("go.mod"),
+            concat!(
+                "module example.org/core\n\ngo 1.22\n\n",
+                "require (\n",
+                "\texample.org/a v0.0.0\n",
+                "\texample.org/a/b v0.0.0\n",
+                ")\n\n",
+                "replace example.org/a => ./mod-a\n",
+                "replace example.org/a/b => ../mod-a-b\n",
+            ),
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("pkg/app.go"),
+            concat!(
+                "package pkg\n\n",
+                "import \"example.org/a/b\"\n\n",
+                "type App struct {\n",
+                "\tb.FromB\n",
+                "}\n",
+            ),
+        )
+        .expect("write core/pkg/app.go");
+
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new().inputs(["core"]);
+        let before = src.load(&cx, None).expect("initial load");
+        assert!(
+            before.diagnostics.is_empty(),
+            "initial load should succeed cleanly before conflict.go exists: {:?}",
+            before.diagnostics
+        );
+        assert!(
+            !cache_dir(&cx).exists()
+                || std::fs::read_dir(cache_dir(&cx))
+                    .expect("read cache dir")
+                    .next()
+                    .is_none(),
+            "unwalked external symlink core/mod-a/b inside an in-scope replacement must decline caching when example.org/a/b is loaded"
+        );
+
+        std::fs::write(
+            outside_b.join("conflict.go"),
+            "package b\n\ntype Conflict struct{}\n",
+        )
+        .expect("write outside_b/conflict.go");
+        let after = src
+            .load(&cx, None)
+            .expect("load after adding conflict.go under core/mod-a/b");
+        assert!(
+            !after.diagnostics.is_empty(),
+            "adding conflict.go under in-scope replacement's external symlink core/mod-a/b must surface Go's ambiguous-import diagnostic instead of returning stale cached success"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_parent_escaping_package_pattern_into_unused_replacement_invalidates() {
+        assert!(super::pattern_may_match_module(
+            "../shared/newpkg/...",
+            "example.org/shared"
+        ));
+        assert!(super::pattern_may_match_module(
+            "./../shared/newpkg/...",
+            "example.org/shared"
+        ));
+        assert!(super::pattern_may_match_module(
+            "/abs/shared/newpkg/...",
+            "example.org/shared"
+        ));
+        assert!(super::pattern_may_match_module(
+            "C:/shared/newpkg/...",
+            "example.org/shared"
+        ));
+        assert!(!super::pattern_may_match_module(
+            "./internal/http/...",
+            "example.org/shared"
+        ));
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-parent-pat-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let svc = root.join("svc");
+        let shared = root.join("shared");
+        std::fs::create_dir_all(svc.join("internal/http")).expect("mkdir svc/internal/http");
+        std::fs::create_dir_all(&shared).expect("mkdir shared");
+        std::fs::write(
+            shared.join("go.mod"),
+            "module example.org/shared\n\ngo 1.22\n",
+        )
+        .expect("write shared/go.mod");
+        std::fs::write(
+            shared.join("base.go"),
+            "package shared\n\ntype Base struct{}\n",
+        )
+        .expect("write shared/base.go");
+        std::fs::write(
+            svc.join("go.mod"),
+            concat!(
+                "module example.org/svc\n\ngo 1.22\n\n",
+                "require example.org/shared v0.0.0\n\n",
+                "replace example.org/shared => ../shared\n",
+            ),
+        )
+        .expect("write svc/go.mod");
+        std::fs::write(
+            svc.join("internal/http/app.go"),
+            "package http\n\ntype AppDTO struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write app.go");
+
+        let cx = Cx::new(root.clone());
+        let surface = super::go_gin_scope_surface(&svc, &cx).expect("scope surface");
+        let loaded_modules = vec!["example.org/svc".to_string()];
+        let abs_pattern = shared.join("newpkg/...").to_string_lossy().into_owned();
+        for escaping_pattern in [
+            "../shared/newpkg/...",
+            "./../shared/newpkg/...",
+            abs_pattern.as_str(),
+        ] {
+            let route_patterns = vec![
+                "./internal/http/...".to_string(),
+                escaping_pattern.to_string(),
+            ];
+            let summary = super::compute_used_replacement_digests(
+                &surface,
+                &loaded_modules,
+                &route_patterns,
+                &[],
+                &root,
+            )
+            .expect("compute used replacements");
+            assert!(
+                summary
+                    .used_replacements
+                    .iter()
+                    .any(|rep| rep.module_path == "example.org/shared"),
+                "escaping pattern '{escaping_pattern}' must conservatively record external replacement example.org/shared even when absent from loaded_modules"
+            );
+            let entry = super::GoGinSourceCacheEntry {
+                version: super::GO_GIN_SOURCE_CACHE_VERSION,
+                key: "k".to_string(),
+                resolved_closure: summary.resolved_closure,
+                used_replacements: summary.used_replacements,
+                graph: serde_json::from_value(serde_json::json!({
+                    "module": "example.org/svc",
+                    "base_path": "/",
+                    "title": "API",
+                    "operations": [],
+                    "schemas": [],
+                    "diagnostics": [],
+                    "security": []
+                }))
+                .expect("empty ApiGraph"),
+            };
+            assert!(super::verify_replacement_digests(&entry, &surface, &root));
+
+            // Adding a file under `../shared/newpkg` must immediately invalidate `entry`.
+            let newpkg = shared.join("newpkg");
+            std::fs::create_dir_all(&newpkg).expect("mkdir shared/newpkg");
+            std::fs::write(
+                newpkg.join("routes.go"),
+                "package newpkg\n\ntype NewPkgDTO struct{ Name string `json:\"name\"` }\n",
+            )
+            .expect("write shared/newpkg/routes.go");
+            assert!(
+                !super::verify_replacement_digests(&entry, &surface, &root),
+                "adding shared/newpkg/routes.go must invalidate cached entry keyed with '{escaping_pattern}'"
+            );
+            std::fs::remove_dir_all(&newpkg).expect("cleanup shared/newpkg");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_external_file_pattern_outside_module_is_not_cached_across_edits() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-ext-file-pat-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let svc = root.join("svc");
+        let other = root.join("other");
+        let store_dir = root.join("store");
+        std::fs::create_dir_all(&svc).expect("mkdir svc");
+        std::fs::create_dir_all(&other).expect("mkdir other");
+        std::fs::write(svc.join("go.mod"), "module example.org/svc\n\ngo 1.22\n")
+            .expect("write svc/go.mod");
+        std::fs::write(
+            svc.join("app.go"),
+            "package svc\n\ntype AppDTO struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write svc/app.go");
+        std::fs::write(
+            other.join("x.go"),
+            "package other\n\ntype OtherDTO struct{ Name string `json:\"name\"` }\n",
+        )
+        .expect("write other/x.go");
+
+        let store = crate::store::Store::at(&store_dir);
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new()
+            .inputs(["svc"])
+            .schema_packages(["../other/x.go"]);
+
+        // First load succeeds cleanly, and must NOT cache because `../other/x.go` is a
+        // command-line-arguments package (`pkg.Module == nil`) outside the hashed module tree.
+        let first = src.load(&cx, Some(&store)).expect("first load");
+        assert!(
+            first.diagnostics.is_empty(),
+            "first load should have no diagnostics: {:?}",
+            first.diagnostics
+        );
+
+        // Introduce a compile/type error in `other/x.go`: the second load must NOT return a stale
+        // cached clean graph — it must surface Go's `source.load.failed` diagnostic.
+        std::fs::write(other.join("x.go"), "package other\n\nvar _ = Undefined\n")
+            .expect("break other/x.go");
+        let second = src.load(&cx, Some(&store)).expect("second load");
+        assert!(
+            second
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "source.load.failed"),
+            "editing external file-pattern package ../other/x.go must not serve stale cached success: {:?}",
+            second.diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_local_replacements_rejects_malformed_parenthesized_replace_syntax() {
+        let cx = go_module_cx("parse-malformed-parens");
+        for malformed in [
+            "module example.com/root\n\ngo 1.22\n\nreplace ( example.com/a => ../a\n)\n",
+            "module example.com/root\n\ngo 1.22\n\nreplace (\n\texample.com/a => ../a\n) example.com/b => ../b\n",
+            "module example.com/root\n\ngo 1.22\n\nreplace (\n\texample.com/a => ../a\n",
+        ] {
+            std::fs::write(cx.project_root.join("go.mod"), malformed).expect("write malformed go.mod");
+            assert!(
+                parse_local_replacements(&cx.project_root).is_none(),
+                "malformed replace syntax must fail closed: {malformed:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&cx.project_root);
+    }
+
+    #[test]
+    fn go_gin_initially_missing_external_pattern_is_not_cached() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-missing-ext-pat-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let svc = root.join("svc");
+        let other = root.join("other");
+        let store_dir = root.join("store");
+        std::fs::create_dir_all(&svc).expect("mkdir svc");
+        std::fs::create_dir_all(&other).expect("mkdir other");
+        std::fs::write(svc.join("go.mod"), "module example.org/svc\n\ngo 1.22\n")
+            .expect("write svc/go.mod");
+        std::fs::write(
+            svc.join("app.go"),
+            "package svc\n\ntype AppDTO struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write svc/app.go");
+
+        let store = crate::store::Store::at(&store_dir);
+        let cx = Cx::new(root.clone());
+        let src = GoGin::new()
+            .inputs(["svc"])
+            .schema_packages(["../other/x.go"]);
+
+        // First load runs while `../other/x.go` does not exist yet: must NOT cache the error.
+        let first = src.load(&cx, Some(&store)).expect("first load");
+        assert!(
+            first
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "source.load.failed"),
+            "missing external file pattern must surface source.load.failed: {:?}",
+            first.diagnostics
+        );
+        assert!(
+            go_gin_cache_entries(&cx).is_empty(),
+            "escaping pattern must decline caching even when loaded_package_dirs is empty"
+        );
+
+        // Creating `../other/x.go` must immediately succeed without serving the stale error.
+        std::fs::write(
+            other.join("x.go"),
+            "package other\n\ntype LaterExternalDTO struct{ Name string `json:\"name\"` }\n",
+        )
+        .expect("create other/x.go");
+        let second = src.load(&cx, Some(&store)).expect("second load");
+        assert!(
+            second.diagnostics.is_empty(),
+            "creating external file-pattern target must succeed cleanly: {:?}",
+            second.diagnostics
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_local_cache_rejects_symlinked_cache_file_and_dir() {
+        use std::os::unix::fs::symlink;
+
+        let cx = go_module_cx("cache-local-symlink-reject");
+        let key = "9".repeat(64);
+        let outside = cx.project_root.join("outside.json");
+
+        // Prepare a valid cache payload outside `.gnr8/cache`.
+        let tmp_cx = go_module_cx("cache-local-symlink-payload");
+        save_go_gin_cache(&tmp_cx, &key, None, &ApiGraph::default());
+        let valid_bytes =
+            std::fs::read(go_gin_cache_path(&tmp_cx, &key)).expect("read valid cache payload");
+        std::fs::write(&outside, &valid_bytes).expect("write outside payload");
+
+        // Symlinked cache file must never be read as a hit and must not be written through.
+        let cache_file = go_gin_cache_path(&cx, &key);
+        std::fs::create_dir_all(cache_file.parent().expect("cache parent")).expect("mkdir cache");
+        symlink(&outside, &cache_file).expect("symlink cache file");
+        assert!(
+            load_go_gin_cache(&cx, &key, None, None).is_none(),
+            "symlinked local Go source cache file must be rejected"
+        );
+
+        // Symlinked cache directory must never be written through.
+        let _ = std::fs::remove_dir_all(cx.project_root.join(".gnr8"));
+        let outside_dir = cx.project_root.join("outside-dir");
+        std::fs::create_dir_all(&outside_dir).expect("mkdir outside-dir");
+        let sources_dir = cache_dir(&cx).join("sources");
+        std::fs::create_dir_all(&sources_dir).expect("mkdir sources");
+        symlink(&outside_dir, sources_dir.join("go-gin")).expect("symlink go-gin dir");
+        save_go_gin_cache(&cx, &key, None, &ApiGraph::default());
+        assert!(
+            !outside_dir.join(format!("{key}.json")).exists(),
+            "symlinked local Go source cache directory must never be written through"
+        );
+
+        let _ = std::fs::remove_dir_all(&cx.project_root);
+        let _ = std::fs::remove_dir_all(&tmp_cx.project_root);
     }
 }

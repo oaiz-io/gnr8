@@ -179,25 +179,24 @@ pub(crate) fn resolved_lexically(base: &Path, path: &Path) -> PathBuf {
 /// gets a distinct, stable value rather than being skipped.
 const UNREADABLE_FILE: &str = "<missing>";
 
-/// One digest over `files` and their contents, relative to `root`.
+/// One digest over `files` and per-file digests computed by `digest_file`, relative to `root`.
 ///
-/// Every file is read and hashed: content is the truth about whether an input changed, and a
-/// metadata proxy would let a restored backup or a same-length rewrite pass as unchanged. The reads
-/// are spread across the machine's cores because on a large module this is thousands of them —
-/// 4,165 files was 70ms of every run — and [`crate::parallel::map_ordered`] keeps the sequence, and
-/// therefore the digest, independent of how many cores did the reading.
+/// The reads are spread across the machine's cores because on a large module this is thousands of
+/// files, and [`crate::parallel::map_ordered`] keeps the sequence — and therefore the digest —
+/// independent of how many cores did the reading.
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] only if a reader thread stopped unexpectedly. The caller treats
 /// that as "no cache key for this run", which recomputes rather than trusting a partial answer.
-pub(crate) fn hash_files(files: &[PathBuf], root: &Path) -> Result<String, CoreError> {
+pub(crate) fn hash_files_with(
+    files: &[PathBuf],
+    root: &Path,
+    digest_file: impl Fn(&Path) -> String + Sync,
+) -> Result<String, CoreError> {
     let mut sorted = files.to_vec();
     sorted.sort();
-    let digests = crate::parallel::map_ordered(&sorted, |path| {
-        Ok(std::fs::read(path)
-            .map_or_else(|_| UNREADABLE_FILE.to_string(), |bytes| blake3_hex(&bytes)))
-    })?;
+    let digests = crate::parallel::map_ordered(&sorted, |path| Ok(digest_file(path)))?;
     let mut hasher = blake3::Hasher::new();
     for (path, digest) in sorted.iter().zip(&digests) {
         let rel = path.strip_prefix(root).unwrap_or(path);
@@ -208,6 +207,14 @@ pub(crate) fn hash_files(files: &[PathBuf], root: &Path) -> Result<String, CoreE
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
+
+/// Content digest for a single file's bytes.
+pub(crate) fn digest_file_bytes(bytes: &[u8]) -> String {
+    blake3_hex(bytes)
+}
+
+/// Sentinel digest for a file that vanished or could not be read between walk and hash.
+pub(crate) const UNREADABLE_FILE_DIGEST: &str = UNREADABLE_FILE;
 
 /// Validate every artifact path in a completed set against the filesystems gnr8 supports.
 ///

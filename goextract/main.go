@@ -5,7 +5,7 @@
 //
 // Usage:
 //
-//	goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>] [--compact]
+//	goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>] [--compact] [--include-loaded-modules] [--goroot <dir>]
 //
 // 02-01 extracts DTO struct/enum schemas + float64/free-form-map diagnostics.
 // Routes/handlers (02-02) and the Rust ApiGraph/inspect (02-03) build on this.
@@ -14,7 +14,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,11 +27,12 @@ import (
 	"github.com/gnr8/goextract/internal/load"
 	"github.com/gnr8/goextract/internal/routes"
 	"github.com/gnr8/goextract/internal/types"
+	"golang.org/x/tools/go/packages"
 )
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>] [--compact]")
+		fmt.Fprintln(os.Stderr, "usage: goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>] [--compact] [--include-loaded-modules] [--goroot <dir>]")
 		os.Exit(1)
 	}
 	targetDir := os.Args[1]
@@ -46,9 +49,11 @@ func main() {
 }
 
 type packageScopes struct {
-	routePatterns  []string
-	schemaPatterns []string
-	compact        bool
+	routePatterns        []string
+	schemaPatterns       []string
+	compact              bool
+	includeLoadedModules bool
+	goroot               string
 }
 
 func parseScopes(args []string) (packageScopes, error) {
@@ -69,6 +74,14 @@ func parseScopes(args []string) (packageScopes, error) {
 			scopes.schemaPatterns = append(scopes.schemaPatterns, args[i])
 		case "--compact":
 			scopes.compact = true
+		case "--include-loaded-modules":
+			scopes.includeLoadedModules = true
+		case "--goroot":
+			i++
+			if i >= len(args) {
+				return scopes, fmt.Errorf("--goroot requires a directory")
+			}
+			scopes.goroot = args[i]
 		default:
 			return scopes, fmt.Errorf("unknown argument %q", args[i])
 		}
@@ -139,6 +152,19 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 	routeFacts, syntheticSchemas := buildRoutes(analyzer, recognized, diags)
 	schemas = append(schemas, syntheticSchemas...)
 
+	var (
+		loadedModules      []string
+		loadedPackageDirs  []string
+		loadedPackagePaths []string
+	)
+	if scopes.includeLoadedModules {
+		loadedPackageDirs = loadedPackageDirsOf(targetDir, scopes.goroot, routeRes, schemaRes)
+		loadedPackagePaths = loadedPackagePathsOf(routeRes, schemaRes)
+		if len(routeRes.Errors) == 0 && len(schemaRes.Errors) == 0 {
+			loadedModules = loadedModulesOf(routeRes, schemaRes)
+		}
+	}
+
 	doc := facts.GoFacts{
 		Module: module,
 		// The toolchain this binary was COMPILED with, which is not necessarily the one
@@ -148,6 +174,9 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		// against the toolchain the analyzed module selects and refuses to publish facts
 		// from a helper that cannot type-check them.
 		ExtractorToolchain: runtime.Version(),
+		LoadedModules:      loadedModules,
+		LoadedPackageDirs:  loadedPackageDirs,
+		LoadedPackagePaths: loadedPackagePaths,
 		Routes:             routeFacts,
 		Schemas:            schemas,
 		Diagnostics:        diags.Items(),
@@ -161,6 +190,195 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 
 func mergeDiagnostics(dst, src *diag.Accumulator) {
 	dst.Append(src.Items())
+}
+
+func loadedModulesOf(results ...*load.Result) []string {
+	seen := map[string]bool{}
+	visited := map[*packages.Package]bool{}
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if pkg == nil || visited[pkg] {
+			return
+		}
+		visited[pkg] = true
+		if pkg.Module != nil {
+			if pkg.Module.Path != "" {
+				seen[pkg.Module.Path] = true
+			}
+			if pkg.Module.Replace != nil && pkg.Module.Replace.Path != "" {
+				seen[pkg.Module.Replace.Path] = true
+			}
+		}
+		for _, imp := range pkg.Imports {
+			visit(imp)
+		}
+	}
+	for _, res := range results {
+		if res == nil {
+			continue
+		}
+		for _, pkg := range res.Packages {
+			visit(pkg)
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for mod := range seen {
+		out = append(out, mod)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func isPathUnderDir(path, root string) bool {
+	if root == "" {
+		return false
+	}
+	cleanPath := filepath.Clean(path)
+	cleanRoot := filepath.Clean(root)
+	rel, err := filepath.Rel(cleanRoot, cleanPath)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+// loadedPackageDirsOf returns the distinct local source directories of every loaded package
+// belonging to the main module, a local filesystem replacement, the target tree itself, or a
+// non-module source package (such as `command-line-arguments` file patterns or GOPATH packages).
+// Standard-library packages under `goroot` and versioned remote module cache packages are excluded.
+func loadedPackageDirsOf(targetDir, goroot string, results ...*load.Result) []string {
+	cleanGoroot := ""
+	evalGoroot := ""
+	if goroot != "" {
+		cleanGoroot = filepath.Clean(goroot)
+		if resolved, err := filepath.EvalSymlinks(cleanGoroot); err == nil {
+			evalGoroot = filepath.Clean(resolved)
+		}
+	}
+	cleanTargetDir := ""
+	evalTargetDir := ""
+	if targetDir != "" {
+		cleanTargetDir = filepath.Clean(targetDir)
+		if abs, err := filepath.Abs(cleanTargetDir); err == nil {
+			cleanTargetDir = filepath.Clean(abs)
+		}
+		if resolved, err := filepath.EvalSymlinks(cleanTargetDir); err == nil {
+			evalTargetDir = filepath.Clean(resolved)
+		}
+	}
+	isUnderGoroot := func(clean string) bool {
+		if cleanGoroot == "" {
+			return false
+		}
+		if isPathUnderDir(clean, cleanGoroot) {
+			return true
+		}
+		if evalGoroot != "" && isPathUnderDir(clean, evalGoroot) {
+			return true
+		}
+		return false
+	}
+	seen := map[string]bool{}
+	visited := map[*packages.Package]bool{}
+	recordDir := func(dir string) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if isUnderGoroot(clean) {
+			return
+		}
+		seen[clean] = true
+	}
+	isLocalPackage := func(pkg *packages.Package) bool {
+		if pkg.Module == nil {
+			return true
+		}
+		if pkg.Module.Main {
+			return true
+		}
+		if pkg.Module.Replace != nil && pkg.Module.Replace.Version == "" {
+			return true
+		}
+		if pkg.Dir != "" && (isPathUnderDir(pkg.Dir, cleanTargetDir) ||
+			(evalTargetDir != "" && isPathUnderDir(pkg.Dir, evalTargetDir))) {
+			return true
+		}
+		return false
+	}
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if pkg == nil || visited[pkg] {
+			return
+		}
+		visited[pkg] = true
+		if isLocalPackage(pkg) {
+			recordDir(pkg.Dir)
+			for _, f := range pkg.GoFiles {
+				recordDir(filepath.Dir(f))
+			}
+			for _, f := range pkg.OtherFiles {
+				recordDir(filepath.Dir(f))
+			}
+		}
+		for _, imp := range pkg.Imports {
+			visit(imp)
+		}
+	}
+	for _, res := range results {
+		if res == nil {
+			continue
+		}
+		for _, pkg := range res.Packages {
+			visit(pkg)
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for dir := range seen {
+		out = append(out, dir)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// loadedPackagePathsOf returns every distinct Go package import path loaded across the transitive
+// import closure of the extracted packages.
+func loadedPackagePathsOf(results ...*load.Result) []string {
+	seen := map[string]bool{}
+	visited := map[*packages.Package]bool{}
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if pkg == nil || visited[pkg] {
+			return
+		}
+		visited[pkg] = true
+		if pkg.PkgPath != "" {
+			seen[pkg.PkgPath] = true
+		}
+		for impPath, imp := range pkg.Imports {
+			if impPath != "" {
+				seen[impPath] = true
+			}
+			visit(imp)
+		}
+	}
+	for _, res := range results {
+		if res == nil {
+			continue
+		}
+		for _, pkg := range res.Packages {
+			visit(pkg)
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for pkgPath := range seen {
+		out = append(out, pkgPath)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // addLoadDiagnostics turns each per-package loader error into a diagnostic, naming the

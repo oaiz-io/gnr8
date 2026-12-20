@@ -25,6 +25,9 @@ func TestParseScopesRequiresNamedFlags(t *testing.T) {
 		"--schema-package",
 		"./internal/dto/...",
 		"--compact",
+		"--include-loaded-modules",
+		"--goroot",
+		"/usr/local/go",
 	})
 	if err != nil {
 		t.Fatalf("parse named scopes: %v", err)
@@ -38,7 +41,16 @@ func TestParseScopesRequiresNamedFlags(t *testing.T) {
 	if !scopes.compact {
 		t.Fatal("expected --compact to set compact=true")
 	}
+	if !scopes.includeLoadedModules {
+		t.Fatal("expected --include-loaded-modules to set includeLoadedModules=true")
+	}
+	if scopes.goroot != "/usr/local/go" {
+		t.Fatalf("goroot: %q", scopes.goroot)
+	}
 
+	if _, err := parseScopes([]string{"--goroot"}); err == nil {
+		t.Fatal("--goroot without directory must be rejected")
+	}
 	if _, err := parseScopes([]string{"./internal/http/..."}); err == nil {
 		t.Fatal("positional package scope must be rejected")
 	}
@@ -692,5 +704,87 @@ func handle%d(c *gin.Context) {
 				t.Fatalf("expected 16 routes, got %d", len(doc.Routes))
 			}
 		})
+	}
+}
+
+func TestIsPathUnderDir(t *testing.T) {
+	root := t.TempDir()
+	child := filepath.Join(root, "sub", "pkg")
+	sibling := root + "2"
+	dotDotPrefix := filepath.Join(root, "..notparent")
+	fsRoot := string(filepath.Separator)
+	if vol := filepath.VolumeName(root); vol != "" {
+		fsRoot = vol + string(filepath.Separator)
+	}
+
+	if !isPathUnderDir(root, root) {
+		t.Fatal("expected directory to be under itself")
+	}
+	if !isPathUnderDir(child, root) {
+		t.Fatal("expected child to be under root")
+	}
+	if !isPathUnderDir(dotDotPrefix, root) {
+		t.Fatal("expected ..notparent child to be under root")
+	}
+	if isPathUnderDir(sibling, root) {
+		t.Fatal("sibling prefix must not match root")
+	}
+	if !isPathUnderDir(root, fsRoot) {
+		t.Fatalf("expected %q to be under filesystem root %q", root, fsRoot)
+	}
+	if isPathUnderDir(root, "") {
+		t.Fatal("empty root must return false")
+	}
+}
+
+func TestLoadedModulesAreOptIn(t *testing.T) {
+	dir, err := filepath.Abs("../fixtures/goalservice")
+	if err != nil {
+		t.Fatalf("fixture path: %v", err)
+	}
+	runJSON := func(scopes packageScopes) map[string]any {
+		t.Helper()
+		tmp, err := os.CreateTemp(t.TempDir(), "gnr8-loaded-mods-*.json")
+		if err != nil {
+			t.Fatalf("temp file: %v", err)
+		}
+		defer tmp.Close()
+		if err := run(dir, scopes, tmp); err != nil {
+			t.Fatalf("run(%+v): %v", scopes, err)
+		}
+		raw, err := os.ReadFile(tmp.Name())
+		if err != nil {
+			t.Fatalf("read output: %v", err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return decoded
+	}
+
+	defaultDoc := runJSON(packageScopes{})
+	if _, present := defaultDoc["loaded_modules"]; present {
+		t.Fatalf("default standalone goextract output must omit loaded_modules, got %v", defaultDoc["loaded_modules"])
+	}
+	if _, present := defaultDoc["loaded_package_dirs"]; present {
+		t.Fatalf("default standalone goextract output must omit loaded_package_dirs, got %v", defaultDoc["loaded_package_dirs"])
+	}
+	if _, present := defaultDoc["loaded_package_paths"]; present {
+		t.Fatalf("default standalone goextract output must omit loaded_package_paths, got %v", defaultDoc["loaded_package_paths"])
+	}
+
+	optInDoc := runJSON(packageScopes{includeLoadedModules: true, compact: true})
+	mods, ok := optInDoc["loaded_modules"].([]any)
+	if !ok || len(mods) == 0 {
+		t.Fatalf("expected non-empty loaded_modules when --include-loaded-modules is passed, got %#v", optInDoc["loaded_modules"])
+	}
+	dirs, ok := optInDoc["loaded_package_dirs"].([]any)
+	if !ok || len(dirs) == 0 {
+		t.Fatalf("expected non-empty loaded_package_dirs when --include-loaded-modules is passed, got %#v", optInDoc["loaded_package_dirs"])
+	}
+	pkgPaths, ok := optInDoc["loaded_package_paths"].([]any)
+	if !ok || len(pkgPaths) == 0 {
+		t.Fatalf("expected non-empty loaded_package_paths when --include-loaded-modules is passed, got %#v", optInDoc["loaded_package_paths"])
 	}
 }

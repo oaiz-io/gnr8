@@ -680,6 +680,17 @@ pub(crate) fn read_bounded_in_path(dir: &Path, name: &str, max_bytes: u64) -> Op
     read_bounded_in_dir(&handle, name, max_bytes)
 }
 
+/// Remove `name` under `root/<segments...>` without following symlinks in any directory segment.
+pub(crate) fn remove_file_under(root: &Path, segments: &[&str], name: &str) {
+    let Ok(root_dir) = Dir::open_ambient_dir(root, ambient_authority()) else {
+        return;
+    };
+    let Some(leaf_dir) = open_dir_nofollow_path(&root_dir, segments) else {
+        return;
+    };
+    let _ = leaf_dir.remove_file(name);
+}
+
 /// Atomically write `bytes` to `name` inside `dir` using a unique `create_new(true)` temporary
 /// file with `FollowSymlinks::No`, so concurrent writers never collide and readers see either a
 /// complete record or the previous one.

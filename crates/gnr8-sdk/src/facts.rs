@@ -42,6 +42,24 @@ pub struct GoFacts {
     /// `deny_unknown_fields`; an empty value means "not reported", and the comparison is skipped.
     #[serde(default)]
     pub extractor_toolchain: String,
+    /// Distinct module paths loaded across the extracted package closure, sorted.
+    ///
+    /// Populated by sidecars whose package loader resolves a module graph cleanly (with zero load
+    /// errors). Empty when not reported or when extraction encountered incomplete loads.
+    #[serde(default)]
+    pub loaded_modules: Vec<String>,
+    /// Distinct local package directories loaded across the extracted package closure, sorted.
+    ///
+    /// Populated when requested by the host so source caching can verify every loaded local
+    /// package directory was actually walked and hashed rather than skipped.
+    #[serde(default)]
+    pub loaded_package_dirs: Vec<String>,
+    /// Distinct package import paths loaded across the extracted package closure, sorted.
+    ///
+    /// Populated when requested by the host so source caching can detect when an unwalked
+    /// external directory symlink could shadow a loaded import path across overlapping modules.
+    #[serde(default)]
+    pub loaded_package_paths: Vec<String>,
     /// HTTP routes.
     pub routes: Vec<RouteFact>,
     /// Extracted named schemas (objects + enums), sorted by id by the sidecar.

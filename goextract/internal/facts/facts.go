@@ -14,6 +14,7 @@
 package facts
 
 import (
+	"bufio"
 	"encoding/json"
 	"io"
 	"sort"
@@ -32,6 +33,9 @@ import (
 type GoFacts struct {
 	Module             string           `json:"module"`
 	ExtractorToolchain string           `json:"extractor_toolchain,omitempty"`
+	LoadedModules      []string         `json:"loaded_modules,omitempty"`
+	LoadedPackageDirs  []string         `json:"loaded_package_dirs,omitempty"`
+	LoadedPackagePaths []string         `json:"loaded_package_paths,omitempty"`
 	Routes             []RouteFact      `json:"routes"`
 	Schemas            []SchemaFact     `json:"schemas"`
 	Diagnostics        []DiagnosticFact `json:"diagnostics"`
@@ -360,16 +364,23 @@ func MarshalCompact(doc GoFacts, w io.Writer) error {
 func marshalDoc(doc GoFacts, w io.Writer, indent bool) error {
 	sortDoc(&doc)
 
-	enc := json.NewEncoder(w)
+	bw := bufio.NewWriterSize(w, 256*1024)
+	enc := json.NewEncoder(bw)
 	if indent {
 		enc.SetIndent("", "  ")
 	}
 	// SetEscapeHTML(false) keeps message text (e.g. "->") readable and stable.
 	enc.SetEscapeHTML(false)
-	return enc.Encode(doc)
+	if err := enc.Encode(doc); err != nil {
+		return err
+	}
+	return bw.Flush()
 }
 
 func sortDoc(doc *GoFacts) {
+	doc.LoadedModules = sortDedupStrings(doc.LoadedModules)
+	doc.LoadedPackageDirs = sortDedupStrings(doc.LoadedPackageDirs)
+	doc.LoadedPackagePaths = sortDedupStrings(doc.LoadedPackagePaths)
 	sort.Slice(doc.Schemas, func(i, j int) bool {
 		return doc.Schemas[i].ID < doc.Schemas[j].ID
 	})
@@ -398,6 +409,20 @@ func sortDoc(doc *GoFacts) {
 	for i := range doc.Routes {
 		sortRoute(&doc.Routes[i])
 	}
+}
+
+func sortDedupStrings(items []string) []string {
+	if len(items) == 0 {
+		return items
+	}
+	sort.Strings(items)
+	dedup := items[:0]
+	for _, item := range items {
+		if len(dedup) == 0 || dedup[len(dedup)-1] != item {
+			dedup = append(dedup, item)
+		}
+	}
+	return dedup
 }
 
 // sortType recursively orders the deterministic parts of a Type body: an object's

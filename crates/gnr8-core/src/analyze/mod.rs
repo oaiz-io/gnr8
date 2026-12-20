@@ -282,6 +282,15 @@ pub(crate) fn build_graph_for_lang(
     Ok(crate::graph::ApiGraph::from_facts(facts, &target))
 }
 
+/// The graph extracted by `goextract` together with the resolved module closure when loading
+/// succeeded without package-loader errors.
+pub(crate) struct LoadedGoGraph {
+    pub(crate) graph: crate::graph::ApiGraph,
+    pub(crate) loaded_modules: Vec<String>,
+    pub(crate) loaded_package_dirs: Vec<String>,
+    pub(crate) loaded_package_paths: Vec<String>,
+}
+
 /// Build a Go graph from an already-resolved `target`, with separate route and schema scopes.
 ///
 /// The caller supplies the [`helper::ExtractorIdentity`] it keyed its cache entry on, so the
@@ -291,10 +300,27 @@ pub(crate) fn build_go_graph_with_package_scopes(
     identity: &helper::ExtractorIdentity,
     route_patterns: &[String],
     schema_patterns: &[String],
-) -> Result<crate::graph::ApiGraph, crate::CoreError> {
+) -> Result<LoadedGoGraph, crate::CoreError> {
     let facts =
         helper::run_goextract_with_identity(identity, target, route_patterns, schema_patterns)?;
-    Ok(crate::graph::ApiGraph::from_facts(facts, target))
+    let has_load_errors = facts
+        .diagnostics
+        .iter()
+        .any(|diag| diag.code == "source.load.failed");
+    let loaded_modules = if has_load_errors {
+        Vec::new()
+    } else {
+        facts.loaded_modules.clone()
+    };
+    let loaded_package_dirs = facts.loaded_package_dirs.clone();
+    let loaded_package_paths = facts.loaded_package_paths.clone();
+    let graph = crate::graph::ApiGraph::from_facts(facts, target);
+    Ok(LoadedGoGraph {
+        graph,
+        loaded_modules,
+        loaded_package_dirs,
+        loaded_package_paths,
+    })
 }
 
 #[cfg(test)]
