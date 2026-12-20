@@ -125,7 +125,7 @@ func TestEmptySlicesMarshalAsArrays(t *testing.T) {
 // fails INSIDE 01-01 rather than surfacing as a deny_unknown_fields rejection in 01-02.
 var canonicalFieldNames = []string{
 	// GoFacts
-	"module", "extractor_toolchain", "loaded_modules", "loaded_package_dirs", "loaded_goroot_rel_dirs", "loaded_gomodcache_rel_dirs", "loaded_gomodcache_meta_rel_paths", "loaded_external_deps_digest", "loaded_package_paths", "loaded_has_cgo", "loaded_has_adjusted_positions", "routes", "schemas", "diagnostics",
+	"module", "extractor_toolchain", "loaded_modules", "loaded_package_dirs", "loaded_goroot_rel_dirs", "loaded_gomodcache_rel_dirs", "loaded_gomodcache_meta_rel_paths", "loaded_gomodcache_shadow_rel_paths", "loaded_external_deps_digest", "loaded_package_paths", "loaded_has_cgo", "loaded_has_adjusted_positions", "routes", "schemas", "diagnostics",
 	// RouteFact ("description" is shared with FieldFact below; "summary" is route-only)
 	"method", "path", "handler", "operation_id", "summary", "group", "middleware", "params",
 	"request_body", "request_body_required", "request_body_content_type", "request_body_variants", "responses", "span",
@@ -225,17 +225,18 @@ func fullyPopulatedDoc() facts.GoFacts {
 	}
 
 	return facts.GoFacts{
-		Module:                       "github.com/acme/svc",
-		ExtractorToolchain:           "go1.26.2",
-		LoadedModules:                []string{"github.com/acme/svc"},
-		LoadedPackageDirs:            []string{"/tmp/svc"},
-		LoadedGorootRelDirs:          []string{"src/fmt"},
-		LoadedGomodcacheRelDirs:      []string{"example.org/dep@v1.0.0"},
-		LoadedGomodcacheMetaRelPaths: []string{"cache/download/example.org/dep/@v/v1.0.0"},
-		LoadedExternalDepsDigest:     "0000000000000000000000000000000000000000000000000000000000000000",
-		LoadedPackagePaths:           []string{"github.com/acme/svc"},
-		LoadedHasCgo:                 true,
-		LoadedHasAdjustedPositions:   true,
+		Module:                         "github.com/acme/svc",
+		ExtractorToolchain:             "go1.26.2",
+		LoadedModules:                  []string{"github.com/acme/svc"},
+		LoadedPackageDirs:              []string{"/tmp/svc"},
+		LoadedGorootRelDirs:            []string{"src/fmt"},
+		LoadedGomodcacheRelDirs:        []string{"example.org/dep@v1.0.0"},
+		LoadedGomodcacheMetaRelPaths:   []string{"cache/download/example.org/dep/@v/v1.0.0"},
+		LoadedGomodcacheShadowRelPaths: []string{"example.org/parent@v1.0.0/child"},
+		LoadedExternalDepsDigest:       "0000000000000000000000000000000000000000000000000000000000000000",
+		LoadedPackagePaths:             []string{"github.com/acme/svc"},
+		LoadedHasCgo:                   true,
+		LoadedHasAdjustedPositions:     true,
 		Routes: []facts.RouteFact{
 			{
 				Method: "PUT", Path: "/{uuid}", Handler: "updateGoal", OperationID: "updateGoal",

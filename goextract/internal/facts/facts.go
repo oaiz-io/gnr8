@@ -31,20 +31,21 @@ import (
 // by design: any sidecar may report the toolchain identity it runs under, and one that
 // does not simply omits it.
 type GoFacts struct {
-	Module                       string           `json:"module"`
-	ExtractorToolchain           string           `json:"extractor_toolchain,omitempty"`
-	LoadedModules                []string         `json:"loaded_modules,omitempty"`
-	LoadedPackageDirs            []string         `json:"loaded_package_dirs,omitempty"`
-	LoadedGorootRelDirs          []string         `json:"loaded_goroot_rel_dirs,omitempty"`
-	LoadedGomodcacheRelDirs      []string         `json:"loaded_gomodcache_rel_dirs,omitempty"`
-	LoadedGomodcacheMetaRelPaths []string         `json:"loaded_gomodcache_meta_rel_paths,omitempty"`
-	LoadedExternalDepsDigest     string           `json:"loaded_external_deps_digest,omitempty"`
-	LoadedPackagePaths           []string         `json:"loaded_package_paths,omitempty"`
-	LoadedHasCgo                 bool             `json:"loaded_has_cgo,omitempty"`
-	LoadedHasAdjustedPositions   bool             `json:"loaded_has_adjusted_positions,omitempty"`
-	Routes                       []RouteFact      `json:"routes"`
-	Schemas                      []SchemaFact     `json:"schemas"`
-	Diagnostics                  []DiagnosticFact `json:"diagnostics"`
+	Module                         string           `json:"module"`
+	ExtractorToolchain             string           `json:"extractor_toolchain,omitempty"`
+	LoadedModules                  []string         `json:"loaded_modules,omitempty"`
+	LoadedPackageDirs              []string         `json:"loaded_package_dirs,omitempty"`
+	LoadedGorootRelDirs            []string         `json:"loaded_goroot_rel_dirs,omitempty"`
+	LoadedGomodcacheRelDirs        []string         `json:"loaded_gomodcache_rel_dirs,omitempty"`
+	LoadedGomodcacheMetaRelPaths   []string         `json:"loaded_gomodcache_meta_rel_paths,omitempty"`
+	LoadedGomodcacheShadowRelPaths []string         `json:"loaded_gomodcache_shadow_rel_paths,omitempty"`
+	LoadedExternalDepsDigest       string           `json:"loaded_external_deps_digest,omitempty"`
+	LoadedPackagePaths             []string         `json:"loaded_package_paths,omitempty"`
+	LoadedHasCgo                   bool             `json:"loaded_has_cgo,omitempty"`
+	LoadedHasAdjustedPositions     bool             `json:"loaded_has_adjusted_positions,omitempty"`
+	Routes                         []RouteFact      `json:"routes"`
+	Schemas                        []SchemaFact     `json:"schemas"`
+	Diagnostics                    []DiagnosticFact `json:"diagnostics"`
 }
 
 // RouteFact describes one HTTP route, derived PURELY from source code. There is
@@ -389,6 +390,7 @@ func sortDoc(doc *GoFacts) {
 	doc.LoadedGorootRelDirs = sortDedupStrings(doc.LoadedGorootRelDirs)
 	doc.LoadedGomodcacheRelDirs = sortDedupStrings(doc.LoadedGomodcacheRelDirs)
 	doc.LoadedGomodcacheMetaRelPaths = sortDedupStrings(doc.LoadedGomodcacheMetaRelPaths)
+	doc.LoadedGomodcacheShadowRelPaths = sortDedupStrings(doc.LoadedGomodcacheShadowRelPaths)
 	doc.LoadedPackagePaths = sortDedupStrings(doc.LoadedPackagePaths)
 	sort.Slice(doc.Schemas, func(i, j int) bool {
 		return doc.Schemas[i].ID < doc.Schemas[j].ID

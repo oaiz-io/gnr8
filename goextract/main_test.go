@@ -1070,12 +1070,28 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 	}
 
 	parsed := map[string][32]byte{filepath.Clean(depFile): sha256.Sum256(depSrc)}
+	modBytes := []byte("module example.org/dep\n")
+	zipBytes := []byte("h1:test=\n")
+	integrity := &extDepsLoadIntegrity{
+		parsedFileHashes: parsed,
+		preLoadModMeta: map[string]preLoadMetaSnap{
+			"cache/download/example.org/dep/@v/v1.0.0": {
+				modSum: sha256.Sum256(modBytes),
+				zipSum: sha256.Sum256(zipBytes),
+			},
+		},
+		mustExistFiles: map[string]bool{filepath.Clean(depFile): true},
+		knownListedByDir: map[string]map[string]bool{
+			filepath.Clean(depDir): {"dep.go": true},
+		},
+	}
 	d1 := computeExternalDepsDigest(
 		goroot, []string{"src/fmt"},
 		modcache, []string{"example.org/dep@v1.0.0"},
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
-		parsed,
+		[]string{"example.org/parent@v1.0.0/child"},
+		integrity,
 	)
 	if d1 == "" {
 		t.Fatal("expected non-empty baseline digest")
@@ -1090,11 +1106,65 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		modcache, []string{"example.org/dep@v1.0.0"},
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
-		parsed,
+		[]string{"example.org/parent@v1.0.0/child"},
+		integrity,
 	); got != "" {
 		t.Fatalf("parsedFileHashes mismatch must return empty digest, got %q", got)
 	}
+
+	// Deleting a parsed dependency before digesting must return "".
+	if err := os.Remove(depFile); err != nil {
+		t.Fatal(err)
+	}
+	if got := computeExternalDepsDigest(
+		goroot, []string{"src/fmt"},
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		[]string{"fmt", "localshadow"},
+		[]string{"example.org/parent@v1.0.0/child"},
+		integrity,
+	); got != "" {
+		t.Fatalf("deleting parsed dependency must return empty digest, got %q", got)
+	}
 	if err := os.WriteFile(depFile, depSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Adding an unlisted .go file to a loaded external package dir must return "".
+	added := filepath.Join(depDir, "added.go")
+	if err := os.WriteFile(added, []byte("package dep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := computeExternalDepsDigest(
+		goroot, []string{"src/fmt"},
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		[]string{"fmt", "localshadow"},
+		[]string{"example.org/parent@v1.0.0/child"},
+		integrity,
+	); got != "" {
+		t.Fatalf("adding unlisted .go file during load must return empty digest, got %q", got)
+	}
+	if err := os.Remove(added); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mutating .mod vs preLoadModMeta must return "".
+	modFile := filepath.Join(dlDir, "v1.0.0.mod")
+	if err := os.WriteFile(modFile, []byte("module example.org/dep\ngo 1.23\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := computeExternalDepsDigest(
+		goroot, []string{"src/fmt"},
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		[]string{"fmt", "localshadow"},
+		[]string{"example.org/parent@v1.0.0/child"},
+		integrity,
+	); got != "" {
+		t.Fatalf("mutating .mod during load must return empty digest, got %q", got)
+	}
+	if err := os.WriteFile(modFile, modBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1108,7 +1178,8 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		modcache, []string{"example.org/dep@v1.0.0"},
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
-		parsed,
+		[]string{"example.org/parent@v1.0.0/child"},
+		integrity,
 	); got != "" {
 		t.Fatalf("present .partial must return empty digest, got %q", got)
 	}
@@ -1126,7 +1197,8 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		modcache, []string{"example.org/dep@v1.0.0"},
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
-		parsed,
+		[]string{"example.org/parent@v1.0.0/child"},
+		integrity,
 	)
 	if dEmpty == "" || dEmpty == d1 {
 		t.Fatalf("empty shadow dir must differ from absent shadow dir: d1=%q dEmpty=%q", d1, dEmpty)
@@ -1139,9 +1211,30 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		modcache, []string{"example.org/dep@v1.0.0"},
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
-		parsed,
+		[]string{"example.org/parent@v1.0.0/child"},
+		integrity,
 	)
 	if dFilled == "" || dFilled == dEmpty {
 		t.Fatalf("populating empty shadow dir must change digest: dEmpty=%q dFilled=%q", dEmpty, dFilled)
+	}
+
+	// Adding a competing package under an overlapping GOMODCACHE parent module must change digest.
+	parentChild := filepath.Join(modcache, "example.org", "parent@v1.0.0", "child")
+	if err := os.MkdirAll(parentChild, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parentChild, "c.go"), []byte("package child\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dOverlap := computeExternalDepsDigest(
+		goroot, []string{"src/fmt"},
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		[]string{"fmt", "localshadow"},
+		[]string{"example.org/parent@v1.0.0/child"},
+		integrity,
+	)
+	if dOverlap == "" || dOverlap == dFilled {
+		t.Fatalf("overlapping GOMODCACHE parent subpackage must change digest: dFilled=%q dOverlap=%q", dFilled, dOverlap)
 	}
 }
