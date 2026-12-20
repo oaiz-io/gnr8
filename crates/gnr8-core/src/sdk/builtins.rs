@@ -16734,4 +16734,72 @@ func (s Server) create(c *gin.Context) {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "macos")))]
+    fn go_gin_non_utf8_goenv_path_preserves_extraction_cold_and_warm() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-nonutf8-goenv-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        std::fs::create_dir_all(root.join("app")).expect("mkdir app");
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let app = root.join("app");
+        let store = crate::store::Store::at(root.join("store"));
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(app.join("app.go"), "package app\n").expect("write app.go");
+        std::fs::write(
+            app.join("preview.go"),
+            "//go:build preview\n\npackage app\n\ntype PreviewDTO struct { Flag bool `json:\"flag\"` }\n",
+        )
+        .expect("write preview.go");
+
+        let non_utf8_goenv = root.join(std::ffi::OsStr::from_bytes(b"go-\xff.env"));
+        std::fs::write(&non_utf8_goenv, b"CGO_ENABLED=0\nGOFLAGS=-tags=preview\n")
+            .expect("write non-utf8 goenv");
+
+        let _env = crate::analyze::helper::test_override_go_env(vec![
+            (
+                "GOENV".to_string(),
+                non_utf8_goenv.as_os_str().to_os_string(),
+            ),
+            ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+        ]);
+
+        let src = GoGin::new().inputs(["."]);
+        let cx = Cx::new(app);
+        let cold = src
+            .load(&cx, Some(&store))
+            .expect("cold non-utf8 GOENV load");
+        assert!(
+            cold.schemas.iter().any(|s| s.name == "PreviewDTO"),
+            "cold extraction under non-UTF-8 GOENV must include PreviewDTO: {:?}",
+            cold.schemas
+        );
+        assert_eq!(cold.diagnostics.len(), 0);
+
+        let warm = src
+            .load(&cx, Some(&store))
+            .expect("warm non-utf8 GOENV load");
+        assert_eq!(warm, cold);
+
+        // Editing the non-UTF-8 GOENV file to drop `-tags=preview` must invalidate and drop PreviewDTO.
+        std::fs::write(&non_utf8_goenv, b"CGO_ENABLED=0\n").expect("update non-utf8 goenv");
+        let after = src
+            .load(&cx, Some(&store))
+            .expect("updated non-utf8 GOENV load");
+        assert!(
+            !after.schemas.iter().any(|s| s.name == "PreviewDTO"),
+            "dropping -tags=preview from non-UTF-8 GOENV must drop PreviewDTO"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

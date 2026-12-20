@@ -237,7 +237,7 @@ impl ExtractorIdentity {
                 gomod: gomod.map(str::to_string),
                 has_uncacheable_goflags,
                 has_uncacheable_cgo_env,
-                goenv: String::new(),
+                goenv: std::ffi::OsString::new(),
                 goenv_snapshot: GoEnvSnapshot::Off,
             },
             binary: PathBuf::new(),
@@ -595,8 +595,8 @@ enum GoEnvSnapshot {
 
 const MAX_GOENV_SNAPSHOT_BYTES: u64 = 1024 * 1024;
 
-fn snapshot_goenv_file(goenv: &str, target_dir: &str) -> GoEnvSnapshot {
-    if goenv.is_empty() || goenv == "off" {
+fn snapshot_goenv_file(goenv: &std::ffi::OsStr, target_dir: &str) -> GoEnvSnapshot {
+    if goenv.is_empty() || goenv == std::ffi::OsStr::new("off") {
         return GoEnvSnapshot::Off;
     }
     let path = {
@@ -666,9 +666,10 @@ struct GoToolchain {
     /// non-default flags (such as `CGO_CFLAGS=-include ...`) while `CGO_ENABLED != "0"`.
     /// Excluded from cache identity keys (active flags decline Go source caching).
     has_uncacheable_cgo_env: bool,
-    /// The target toolchain's effective `GOENV` path (empty when `GOENV=off`). Excluded from
-    /// cache identity keys; used to pin `goextract` and revalidate against concurrent `GOENV` edits.
-    goenv: String,
+    /// The target toolchain's effective `GOENV` path (raw OS filename bytes on Unix; empty when
+    /// `GOENV=off`). Excluded from cache identity keys; used to pin `goextract` and revalidate
+    /// against concurrent `GOENV` edits.
+    goenv: std::ffi::OsString,
     /// Exact bytes of `goenv` captured at probe time (or `Off`/`Unbounded`).
     goenv_snapshot: GoEnvSnapshot,
 }
@@ -1045,12 +1046,18 @@ const fn cgo_tools_on_path_decline_cache(
 }
 
 /// Discover the effective `GOENV` path for `target_dir` before snapshotting and pinning it.
-fn probe_goenv_path(go_bin: &str, target_dir: &str) -> Result<String, CoreError> {
+///
+/// Uses `go env GOENV` (raw stdout bytes) rather than `go env -json GOENV` because Go's JSON
+/// encoder replaces invalid UTF-8 filename bytes with U+FFFD on Unix, which would misclassify an
+/// existing non-UTF-8 `GOENV` file as absent (`Off`). Returns `Ok(None)` if the path cannot be
+/// represented faithfully on the host platform so callers decline caching while retaining the
+/// effective environment.
+fn probe_goenv_path(
+    go_bin: &str,
+    target_dir: &str,
+) -> Result<Option<std::ffi::OsString>, CoreError> {
     let mut cmd = Command::new(go_bin);
-    cmd.arg("env")
-        .arg("-json")
-        .arg("GOENV")
-        .current_dir(target_dir);
+    cmd.arg("env").arg("GOENV").current_dir(target_dir);
     apply_resolved_tmpdir(&mut cmd);
     apply_test_go_env_isolation(&mut cmd);
     let output = cmd
@@ -1062,11 +1069,27 @@ fn probe_goenv_path(go_bin: &str, target_dir: &str) -> Result<String, CoreError>
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         });
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let settings = ["GOENV"];
-    let map = parse_go_env_map(&stdout, &settings)?;
-    let mut reading = extract_go_env_settings(&map, &stdout, &settings)?;
-    Ok(reading.pop().map_or_else(String::new, |(_, val)| val))
+    let mut raw = output.stdout;
+    if raw.last() == Some(&b'\n') {
+        raw.pop();
+        if cfg!(windows) && raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+    } else {
+        return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(Some(std::ffi::OsString::from_vec(raw)))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(String::from_utf8(raw)
+            .ok()
+            .filter(|s| !s.contains('\u{FFFD}'))
+            .map(std::ffi::OsString::from))
+    }
 }
 
 /// Probe all non-costly Go toolchain, build, and cgo settings in one `go env -json` invocation
@@ -1604,12 +1627,16 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         .get("GOMOD")
         .and_then(serde_json::Value::as_str)
         .map(str::to_string);
-    let goenv = env_map
-        .get("GOENV")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let has_uncacheable_goflags = goflags_declines_source_cache(value("GOFLAGS"));
+    let goenv = std::ffi::OsString::from(
+        env_map
+            .get("GOENV")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default(),
+    );
+    let has_lossy_utf8 = env_map.iter().any(|(key, val)| {
+        key != "GOENV" && val.as_str().is_some_and(|text| text.contains('\u{FFFD}'))
+    });
+    let has_uncacheable_goflags = goflags_declines_source_cache(value("GOFLAGS")) || has_lossy_utf8;
     let has_uncacheable_cgo_env =
         cgo_env_declines_source_cache(value("GOOS"), value("CGO_ENABLED"), &env_map);
     Ok(GoToolchain {
@@ -1670,10 +1697,15 @@ fn go_toolchain_with_pin(
     //    when CGO_ENABLED=0 and CGO_ENABLED=1) and any subsequent `goextract` run observe one
     //    immutable GOENV snapshot.
     let owned_pin_state = if pin.is_none() {
-        let real_goenv = probe_goenv_path(go_bin, target_dir)?;
-        let snap = snapshot_goenv_file(&real_goenv, target_dir);
-        let owned_pin = TempGoEnvPin::from_snapshot(&snap);
-        Some((real_goenv, snap, owned_pin))
+        if let Some(real_goenv) = probe_goenv_path(go_bin, target_dir)? {
+            let snap = snapshot_goenv_file(&real_goenv, target_dir);
+            let owned_pin = TempGoEnvPin::from_snapshot(&snap);
+            Some((real_goenv, snap, owned_pin))
+        } else {
+            let snap = GoEnvSnapshot::Unbounded;
+            let owned_pin = TempGoEnvPin::from_snapshot(&snap);
+            Some((std::ffi::OsString::new(), snap, owned_pin))
+        }
     } else {
         None
     };
@@ -4843,16 +4875,17 @@ mod tests {
 
             // Relative GOENV must resolve against `target_dir`, not the process working dir.
             assert_eq!(
-                super::super::snapshot_goenv_file("off", target_str),
+                super::super::snapshot_goenv_file(std::ffi::OsStr::new("off"), target_str),
                 super::super::GoEnvSnapshot::Off
             );
             assert_eq!(
-                super::super::snapshot_goenv_file("missing.env", target_str),
+                super::super::snapshot_goenv_file(std::ffi::OsStr::new("missing.env"), target_str),
                 super::super::GoEnvSnapshot::Off
             );
             let rel_env = root.join("rel.env");
             std::fs::write(&rel_env, b"GOFLAGS=-tags=first\n").expect("write rel.env");
-            let snap = super::super::snapshot_goenv_file("rel.env", target_str);
+            let snap =
+                super::super::snapshot_goenv_file(std::ffi::OsStr::new("rel.env"), target_str);
             assert_eq!(
                 snap,
                 super::super::GoEnvSnapshot::Bytes(b"GOFLAGS=-tags=first\n".to_vec())
@@ -4885,13 +4918,13 @@ mod tests {
                 super::super::goextract_identity(target_str, None).expect("identity");
             let tracked_env = root.join("tracked.env");
             std::fs::write(&tracked_env, b"# snapshot v1\n").expect("write tracked.env");
-            let tracked_str = tracked_env.to_string_lossy().into_owned();
-            let tracked_snap = super::super::snapshot_goenv_file(&tracked_str, target_str);
+            let tracked_os = tracked_env.as_os_str().to_os_string();
+            let tracked_snap = super::super::snapshot_goenv_file(&tracked_os, target_str);
             let tracked_pin = super::super::TempGoEnvPin::from_snapshot(&tracked_snap);
             identity.toolchain =
                 super::super::go_toolchain_with_pin("go", target_str, Some(&tracked_pin))
                     .expect("toolchain under tracked.env");
-            identity.toolchain.goenv = tracked_str;
+            identity.toolchain.goenv = tracked_os;
             identity.toolchain.goenv_snapshot = tracked_snap;
             drop(tracked_pin);
 
@@ -5465,6 +5498,57 @@ mod tests {
                 "CGO_ENABLED=0\nGOFLAGS=-tags=preview\n",
             );
             assert!(tc_late.has_uncacheable_cgo_env);
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        #[cfg(all(unix, not(target_os = "macos")))]
+        fn probe_goenv_path_preserves_non_utf8_bytes_on_unix() {
+            use std::os::unix::ffi::OsStrExt;
+
+            let _iso = super::super::test_isolate_ambient_cgo_env();
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-goenv-nonutf8-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&root).expect("mkdir root");
+            let root = std::fs::canonicalize(&root).expect("canonicalize root");
+            let app = root.join("app");
+            std::fs::create_dir_all(&app).expect("mkdir app");
+            std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+                .expect("write go.mod");
+
+            let non_utf8_env = root.join(std::ffi::OsStr::from_bytes(b"go-\xff.env"));
+            let body = b"CGO_ENABLED=0\nGOFLAGS=-tags=preview\n";
+            std::fs::write(&non_utf8_env, body).expect("write non-utf8 goenv");
+
+            let _ov = super::super::test_override_go_env(vec![
+                ("GOENV".to_string(), non_utf8_env.as_os_str().to_os_string()),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let app_str = app.to_str().expect("utf8 app");
+            let tc = super::super::go_toolchain("go", app_str).expect("probe non-utf8 goenv");
+            assert_eq!(
+                tc.goenv.as_os_str().as_bytes(),
+                non_utf8_env.as_os_str().as_bytes(),
+                "GOENV discovery must preserve raw non-UTF-8 bytes"
+            );
+            assert_eq!(
+                tc.goenv_snapshot,
+                super::super::GoEnvSnapshot::Bytes(body.to_vec()),
+                "non-UTF-8 GOENV file must be snapshotted faithfully rather than treated as Off"
+            );
+            assert!(
+                tc.identity
+                    .lines()
+                    .any(|line| line == "GOFLAGS=\"-tags=preview\""),
+                "pinned non-UTF-8 GOENV must propagate GOFLAGS=-tags=preview: {}",
+                tc.identity
+            );
 
             let _ = std::fs::remove_dir_all(&root);
         }
