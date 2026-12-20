@@ -157,10 +157,12 @@ Changes in this iteration:
    package reaches the extracted schemas. There is **no cache at all** when the module root sits
    above the project root, when a Go workspace (`go.work` / `GOWORK`), external `GOFLAGS`
    (`-overlay`/`-modfile`/`-toolexec`/`-C`), active `GOPACKAGESDRIVER`, concurrent `GOENV` edits,
-   or cgo/SWIG in any non-`GOROOT` loaded package (main module, local replacement, or `GOMODCACHE`
-   dependency) puts unbounded inputs in scope, when `go/packages` reports a `source.load.*`
-   failure, or when the module tree cannot be enumerated exactly (an unreadable directory, a
-   special file) — an input surface gnr8 cannot prove is one it will not key on. Every stored
+   non-default cgo/C-compiler flags (`CGO_CFLAGS`/`CGO_CPPFLAGS`/`PKG_CONFIG`/`CPATH` when
+   `CGO_ENABLED != 0`), or cgo/SWIG in any non-`GOROOT` loaded package (main module, local
+   replacement, or `GOMODCACHE` dependency) puts unbounded inputs in scope, when `go/packages`
+   reports a `source.load.*` failure, or when the module tree cannot be enumerated exactly (an
+   unreadable directory, a special file) — an input surface gnr8 cannot prove is one it will not
+   key on. Every stored
    entry also records the key it was computed under (and binds non-portable absolute provenance or
    `//line`-adjusted position graphs to its canonical checkout root, `GOROOT`, and `GOMODCACHE` in
    the project-local cache only, never sharing them via `Store`) and is discarded when that

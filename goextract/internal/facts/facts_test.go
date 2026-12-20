@@ -225,10 +225,10 @@ func fullyPopulatedDoc() facts.GoFacts {
 	}
 
 	return facts.GoFacts{
-		Module:             "github.com/acme/svc",
-		ExtractorToolchain: "go1.26.2",
-		LoadedModules:      []string{"github.com/acme/svc"},
-		LoadedPackageDirs:  []string{"/tmp/svc"},
+		Module:                     "github.com/acme/svc",
+		ExtractorToolchain:         "go1.26.2",
+		LoadedModules:              []string{"github.com/acme/svc"},
+		LoadedPackageDirs:          []string{"/tmp/svc"},
 		LoadedPackagePaths:         []string{"github.com/acme/svc"},
 		LoadedHasCgo:               true,
 		LoadedHasAdjustedPositions: true,

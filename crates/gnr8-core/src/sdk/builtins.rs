@@ -2327,7 +2327,11 @@ fn go_gin_cache_key_for_load(
         return None;
     }
     let gowork_active = !extractor.gowork().is_empty() && extractor.gowork() != "off";
-    if gowork_active || extractor.has_uncacheable_goflags() || go_packages_driver_active() {
+    if gowork_active
+        || extractor.has_uncacheable_goflags()
+        || extractor.has_uncacheable_cgo_env()
+        || go_packages_driver_active()
+    {
         return None;
     }
     let surface = surface?;

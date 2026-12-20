@@ -149,6 +149,13 @@ impl ExtractorIdentity {
         self.toolchain.has_uncacheable_goflags
     }
 
+    /// Whether the analyzed module's effective cgo / C-compiler environment (from env or `GOENV`)
+    /// configures non-default flags (such as `CGO_CFLAGS=-include ...`, `CGO_CPPFLAGS`,
+    /// `PKG_CONFIG`, or `CPATH`/`C_INCLUDE_PATH`) while `CGO_ENABLED != "0"`.
+    pub(crate) fn has_uncacheable_cgo_env(&self) -> bool {
+        self.toolchain.has_uncacheable_cgo_env
+    }
+
     /// Re-probe `go env -json` for `target_dir` under `pin` and confirm that the pinned `GOENV`
     /// state reproduces the exact toolchain reading recorded before extraction.
     fn matches_pinned_env(&self, target_dir: &str, pin: &TempGoEnvPin) -> bool {
@@ -162,6 +169,7 @@ impl ExtractorIdentity {
             && after.gomodcache == self.toolchain.gomodcache
             && after.gowork == self.toolchain.gowork
             && !after.has_uncacheable_goflags
+            && !after.has_uncacheable_cgo_env
     }
 
     /// Build an identity from literal values, without a toolchain or a compiled binary.
@@ -199,6 +207,7 @@ impl ExtractorIdentity {
                 gomodcache: String::new(),
                 gowork: gowork.to_string(),
                 has_uncacheable_goflags,
+                has_uncacheable_cgo_env: false,
                 goenv: String::new(),
                 goenv_snapshot: GoEnvSnapshot::Off,
             },
@@ -514,6 +523,7 @@ pub(crate) fn run_goextract_with_identity(
 /// their typed error — there is no second categorization path to drift from it.
 fn run_goextract_command(mut cmd: Command) -> Result<GoExtractOutput, CoreError> {
     let dir = checked_sidecar_dir("goextract", goextract_dir()?)?;
+    apply_resolved_tmpdir(&mut cmd);
     cmd.current_dir(dir);
     let output = cmd
         .output()
@@ -615,6 +625,10 @@ struct GoToolchain {
     /// remapping/override flags (`-overlay`, `-modfile`, `-toolexec`, `-C`) or malformed quoting.
     /// Excluded from cache identity keys (active flags decline Go source caching).
     has_uncacheable_goflags: bool,
+    /// Whether the target's effective cgo / C-compiler environment (from env or `GOENV`) sets
+    /// non-default flags (such as `CGO_CFLAGS=-include ...`) while `CGO_ENABLED != "0"`.
+    /// Excluded from cache identity keys (active flags decline Go source caching).
+    has_uncacheable_cgo_env: bool,
     /// The target toolchain's effective `GOENV` path (empty when `GOENV=off`). Excluded from
     /// cache identity keys; used to pin `goextract` and revalidate against concurrent `GOENV` edits.
     goenv: String,
@@ -680,6 +694,113 @@ const GO_HELPER_DOWNLOAD_ENV_SETTINGS: [&str; 13] = [
     "GOPATH",
     "GOAUTH",
 ];
+
+/// Effective cgo/pkg-config settings inspected via `go env -json` (combining process env and
+/// `GOENV`) when `CGO_ENABLED != "0"`. Non-default values can inject external headers or flags
+/// even into standard-library cgo packages (`net`, `os/user`), so they decline Go source caching.
+const GO_CGO_CACHE_GUARD_SETTINGS: [&str; 16] = [
+    "CGO_CFLAGS",
+    "CGO_CPPFLAGS",
+    "CGO_CXXFLAGS",
+    "CGO_FFLAGS",
+    "CGO_LDFLAGS",
+    "CGO_CFLAGS_ALLOW",
+    "CGO_CFLAGS_DISALLOW",
+    "CGO_CPPFLAGS_ALLOW",
+    "CGO_CPPFLAGS_DISALLOW",
+    "CGO_CXXFLAGS_ALLOW",
+    "CGO_CXXFLAGS_DISALLOW",
+    "CGO_FFLAGS_ALLOW",
+    "CGO_FFLAGS_DISALLOW",
+    "CGO_LDFLAGS_ALLOW",
+    "CGO_LDFLAGS_DISALLOW",
+    "PKG_CONFIG",
+];
+
+/// Process environment variables read directly by C compilers (GCC/Clang) that can alter header
+/// resolution during cgo preprocessing without appearing in `go env`.
+const C_COMPILER_INCLUDE_ENV_VARS: [&str; 6] = [
+    "CPATH",
+    "C_INCLUDE_PATH",
+    "CPLUS_INCLUDE_PATH",
+    "OBJC_INCLUDE_PATH",
+    "COMPILER_PATH",
+    "GCC_EXEC_PREFIX",
+];
+
+fn cgo_env_declines_source_cache(
+    cgo_enabled: &str,
+    env_map: &serde_json::Map<String, serde_json::Value>,
+) -> bool {
+    if cgo_enabled == "0" {
+        return false;
+    }
+    let get = |name: &str| -> &str {
+        env_map
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    };
+    for name in ["CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_FFLAGS", "CGO_LDFLAGS"] {
+        let val = get(name);
+        if !val.is_empty() && val != "-O2 -g" {
+            return true;
+        }
+    }
+    for name in [
+        "CGO_CPPFLAGS",
+        "CGO_CFLAGS_ALLOW",
+        "CGO_CFLAGS_DISALLOW",
+        "CGO_CPPFLAGS_ALLOW",
+        "CGO_CPPFLAGS_DISALLOW",
+        "CGO_CXXFLAGS_ALLOW",
+        "CGO_CXXFLAGS_DISALLOW",
+        "CGO_FFLAGS_ALLOW",
+        "CGO_FFLAGS_DISALLOW",
+        "CGO_LDFLAGS_ALLOW",
+        "CGO_LDFLAGS_DISALLOW",
+    ] {
+        if !get(name).is_empty() {
+            return true;
+        }
+    }
+    let pkg_config = get("PKG_CONFIG");
+    !pkg_config.is_empty() && pkg_config != "pkg-config"
+}
+
+fn ambient_c_compiler_env_declines_cache(cgo_enabled: &str) -> bool {
+    if cgo_enabled == "0" {
+        return false;
+    }
+    C_COMPILER_INCLUDE_ENV_VARS
+        .iter()
+        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+}
+
+/// Normalize relative ambient temporary directory env vars (`TMPDIR`, `GOTMPDIR`, plus Windows
+/// `TMP`/`TEMP`) to absolute paths before changing a child subprocess's working directory so Go
+/// tools never fail with `stat <rel>: no such file or directory`.
+fn apply_resolved_tmpdir(cmd: &mut Command) {
+    #[cfg(unix)]
+    const TEMP_VARS: &[&str] = &["TMPDIR", "GOTMPDIR"];
+    #[cfg(windows)]
+    const TEMP_VARS: &[&str] = &["TMP", "TEMP", "TMPDIR", "GOTMPDIR"];
+
+    for &var in TEMP_VARS {
+        let Some(raw) = std::env::var_os(var) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let path = std::path::Path::new(&raw);
+        if path.is_relative() {
+            if let Ok(resolved) = resolve_temp_dir(path) {
+                cmd.env(var, resolved);
+            }
+        }
+    }
+}
 
 /// The `GOTOOLCHAIN` policy an UNSET `GOTOOLCHAIN` means: Go's own documented default. An unset
 /// setting reads as an empty value, and the empty string is not a policy `go build` accepts, so the
@@ -997,6 +1118,7 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         .unwrap_or_default()
         .to_string();
     let has_uncacheable_goflags = goflags_declines_source_cache(value("GOFLAGS"));
+    let has_uncacheable_cgo_env = cgo_env_declines_source_cache(value("CGO_ENABLED"), &env_map);
     Ok(GoToolchain {
         version,
         selection,
@@ -1009,6 +1131,7 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         gomodcache,
         gowork,
         has_uncacheable_goflags,
+        has_uncacheable_cgo_env,
         goenv,
         goenv_snapshot: GoEnvSnapshot::Off,
     })
@@ -1037,14 +1160,20 @@ fn go_toolchain_with_pin(
         .arg("-json")
         .args(GO_ENV_SETTINGS)
         .args(GO_HELPER_DOWNLOAD_ENV_SETTINGS)
+        .args(GO_CGO_CACHE_GUARD_SETTINGS)
         .arg("GOROOT")
         .arg("GOWORK")
         .arg("GOENV")
         .current_dir(target_dir);
+    apply_resolved_tmpdir(&mut cmd);
     if let Some(pin) = pin {
         pin.apply(&mut cmd);
     }
     let mut tc = go_toolchain_with_command(cmd)?;
+    let cgo_disabled = tc.identity.lines().any(|line| line == "CGO_ENABLED=\"0\"");
+    if !cgo_disabled && ambient_c_compiler_env_declines_cache("1") {
+        tc.has_uncacheable_cgo_env = true;
+    }
     if pin.is_none() {
         tc.goenv_snapshot = snapshot_goenv_file(&tc.goenv, target_dir);
     }
@@ -1091,8 +1220,18 @@ fn apply_helper_build_env(cmd: &mut Command, toolchain: &GoToolchain) {
         cmd.env("GOARCH", &toolchain.host_arch);
     }
     for (setting, value) in &toolchain.helper_download_env {
+        if *setting == "GOTMPDIR" {
+            let p = std::path::Path::new(value);
+            if p.is_relative() {
+                if let Ok(resolved) = resolve_temp_dir(p) {
+                    cmd.env(setting, resolved);
+                    continue;
+                }
+            }
+        }
         cmd.env(setting, value);
     }
+    apply_resolved_tmpdir(cmd);
 }
 
 /// The `GOTOOLCHAIN` the `goextract` build runs under: the target module's selected version while
@@ -4292,6 +4431,91 @@ mod tests {
                 "temp GOENV pin path must be absolute even for relative TMPDIR: {abs_pin_path:?}"
             );
             let _ = std::fs::remove_file(&abs_pin_path);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn cgo_env_guard_declines_custom_flags_including_via_goenv() {
+            let base_json = r#"{
+                "GOVERSION": "go1.26.2",
+                "GOOS": "linux",
+                "GOARCH": "amd64",
+                "GOHOSTOS": "linux",
+                "GOHOSTARCH": "amd64",
+                "GOTOOLCHAIN": "auto",
+                "GOFLAGS": "",
+                "GOEXPERIMENT": "",
+                "GOFIPS140": "",
+                "GO111MODULE": "on",
+                "CGO_ENABLED": "1",
+                "GO386": "sse2",
+                "GOAMD64": "v1",
+                "GOARM": "7",
+                "GOARM64": "v8.0",
+                "GOMIPS": "hardfloat",
+                "GOMIPS64": "hardfloat",
+                "GOPPC64": "power8",
+                "GORISCV64": "rva20u64",
+                "GOWASM": "",
+                "CGO_CFLAGS": "-O2 -g",
+                "CGO_CPPFLAGS": "",
+                "CGO_CXXFLAGS": "-O2 -g",
+                "CGO_FFLAGS": "-O2 -g",
+                "CGO_LDFLAGS": "-O2 -g",
+                "PKG_CONFIG": "pkg-config"
+            }"#;
+            let defaults = go_toolchain_from_env(base_json).expect("default cgo env");
+            assert!(
+                !defaults.has_uncacheable_cgo_env,
+                "Go's default CGO_* values must allow source caching"
+            );
+
+            let with_include = base_json.replace("\"-O2 -g\"", "\"-include /tmp/ext/config.h\"");
+            let custom_cflags = go_toolchain_from_env(&with_include).expect("custom cflags");
+            assert!(
+                custom_cflags.has_uncacheable_cgo_env,
+                "custom CGO_CFLAGS=-include must decline source caching"
+            );
+
+            let with_cgo_off =
+                with_include.replace("\"CGO_ENABLED\": \"1\"", "\"CGO_ENABLED\": \"0\"");
+            let cgo_off = go_toolchain_from_env(&with_cgo_off).expect("cgo disabled");
+            assert!(
+                !cgo_off.has_uncacheable_cgo_env,
+                "CGO_ENABLED=0 does not invoke cgo even when CGO_CFLAGS is customized"
+            );
+
+            // End-to-end check: `CGO_CFLAGS=-include ...` set inside a `GOENV` file is picked up
+            // by `go_toolchain_with_pin` and marks `has_uncacheable_cgo_env = true`.
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-cgo-goenv-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&root).expect("mkdir root");
+            let root = std::fs::canonicalize(&root).expect("canonicalize root");
+            let target_str = root.to_str().expect("utf8 root");
+            std::fs::write(
+                root.join("go.mod"),
+                "module example.org/cgoguard\n\ngo 1.22\n",
+            )
+            .expect("write go.mod");
+            let pin_custom =
+                super::super::TempGoEnvPin::from_snapshot(&super::super::GoEnvSnapshot::Bytes(
+                    b"CGO_ENABLED=1\nCGO_CFLAGS=-include /tmp/header.h\n".to_vec(),
+                ));
+            if std::env::var_os("CGO_CFLAGS").is_none() && std::env::var_os("CGO_ENABLED").is_none()
+            {
+                let tc = super::super::go_toolchain_with_pin("go", target_str, Some(&pin_custom))
+                    .expect("probe toolchain with custom GOENV CGO_CFLAGS");
+                assert!(
+                    tc.has_uncacheable_cgo_env,
+                    "GOENV-supplied CGO_CFLAGS=-include must set has_uncacheable_cgo_env"
+                );
+            }
+            drop(pin_custom);
             let _ = std::fs::remove_dir_all(&root);
         }
     }

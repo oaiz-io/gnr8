@@ -243,7 +243,6 @@ func loadedModulesOf(results ...*load.Result) []string {
 	return out
 }
 
-
 func isPathUnderDir(path, root string) bool {
 	if root == "" {
 		return false
@@ -351,7 +350,6 @@ func loadedPackageDirsOf(goroot, gomodcache string, results ...*load.Result) []s
 	sort.Strings(out)
 	return out
 }
-
 
 // loadedPackagePathsOf returns every distinct Go package import path loaded across the transitive
 // import closure of the extracted packages.
@@ -538,10 +536,23 @@ func loadedHasAdjustedPositionsOf(goroot string, results ...*load.Result) bool {
 			}
 			for i := 0; i < files.Len(); i++ {
 				f := files.Index(i)
+				if f.Kind() == reflect.Pointer {
+					if f.IsNil() {
+						adjusted = true
+						return nil
+					}
+					f = f.Elem()
+				}
+				if f.Kind() != reflect.Struct {
+					adjusted = true
+					return nil
+				}
 				baseField := f.FieldByName("Base")
 				nameField := f.FieldByName("Name")
 				infosField := f.FieldByName("Infos")
-				if !baseField.IsValid() || !nameField.IsValid() || !infosField.IsValid() || infosField.Kind() != reflect.Slice {
+				if !baseField.IsValid() || !baseField.CanInt() ||
+					!nameField.IsValid() || nameField.Kind() != reflect.String ||
+					!infosField.IsValid() || infosField.Kind() != reflect.Slice {
 					adjusted = true
 					return nil
 				}
