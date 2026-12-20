@@ -1043,6 +1043,31 @@ func TestLoadedExternalRootRelDirsOfTracksGorootAndGomodcache(t *testing.T) {
 	}
 }
 
+func TestLoadedImplicitUnsafeTrackedInPathsAndGoroot(t *testing.T) {
+	goroot := filepath.Join(t.TempDir(), "goroot")
+	unsafeDir := filepath.Join(goroot, "src", "unsafe")
+	if err := os.MkdirAll(unsafeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localDir := filepath.Join(t.TempDir(), "app")
+	mainPkg := &packages.Package{
+		PkgPath: "example.org/app",
+		Dir:     localDir,
+		Module:  &packages.Module{Path: "example.org/app", Main: true, Dir: localDir},
+	}
+	res := &load.Result{Packages: []*packages.Package{mainPkg}}
+
+	gotGoroot, _, _ := loadedExternalRootRelDirsOf(goroot, "", res)
+	if len(gotGoroot) != 1 || gotGoroot[0] != "src/unsafe" {
+		t.Fatalf("goroot rel dirs = %v, want [src/unsafe]", gotGoroot)
+	}
+	gotPaths := loadedPackagePathsOf(res)
+	wantPaths := []string{"example.org/app", "unsafe"}
+	if len(gotPaths) != len(wantPaths) || gotPaths[0] != wantPaths[0] || gotPaths[1] != wantPaths[1] {
+		t.Fatalf("loadedPackagePathsOf = %v, want %v", gotPaths, wantPaths)
+	}
+}
+
 func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *testing.T) {
 	root := t.TempDir()
 	goroot := filepath.Join(root, "goroot")

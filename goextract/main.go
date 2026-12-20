@@ -1605,12 +1605,23 @@ func loadedExternalRootRelDirsOf(goroot, gomodcache string, results ...*load.Res
 			visit(imp)
 		}
 	}
+	hasAnyPkg := false
 	for _, res := range results {
 		if res == nil {
 			continue
 		}
 		for _, pkg := range res.Packages {
+			if pkg != nil {
+				hasAnyPkg = true
+			}
 			visit(pkg)
+		}
+	}
+	// `go/packages` under `NeedTypesSizes` independently loads `unsafe` from `GOROOT/src/unsafe`
+	// to determine compiler type sizes even when no user package imports `unsafe`.
+	if hasAnyPkg && cleanGoroot != "" {
+		if info, err := os.Stat(filepath.Join(cleanGoroot, "src", "unsafe")); err == nil && info.IsDir() {
+			seenGoroot["src/unsafe"] = true
 		}
 	}
 
@@ -2290,13 +2301,23 @@ func loadedPackagePathsOf(results ...*load.Result) []string {
 			visit(imp)
 		}
 	}
+	hasAnyPkg := false
 	for _, res := range results {
 		if res == nil {
 			continue
 		}
 		for _, pkg := range res.Packages {
+			if pkg != nil {
+				hasAnyPkg = true
+			}
 			visit(pkg)
 		}
+	}
+	// `go/packages` under `NeedTypesSizes` implicitly queries `unsafe` via `go list` even for
+	// zero-import packages; include it so local/remote `replace unsafe => ...` and shadowing
+	// checks always track it.
+	if hasAnyPkg {
+		seen["unsafe"] = true
 	}
 	out := make([]string, 0, len(seen))
 	for pkgPath := range seen {
