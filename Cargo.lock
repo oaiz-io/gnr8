@@ -377,6 +377,7 @@ dependencies = [
  "atomicwrites",
  "clap",
  "ctrlc",
+ "fs2",
  "gnr8-engine",
  "notify-debouncer-full",
  "serde",

@@ -35,3 +35,8 @@ ctrlc = { workspace = true } # graceful Ctrl-C → AtomicBool stop flag for the 
 
 [target.'cfg(windows)'.dependencies]
 atomicwrites = { workspace = true }
+
+[dev-dependencies]
+# OS-held file locks let concurrent integration test processes own unique per-process cache stores
+# and reap exited stores safely on every platform without relying on PID namespaces or mtimes.
+fs2 = { workspace = true }

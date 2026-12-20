@@ -496,19 +496,16 @@ fn check_distinct_from_stdio_with(
     stderr_meta: Option<&std::fs::Metadata>,
 ) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
-    if matches!(
-        dest.stream(),
-        Some(DirectStream::Stdout | DirectStream::Stderr)
-    ) {
-        return Ok(());
-    }
     let Ok(dest_meta) = std::fs::metadata(dest.path()) else {
         return Ok(());
     };
-    for (stream_name, hint, stdio_meta) in [
-        ("stdout", "/dev/stdout", stdout_meta),
-        ("stderr", "/dev/stderr", stderr_meta),
+    for (stream_name, hint, own_stream, stdio_meta) in [
+        ("stdout", "/dev/stdout", DirectStream::Stdout, stdout_meta),
+        ("stderr", "/dev/stderr", DirectStream::Stderr, stderr_meta),
     ] {
+        if dest.stream() == Some(own_stream) {
+            continue;
+        }
         if let Some(meta) = stdio_meta.filter(|m| m.file_type().is_file()) {
             if dest_meta.dev() == meta.dev() && dest_meta.ino() == meta.ino() {
                 bail!(
@@ -4178,8 +4175,9 @@ ModuleNotFoundError: No module named 'pydantic'"
                 );
                 drop(fd_file);
 
-                // Point `path` directly at `dual_path` so these assertions non-vacuously pin the
-                // `DirectStream::{Stdout,Stderr}` exemption even when `(dev, ino)` match.
+                // Point `path` directly at `dual_path` so these assertions non-vacuously pin each
+                // stream's self-exemption while rejecting cross-stream collisions (`>out 2>out`
+                // with `--markdown-output /dev/stderr` or `/dev/stdout`).
                 let explicit_stdout = super::ResolvedDestination::Direct {
                     path: dual_path.clone(),
                     stream: super::DirectStream::Stdout,
@@ -4189,9 +4187,25 @@ ModuleNotFoundError: No module named 'pydantic'"
                     "--markdown-output",
                     &explicit_stdout,
                     Some(&dual_meta),
+                    None,
+                )
+                .expect("explicit /dev/stdout must remain allowed when stderr is distinct");
+                let stdout_vs_stderr = super::check_distinct_from_stdio_with(
+                    std::path::Path::new("/dev/stdout"),
+                    "--markdown-output",
+                    &explicit_stdout,
+                    Some(&dual_meta),
                     Some(&dual_meta),
                 )
-                .expect("explicit /dev/stdout must remain allowed even under 2>&1");
+                .expect_err(
+                    "/dev/stdout must fail closed when stderr targets the same regular file",
+                );
+                assert!(
+                    stdout_vs_stderr
+                        .to_string()
+                        .contains("same regular file as stderr"),
+                    "{stdout_vs_stderr:#}"
+                );
 
                 let explicit_stderr = super::ResolvedDestination::Direct {
                     path: dual_path,
@@ -4201,10 +4215,26 @@ ModuleNotFoundError: No module named 'pydantic'"
                     std::path::Path::new("/dev/stderr"),
                     "--markdown-output",
                     &explicit_stderr,
+                    None,
+                    Some(&dual_meta),
+                )
+                .expect("explicit /dev/stderr must remain allowed when stdout is distinct");
+                let stderr_vs_stdout = super::check_distinct_from_stdio_with(
+                    std::path::Path::new("/dev/stderr"),
+                    "--markdown-output",
+                    &explicit_stderr,
                     Some(&dual_meta),
                     Some(&dual_meta),
                 )
-                .expect("explicit /dev/stderr must remain allowed even under 2>&1");
+                .expect_err(
+                    "/dev/stderr must fail closed when stdout targets the same regular file",
+                );
+                assert!(
+                    stderr_vs_stdout
+                        .to_string()
+                        .contains("same regular file as stdout"),
+                    "{stderr_vs_stdout:#}"
+                );
 
                 // Non-regular pipes (`!is_file()`) must remain allowed even with matching `(dev, ino)`.
                 let mut pipe_child = Command::new("cat")

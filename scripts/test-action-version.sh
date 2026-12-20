@@ -88,6 +88,16 @@ cargo generate-lockfile --manifest-path "$tmp/project/.gnr8/Cargo.toml" --quiet
 assert_resolves "lock" "$tmp/project" "1.2.3+build.7"
 assert_resolves "v1.2.3+build.7" "$tmp/project" "1.2.3+build.7"
 
+# Literal `-` working directory passes `--manifest-path=-/.gnr8/Cargo.toml` cleanly to cargo tree.
+mkdir -p "$tmp/-/.gnr8/src"
+cp "$tmp/project/.gnr8/Cargo.toml" "$tmp/-/.gnr8/Cargo.toml"
+cp "$tmp/project/.gnr8/Cargo.lock" "$tmp/-/.gnr8/Cargo.lock"
+cp "$tmp/project/.gnr8/src/main.rs" "$tmp/-/.gnr8/src/main.rs"
+(
+  cd "$tmp"
+  assert_resolves "lock" "-" "1.2.3+build.7"
+)
+
 mkdir -p "$tmp/other-project/.gnr8/src"
 printf '%s\n' \
   '[package]' \

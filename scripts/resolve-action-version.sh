@@ -30,7 +30,7 @@ locked_version() {
   fi
   if ! tree="$(cargo tree \
     --locked \
-    --manifest-path "$manifest" \
+    --manifest-path="$manifest" \
     --depth 1 \
     --edges normal \
     --prefix depth 2>&1)"; then

@@ -136,12 +136,12 @@ fn toolchains_available() -> bool {
 mod common;
 
 fn shared_store() -> &'static Path {
-    static STORE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    static STORE: std::sync::OnceLock<common::PerProcessStore> = std::sync::OnceLock::new();
     common::per_process_store(&STORE, "verify-e2e-store")
 }
 
-/// Run `gnr8 <args...>` in `root`, sharing through a fresh per-process store inside
-/// `CARGO_TARGET_TMPDIR` (wiped once at binary startup) so runs stay hermetic across edits while
+/// Run `gnr8 <args...>` in `root`, sharing through a unique lock-owned per-process store inside
+/// `CARGO_TARGET_TMPDIR` so runs stay hermetic across edits and concurrent test processes while
 /// reusing `gofmt`, emission, and matching cache entries within one test run.
 fn run_gnr8_status(root: &Path, args: &[&str]) -> (i32, String, String) {
     let output = Command::new(GNR8_BIN)

@@ -166,16 +166,15 @@ func main() {
 mod common;
 
 fn shared_store() -> &'static Path {
-    static STORE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    static STORE: std::sync::OnceLock<common::PerProcessStore> = std::sync::OnceLock::new();
     common::per_process_store(&STORE, "generate-e2e-store")
 }
 
 /// Run `gnr8 <args...>` with `current_dir = root`, returning (success, stdout, stderr).
 ///
-/// Every invocation shares through a fresh per-process store inside `CARGO_TARGET_TMPDIR` (wiped
-/// once when this test binary starts). That keeps runs hermetic across edits and prevents
-/// unbounded growth while reusing `gofmt`, emission, and matching worker/source entries within one
-/// test run.
+/// Every invocation shares through a unique lock-owned per-process store inside
+/// `CARGO_TARGET_TMPDIR`. That keeps runs hermetic across edits and concurrent test processes while
+/// reusing `gofmt`, emission, and matching worker/source entries within one test run.
 fn run_gnr8(root: &Path, args: &[&str]) -> (bool, String, String) {
     run_gnr8_sharing_through(root, args, shared_store())
 }

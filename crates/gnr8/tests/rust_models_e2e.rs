@@ -65,7 +65,7 @@ fn project() -> PathBuf {
 mod common;
 
 fn shared_store() -> &'static Path {
-    static STORE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    static STORE: std::sync::OnceLock<common::PerProcessStore> = std::sync::OnceLock::new();
     common::per_process_store(&STORE, "rust-models-e2e-store")
 }
 
