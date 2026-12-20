@@ -36,8 +36,9 @@ must move the minor version.
   `-p=N`/`--p=N` parallelism flags from target cache identity, compiles `goextract` as an isolated
   pure-Go host binary (`CGO_ENABLED=0`, `GO111MODULE=on`, `GOFIPS140=off`, `GOOS=GOHOSTOS`,
   `GOARCH=GOHOSTARCH`, `-mod=readonly`, `-pgo=off`, `-buildvcs=false`, `-trimpath`, `GOWORK=off`,
-  `GOENV=off`, empty `GOFLAGS`/`GOEXPERIMENT`) while forwarding download/VCS/cache settings
-  (`GOPROXY`, `GOVCS`, `GOMODCACHE`, etc.), and invokes `goextract` with `--compact`.
+  `GOENV=off`, empty `GOFLAGS`/`GOEXPERIMENT`/`GO_EXTLINK_ENABLED`/compiler-debug vars) while
+  forwarding download/VCS/cache settings (`GOPROXY`, `GOVCS`, `GOMODCACHE`, etc.), and invokes
+  `goextract` with `--compact`.
 - **Single-pass Action change reporting and CI/test cache reuse.** `scripts/run-action-changes.sh`
   renders JSON and Markdown in one `gnr8 changes --json --markdown-output` invocation when supported
   by the installed CLI; CI workflows add explicit `go.sum` cache-dependency paths and release

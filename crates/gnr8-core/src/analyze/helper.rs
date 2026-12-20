@@ -705,10 +705,12 @@ fn go_toolchain(go_bin: &str, target_dir: &str) -> Result<GoToolchain, CoreError
 }
 
 fn apply_helper_build_env(cmd: &mut Command, toolchain: &GoToolchain) {
-    // Isolate the helper build from ambient workspace, module-mode, FIPS, cgo, cross-compilation,
-    // and target feature settings: `goextract` is a pure-Go host driver tool (`CGO_ENABLED=0`,
-    // `GO111MODULE=on`, `GOFIPS140=off`, `GOOS=GOHOSTOS`, `GOARCH=GOHOSTARCH`, `GOWORK=off`,
-    // `GOENV=off`, empty `GOFLAGS`/`GOEXPERIMENT`/arch-feature vars). Pin `GOTOOLCHAIN` to the
+    // Isolate the helper build from ambient workspace, module-mode, FIPS, cgo, external-linker,
+    // compiler-debug, cross-compilation, and target feature settings: `goextract` is a pure-Go
+    // host driver tool (`CGO_ENABLED=0`, `GO111MODULE=on`, `GOFIPS140=off`, `GOOS=GOHOSTOS`,
+    // `GOARCH=GOHOSTARCH`, `GOWORK=off`, `GOENV=off`, empty `GOFLAGS`/`GOEXPERIMENT`/
+    // `GO_EXTLINK_ENABLED`/compiler-debug/arch-feature vars). Leave `GODEBUG` untouched so user
+    // TLS/network knobs remain effective during module downloads. Pin `GOTOOLCHAIN` to the
     // target's selected toolchain and forward download/VCS/cache settings read from the user's
     // effective Go env (including `go env -w`) so corporate proxies, `GOVCS`, and custom module
     // caches keep working under `GOENV=off`.
@@ -719,6 +721,11 @@ fn apply_helper_build_env(cmd: &mut Command, toolchain: &GoToolchain) {
         .env("GOFLAGS", "")
         .env("GOEXPERIMENT", "")
         .env("CGO_ENABLED", "0")
+        .env("GO_EXTLINK_ENABLED", "")
+        .env("GOCOMPILEDEBUG", "")
+        .env("GOSSAFUNC", "")
+        .env("GOSSADIR", "")
+        .env("GOCLOBBERDEADHASH", "")
         .env(
             "GOTOOLCHAIN",
             goextract_build_toolchain(&toolchain.version, &toolchain.selection),
@@ -803,7 +810,7 @@ fn extractor_is_behind_module(module_toolchain: &str, helper_toolchain: &str) ->
 /// behavior. Pure so the source/toolchain sensitivity is testable without a real toolchain.
 fn goextract_binary_cache_dir_name(source_hash: &str, toolchain: &str) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gnr8-goextract-binary-cache-v6\n");
+    hasher.update(b"gnr8-goextract-binary-cache-v7\n");
     hasher.update(source_hash.as_bytes());
     hasher.update(b"\ntoolchain\n");
     hasher.update(toolchain.as_bytes());
@@ -1505,7 +1512,7 @@ pub(crate) fn goextract_source_hash(root: &std::path::Path) -> Result<String, Co
     let mut files = Vec::new();
     collect_goextract_source_files(root, true, &mut files)?;
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gnr8-goextract-source-v2\n");
+    hasher.update(b"gnr8-goextract-source-v3\n");
     for path in files {
         let rel = path.strip_prefix(root).map_err(|source| CoreError::Io {
             message: format!(
@@ -1537,7 +1544,26 @@ fn is_goextract_compiler_input(name: &str, path: &std::path::Path) -> bool {
             .is_some_and(|ext| {
                 matches!(
                     ext,
-                    "go" | "s" | "S" | "sx" | "h" | "hh" | "hpp" | "hxx" | "syso"
+                    "go" | "s"
+                        | "S"
+                        | "sx"
+                        | "h"
+                        | "hh"
+                        | "hpp"
+                        | "hxx"
+                        | "syso"
+                        | "c"
+                        | "cc"
+                        | "cpp"
+                        | "cxx"
+                        | "m"
+                        | "mm"
+                        | "f"
+                        | "F"
+                        | "for"
+                        | "f90"
+                        | "swig"
+                        | "swigcxx"
                 )
             })
 }
@@ -2860,8 +2886,8 @@ mod tests {
 
             // Applying helper build env under GOENV=off must preserve the user's GOPROXY,
             // GOMODCACHE, GOCACHE, GONOPROXY, and GOVCS from the env file while isolating
-            // CGO_ENABLED=0, GO111MODULE=on, GOFIPS140=off, GOFLAGS/GOEXPERIMENT/GOWORK, and host
-            // OS/arch.
+            // CGO_ENABLED=0, GO111MODULE=on, GOFIPS140=off, GO_EXTLINK_ENABLED="",
+            // GOFLAGS/GOEXPERIMENT/GOWORK, and host OS/arch.
             let mut check = std::process::Command::new("go");
             check
                 .args([
@@ -2875,6 +2901,7 @@ mod tests {
                     "CGO_ENABLED",
                     "GO111MODULE",
                     "GOFIPS140",
+                    "GO_EXTLINK_ENABLED",
                     "GOFLAGS",
                     "GOEXPERIMENT",
                     "GOWORK",
@@ -2884,6 +2911,7 @@ mod tests {
                 .env("GOENV", &env_file)
                 .env("GO111MODULE", "off")
                 .env("GOFIPS140", "latest")
+                .env("GO_EXTLINK_ENABLED", "1")
                 .env("GOOS", "windows")
                 .env("GOARCH", "arm64")
                 .env_remove("GOPROXY")
@@ -2914,6 +2942,7 @@ mod tests {
             assert_eq!(parsed["CGO_ENABLED"].as_str(), Some("0"));
             assert_eq!(parsed["GO111MODULE"].as_str(), Some("on"));
             assert_eq!(parsed["GOFIPS140"].as_str(), Some("off"));
+            assert_eq!(parsed["GO_EXTLINK_ENABLED"].as_str(), Some(""));
             assert_eq!(parsed["GOFLAGS"].as_str(), Some(""));
             assert_eq!(parsed["GOEXPERIMENT"].as_str(), Some(""));
             assert_eq!(parsed["GOWORK"].as_str(), Some("off"));
@@ -2995,6 +3024,45 @@ mod tests {
                 "expected no vcs.revision with -buildvcs=false:\n{meta_stdout}"
             );
 
+            // Ambient GO_EXTLINK_ENABLED=1 and compiler debug vars must be cleared by
+            // `apply_helper_build_env`, producing a byte-identical binary without invoking CC.
+            let polluted_bin = scratch.join(if cfg!(windows) {
+                "goextract-polluted.exe"
+            } else {
+                "goextract-polluted"
+            });
+            let mut polluted_cmd = std::process::Command::new("go");
+            polluted_cmd
+                .args([
+                    "build",
+                    "-mod=readonly",
+                    "-pgo=off",
+                    "-buildvcs=false",
+                    "-trimpath",
+                    "-o",
+                ])
+                .arg(&polluted_bin)
+                .arg(".")
+                .current_dir(&root)
+                .env("CC", scratch.join("nonexistent-cc"))
+                .env("GO_EXTLINK_ENABLED", "1")
+                .env("GOCOMPILEDEBUG", "checkptr=2")
+                .env("GOSSAFUNC", "main")
+                .env("GOSSADIR", &scratch)
+                .env("GOCLOBBERDEADHASH", "0");
+            apply_helper_build_env(&mut polluted_cmd, &toolchain);
+            let polluted_out = polluted_cmd.output().expect("run polluted isolated build");
+            assert!(
+                polluted_out.status.success(),
+                "isolated build must clear GO_EXTLINK_ENABLED and compiler debug vars: {}",
+                String::from_utf8_lossy(&polluted_out.stderr)
+            );
+            assert_eq!(
+                blake3_file(&out_bin).unwrap(),
+                blake3_file(&polluted_bin).unwrap(),
+                "ambient GO_EXTLINK_ENABLED/compiler-debug vars must not alter built helper bytes"
+            );
+
             let _ = std::fs::remove_dir_all(&scratch);
         }
 
@@ -3045,11 +3113,15 @@ mod tests {
 
             let clean_hash = goextract_source_hash(&copied_root).unwrap();
 
-            // 1. Adding assembly, header, or syso compiler inputs must change `goextract_source_hash`.
+            // 1. Adding assembly, header, syso, cgo, or swig compiler inputs must change
+            //    `goextract_source_hash`.
             for (rel, content) in [
                 ("extra.s", b"// comment-only asm\n".as_slice()),
                 ("extra.h", b"/* asm header */\n".as_slice()),
                 ("extra.syso", b"synthetic-obj".as_slice()),
+                ("extra.swig", b"".as_slice()),
+                ("extra.swigcxx", b"".as_slice()),
+                ("extra.c", b"/* c file */\n".as_slice()),
             ] {
                 let extra = copied_root.join(rel);
                 std::fs::write(&extra, content).unwrap();
