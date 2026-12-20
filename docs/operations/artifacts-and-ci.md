@@ -188,6 +188,7 @@ What is shared, and nothing else:
 | Entry | Key | Why it is portable |
 |---|---|---|
 | the built `.gnr8/` worker binary | the build fingerprint above | the fingerprint covers every build input and no path |
+| compiled sidecar helper binary (`helpers/`) | helper source content hash plus isolated Go toolchain identity (`GOVERSION`, `GOOS`, `GOARCH`, `CGO_ENABLED`, `GOTOOLCHAIN`) | the helper is compiled in isolation (`GOWORK=off`, `GOENV=off`, empty `GOFLAGS`/`GOEXPERIMENT`) and verified against its sidecar `goextract.meta.json` length and BLAKE3 digest before execution |
 | a Go source analysis | the source cache key above | the key covers the module's build inputs, the extractor binary, the toolchain and the gnr8 version; the stored graph holds only project-relative paths |
 | one `gofmt` call's answers | the resolved `gofmt`'s content hash and the SET of source digests it was asked about | `gofmt` is a pure function of (binary, input bytes) and the key names both; the record is sealed with a BLAKE3 integrity digest and is a sorted map of exactly those digests, so it reproduces its own key — both are checked before it is trusted |
 | built-in target emission (`emission/`) | host binary content hash, built-in target declarations in plan order, `gofmt` content hash (when Go is emitted), and the projected graph | every keyed built-in target is a pure function of the projected graph and its own declaration (`StaticFiles` opts out); each record is sealed with a BLAKE3 integrity digest, bounded in size (256 MiB per entry), and pruned under bounded retention (16 entries / 512 MiB total) |
@@ -225,8 +226,10 @@ BLAKE3 integrity digest and capped by bounded entry size and namespace retention
 can reuse identical built-in outputs without unbounded disk growth. A store hit populates the local
 `.gnr8/cache/emission.memo`; any corrupt store entry is discarded and recomputed.
 
-The compiled `goextract` sidecar and the cargo and Go build caches were already machine-global and
-are untouched.
+The compiled `goextract` sidecar is persisted under `helpers/goextract/` inside the store (verified
+against its sidecar `goextract.meta.json` length and BLAKE3 digest before execution), falling back
+to `$TMPDIR/gnr8-goextract` when sharing is off or the store is unavailable. The cargo and Go build
+caches remain machine-global and untouched.
 
 A store hit is an entry proving it answers the same key, so it is equal to recomputing by the same
 determinism rule that makes gnr8's output byte-identical for identical input: a differing gnr8
@@ -234,7 +237,7 @@ version, `.gnr8/Cargo.lock`, toolchain, or source byte is a different key and a 
 worker binary is additionally re-hashed before it is moved into place; a mismatch deletes the entry.
 
 **Trust.** The store is one user's state on one machine, at the trust level of `~/.cargo/registry` or
-the `$TMPDIR/gnr8-goextract` directory the compiled extractor already lives in. gnr8 creates it private
+the `$TMPDIR/gnr8-goextract` directory used when sharing is off. gnr8 creates it private
 to the invoking user (`0700` on Unix) and never shares it between users, machines, or over a network.
 Content verification catches corruption; it cannot make a directory *other* users can write into safe,
 because whoever can rewrite an entry can rewrite the hash beside it. Point `GNR8_CACHE_STORE` at local
@@ -255,9 +258,10 @@ Deleting the whole directory is always safe.
 **Growth.** Built-in target emissions under `emission/` are bounded (256 MiB per entry) and pruned
 oldest-first whenever the namespace exceeds 16 entries or 512 MiB total (abandoned temporary files
 older than one hour are reclaimed during pruning). The remaining namespaces (`worker/`, `sources/`,
-`gofmt/`, and `blobs/`) are not evicted: because the store is content-addressed, they grow only with
+`gofmt/`, `helpers/`, and `blobs/`) are not evicted: because the store is content-addressed, they grow only with
 distinct inputs — one worker binary per distinct `.gnr8/` fingerprint, one graph per distinct source
-key, one `gofmt` record per distinct formatter + source set — and a checkout's `.gnr8/target`
+key, one `gofmt` record per distinct formatter + source set, one helper binary per distinct helper
+source + Go toolchain — and a checkout's `.gnr8/target`
 remains far larger than everything the store keeps for it. Delete the directory whenever it is
 bigger than it is worth; the next run recomputes and republishes. `gnr8 --json doctor` reports the
 resolved location under `runtime.cache_store` (`null` when sharing is off).

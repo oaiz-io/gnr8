@@ -420,7 +420,7 @@ impl SourceExec for GoGin {
         // cache means walking and hashing the analyzed module. Neither needs the other's answer, so
         // they are read at the same time.
         let (extractor, scope_digest) = crate::parallel::join(
-            || crate::analyze::helper::goextract_identity(&target),
+            || crate::analyze::helper::goextract_identity(&target, store),
             || Ok(go_gin_scope_digest(&resolved, cx)),
         )?;
         let cache_key = go_gin_cache_key(

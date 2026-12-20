@@ -299,11 +299,12 @@ content hash cannot cross, and point `GNR8_CACHE_STORE` at local storage only yo
 | `off`, `disabled`, `none` | do not share — each checkout uses only its own `.gnr8/cache` |
 | anything else | not a location gnr8 can resolve, so sharing is off for that run |
 
-Four provably portable, content-addressed artifacts are shared: the built worker binary, the Go
-source analysis, per-call `gofmt` answers, and built-in target emissions (sealed with BLAKE3
-integrity digests and bounded retention). The ownership manifest, the generation lock, and the
-project's working-set `.gnr8/cache/gofmt.memo` stay in `.gnr8/cache`, because they describe *this*
-checkout rather than an answer to a content-addressed question.
+Five provably portable, content-addressed artifacts are shared: the built worker binary, the
+compiled `goextract` helper binary, the Go source analysis, per-call `gofmt` answers, and built-in
+target emissions (sealed with BLAKE3 integrity digests and bounded retention). The ownership
+manifest, the generation lock, and the project's working-set `.gnr8/cache/gofmt.memo` stay in
+`.gnr8/cache`, because they describe *this* checkout rather than an answer to a content-addressed
+question.
 
 ## Supported source frontends (the honest envelope)
 gnr8 supports four source frontends across three languages. Each row states what is actually recognized
