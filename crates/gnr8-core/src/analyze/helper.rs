@@ -270,6 +270,14 @@ pub(crate) fn goextract_identity(
     target_dir: &str,
     store: Option<&Store>,
 ) -> Result<ExtractorIdentity, CoreError> {
+    reject_blocking_go_source_inputs(std::path::Path::new(target_dir), &[])?;
+    goextract_identity_after_source_check(target_dir, store)
+}
+
+pub(crate) fn goextract_identity_after_source_check(
+    target_dir: &str,
+    store: Option<&Store>,
+) -> Result<ExtractorIdentity, CoreError> {
     let toolchain = go_toolchain("go", target_dir)?;
     let helper = goextract_binary("go", &toolchain, store)?;
     Ok(ExtractorIdentity {
@@ -291,6 +299,8 @@ pub(crate) struct GoExtractOutput {
     pub(crate) loaded_package_dirs: Vec<String>,
     pub(crate) loaded_goroot_rel_dirs: Vec<String>,
     pub(crate) loaded_gomodcache_rel_dirs: Vec<String>,
+    pub(crate) loaded_gomodcache_meta_rel_paths: Vec<String>,
+    pub(crate) loaded_external_deps_digest: String,
     pub(crate) loaded_package_paths: Vec<String>,
     pub(crate) loaded_has_cgo: bool,
     pub(crate) loaded_has_adjusted_positions: bool,
@@ -316,6 +326,10 @@ struct GoExtractWire {
     #[serde(default)]
     loaded_gomodcache_rel_dirs: Vec<String>,
     #[serde(default)]
+    loaded_gomodcache_meta_rel_paths: Vec<String>,
+    #[serde(default)]
+    loaded_external_deps_digest: String,
+    #[serde(default)]
     loaded_package_paths: Vec<String>,
     #[serde(default)]
     loaded_has_cgo: bool,
@@ -340,6 +354,8 @@ impl From<GoExtractWire> for GoExtractOutput {
             loaded_package_dirs: wire.loaded_package_dirs,
             loaded_goroot_rel_dirs: wire.loaded_goroot_rel_dirs,
             loaded_gomodcache_rel_dirs: wire.loaded_gomodcache_rel_dirs,
+            loaded_gomodcache_meta_rel_paths: wire.loaded_gomodcache_meta_rel_paths,
+            loaded_external_deps_digest: wire.loaded_external_deps_digest,
             loaded_package_paths: wire.loaded_package_paths,
             loaded_has_cgo: wire.loaded_has_cgo,
             loaded_has_adjusted_positions: wire.loaded_has_adjusted_positions,
@@ -353,6 +369,7 @@ impl From<GoExtractWire> for GoExtractOutput {
 struct TempGoEnvPin {
     env_value: Option<std::ffi::OsString>,
     temp_file: Option<PathBuf>,
+    pinned_bytes: Option<Vec<u8>>,
 }
 
 impl TempGoEnvPin {
@@ -361,29 +378,37 @@ impl TempGoEnvPin {
             GoEnvSnapshot::Off => Self {
                 env_value: Some(std::ffi::OsString::from("off")),
                 temp_file: None,
+                pinned_bytes: None,
             },
             GoEnvSnapshot::Bytes(bytes) => {
                 if let Some(path) = write_private_temp_goenv(bytes) {
                     Self {
                         env_value: Some(path.as_os_str().to_os_string()),
                         temp_file: Some(path),
+                        pinned_bytes: Some(bytes.clone()),
                     }
                 } else {
                     Self {
                         env_value: None,
                         temp_file: None,
+                        pinned_bytes: None,
                     }
                 }
             }
             GoEnvSnapshot::Unbounded | GoEnvSnapshot::SpecialFile => Self {
                 env_value: None,
                 temp_file: None,
+                pinned_bytes: None,
             },
         }
     }
 
     fn is_pinned(&self) -> bool {
         self.env_value.is_some()
+    }
+
+    fn pinned_bytes(&self) -> Option<&[u8]> {
+        self.pinned_bytes.as_deref()
     }
 
     fn apply(&self, cmd: &mut Command) {
@@ -502,7 +527,13 @@ pub(crate) fn run_goextract_with_identity(
     schema_patterns: &[String],
 ) -> Result<GoExtractOutput, CoreError> {
     let goenv_pin = TempGoEnvPin::from_snapshot(&identity.toolchain.goenv_snapshot);
-    reject_blocking_go_inputs_before_spawn(target_dir, !goenv_pin.is_pinned())?;
+    reject_blocking_go_inputs_before_spawn("go", target_dir, Some(&goenv_pin))?;
+    if !route_patterns.is_empty() || !schema_patterns.is_empty() {
+        let mut all_patterns = Vec::with_capacity(route_patterns.len() + schema_patterns.len());
+        all_patterns.extend(route_patterns.iter().cloned());
+        all_patterns.extend(schema_patterns.iter().cloned());
+        reject_blocking_go_source_inputs(std::path::Path::new(target_dir), &all_patterns)?;
+    }
     let mut cmd = build_goextract_invocation(
         &identity.binary,
         target_dir,
@@ -722,26 +753,177 @@ fn reject_blocking_ancestor_manifests(start: &std::path::Path) -> Result<(), Cor
     Ok(())
 }
 
-fn reject_blocking_go_inputs_before_spawn(
-    target_dir: &str,
-    check_goenv: bool,
-) -> Result<(), CoreError> {
-    if check_goenv {
-        if let Some(candidate) = effective_goenv_candidate(target_dir) {
-            reject_blocking_special_go_file("GOENV", &candidate)?;
+fn parse_goenv_file_setting(bytes: &[u8], key: &str) -> Option<std::ffi::OsString> {
+    let key_bytes = key.as_bytes();
+    let mut found: Option<&[u8]> = None;
+    for line in bytes.split(|&b| b == b'\n') {
+        let Some(&first) = line.first() else {
+            continue;
+        };
+        if !first.is_ascii_uppercase() {
+            continue;
+        }
+        let Some(eq) = line.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        if &line[..eq] == key_bytes {
+            found = Some(&line[eq + 1..]);
         }
     }
-    if let Some(goroot) = effective_env_os("GOROOT").filter(|v| !v.is_empty()) {
-        let go_env_path = resolve_relative_to(
-            target_dir,
-            lexical_clean_path(&PathBuf::from(goroot).join("go.env")),
-        );
-        reject_blocking_special_go_file("GOROOT/go.env", &go_env_path)?;
+    let val = found?;
+    if val.is_empty() {
+        return None;
     }
-    if let Some(gowork) = effective_env_os("GOWORK").filter(|v| !v.is_empty()) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::ffi::OsString::from_vec(val.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::str::from_utf8(val).ok().map(std::ffi::OsString::from)
+    }
+}
+
+fn push_unique_path(out: &mut Vec<PathBuf>, p: PathBuf) {
+    if !out.iter().any(|existing| existing == &p) {
+        out.push(p);
+    }
+}
+
+fn implicit_goroot_candidates_from_go_bin(go_bin: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut record = |exe: &std::path::Path| {
+        for base in [Some(exe.to_path_buf()), std::fs::canonicalize(exe).ok()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(root) = base.parent().and_then(std::path::Path::parent) {
+                push_unique_path(&mut out, root.to_path_buf());
+                if let Some(grand) = root.parent() {
+                    push_unique_path(&mut out, grand.to_path_buf());
+                }
+            }
+        }
+    };
+    let bin_path = std::path::Path::new(go_bin);
+    if bin_path.components().count() == 1
+        && matches!(
+            bin_path.components().next(),
+            Some(std::path::Component::Normal(_))
+        )
+    {
+        if let Some(path_env) = effective_env_os("PATH").filter(|v| !v.is_empty()) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for dir in std::env::split_paths(&path_env) {
+                    let raw_dir = if dir.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        dir
+                    };
+                    for cand in [
+                        raw_dir.join(go_bin),
+                        lexical_clean_path(&raw_dir).join(go_bin),
+                    ] {
+                        if std::fs::metadata(&cand)
+                            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+                        {
+                            record(&cand);
+                        }
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let exe_name = if go_bin.contains('.') {
+                    go_bin.to_string()
+                } else {
+                    format!("{go_bin}.exe")
+                };
+                for dir in std::env::split_paths(&path_env) {
+                    let cand = dir.join(&exe_name);
+                    if cand.is_file() {
+                        record(&cand);
+                    }
+                }
+            }
+        }
+    } else {
+        record(bin_path);
+    }
+    out
+}
+
+fn reject_blocking_go_inputs_before_spawn(
+    go_bin: &str,
+    target_dir: &str,
+    pin: Option<&TempGoEnvPin>,
+) -> Result<(), CoreError> {
+    let goenv_bytes: Option<Vec<u8>> = if let Some(p) = pin.filter(|p| p.is_pinned()) {
+        p.pinned_bytes().map(<[u8]>::to_vec)
+    } else if let Some(candidate) = effective_goenv_candidate(target_dir) {
+        reject_blocking_special_go_file("GOENV", &candidate)?;
+        match snapshot_goenv_file(candidate.as_os_str(), target_dir) {
+            GoEnvSnapshot::Bytes(bytes) => Some(bytes),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    // Match Go's `initEnvCache()` + `findGOROOT(envCache.m["GOROOT"])`: user `GOENV`'s `GOROOT`
+    // is checked first, then `os.Getenv("GOROOT")`, then the `go` binary's implicit GOROOT.
+    // Check both explicit settings if set so neither can hide a blocking `GOROOT/go.env`.
+    let mut goroot_candidates: Vec<PathBuf> = Vec::new();
+    for explicit in [
+        goenv_bytes
+            .as_deref()
+            .and_then(|b| parse_goenv_file_setting(b, "GOROOT")),
+        effective_env_os("GOROOT").filter(|v| !v.is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        push_unique_path(
+            &mut goroot_candidates,
+            resolve_relative_to(target_dir, lexical_clean_path(&PathBuf::from(explicit))),
+        );
+    }
+    if goroot_candidates.is_empty() {
+        goroot_candidates = implicit_goroot_candidates_from_go_bin(go_bin);
+    }
+
+    let mut goroot_goworks: Vec<std::ffi::OsString> = Vec::new();
+    for root in &goroot_candidates {
+        let go_env_path = root.join("go.env");
+        reject_blocking_special_go_file("GOROOT/go.env", &go_env_path)?;
+        if let Some(bytes) = read_regular_file_nonblocking_bytes(&go_env_path) {
+            if let Some(gw) = parse_goenv_file_setting(&bytes, "GOWORK") {
+                goroot_goworks.push(gw);
+            }
+        }
+    }
+
+    let eff_gowork = effective_env_os("GOWORK")
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            goenv_bytes
+                .as_deref()
+                .and_then(|b| parse_goenv_file_setting(b, "GOWORK"))
+        });
+    if let Some(gowork) = eff_gowork {
         if gowork != std::ffi::OsStr::new("off") {
             let gowork_path = resolve_relative_to(target_dir, PathBuf::from(gowork));
             reject_blocking_special_go_file("GOWORK", &gowork_path)?;
+        }
+    } else {
+        for gowork in goroot_goworks {
+            if gowork != std::ffi::OsStr::new("off") {
+                let gowork_path = resolve_relative_to(target_dir, PathBuf::from(gowork));
+                reject_blocking_special_go_file("GOWORK", &gowork_path)?;
+            }
         }
     }
     let raw_target = std::path::Path::new(target_dir);
@@ -752,6 +934,595 @@ fn reject_blocking_go_inputs_before_spawn(
         }
     }
     Ok(())
+}
+
+fn is_go_source_input_name(name: &str) -> bool {
+    if matches!(
+        name,
+        "go.mod" | "go.sum" | "go.work" | "go.work.sum" | "modules.txt"
+    ) {
+        return true;
+    }
+    matches!(
+        name.rsplit_once('.').map(|(_, ext)| ext),
+        Some(
+            "go" | "s"
+                | "S"
+                | "sx"
+                | "c"
+                | "h"
+                | "cc"
+                | "cpp"
+                | "cxx"
+                | "hh"
+                | "hpp"
+                | "hxx"
+                | "m"
+                | "mm"
+                | "f"
+                | "F"
+                | "for"
+                | "f90"
+                | "syso"
+                | "swig"
+                | "swigcxx"
+        )
+    )
+}
+
+fn read_regular_file_nonblocking_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags, CWD};
+        use std::io::Read;
+
+        let fd = openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()?;
+        let mut file = std::fs::File::from(fd);
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::read(path).ok()
+    }
+}
+
+fn skip_go_ws_and_comments(b: &[u8], mut i: usize) -> usize {
+    loop {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+            i += 2;
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        return i;
+    }
+}
+
+fn read_go_string_lit(b: &[u8], i: usize) -> Option<(String, usize)> {
+    let quote = *b.get(i)?;
+    if quote == b'"' {
+        let mut pos = i + 1;
+        let mut out = Vec::new();
+        while pos < b.len() {
+            let c = b[pos];
+            if c == b'"' {
+                return Some((String::from_utf8(out).ok()?, pos + 1));
+            }
+            if c == b'\\' && pos + 1 < b.len() {
+                pos += 1;
+                out.push(b[pos]);
+            } else {
+                out.push(c);
+            }
+            pos += 1;
+        }
+        None
+    } else if quote == b'`' {
+        let mut pos = i + 1;
+        while pos < b.len() && b[pos] != b'`' {
+            pos += 1;
+        }
+        if pos >= b.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&b[i + 1..pos]).ok()?.to_string();
+        Some((s, pos + 1))
+    } else {
+        None
+    }
+}
+
+fn extract_go_import_paths(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = skip_go_ws_and_comments(bytes, 0);
+    // Expect `package <ident>`
+    if !bytes.get(i..).is_some_and(|s| s.starts_with(b"package")) {
+        return out;
+    }
+    i += 7;
+    i = skip_go_ws_and_comments(bytes, i);
+    while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b';' && bytes[i] != b'/'
+    {
+        i += 1;
+    }
+    loop {
+        i = skip_go_ws_and_comments(bytes, i);
+        if i < bytes.len() && bytes[i] == b';' {
+            i += 1;
+            continue;
+        }
+        if !bytes.get(i..).is_some_and(|s| {
+            s.starts_with(b"import")
+                && s.get(6).is_some_and(|c| {
+                    c.is_ascii_whitespace() || *c == b'(' || *c == b'"' || *c == b'`' || *c == b'/'
+                })
+        }) {
+            break;
+        }
+        i = skip_go_ws_and_comments(bytes, i + 6);
+        let in_group = bytes.get(i) == Some(&b'(');
+        if in_group {
+            i += 1;
+        }
+        loop {
+            i = skip_go_ws_and_comments(bytes, i);
+            if in_group && bytes.get(i) == Some(&b')') {
+                i += 1;
+                break;
+            }
+            if bytes.get(i) == Some(&b';') {
+                i += 1;
+                continue;
+            }
+            if !matches!(bytes.get(i), Some(b'"' | b'`')) {
+                // Skip optional alias identifier or `.` or `_`
+                let start = i;
+                while i < bytes.len()
+                    && !bytes[i].is_ascii_whitespace()
+                    && !matches!(bytes[i], b'"' | b'`' | b')' | b';' | b'/')
+                {
+                    i += 1;
+                }
+                if i == start {
+                    return out;
+                }
+                i = skip_go_ws_and_comments(bytes, i);
+            }
+            let Some((pkg, next)) = read_go_string_lit(bytes, i) else {
+                return out;
+            };
+            out.push(pkg);
+            i = next;
+            if !in_group {
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn parse_go_mod_local_replace_dirs(scope: &std::path::Path) -> Vec<(String, PathBuf)> {
+    let Some(bytes) = read_regular_file_nonblocking_bytes(&scope.join("go.mod")) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut in_block = false;
+    let is_dir_target = |t: &str| {
+        t == "."
+            || t == ".."
+            || t.starts_with("./")
+            || t.starts_with("../")
+            || t.starts_with('/')
+            || t.starts_with(".\\")
+            || t.starts_with("..\\")
+            || t.starts_with('\\')
+            || std::path::Path::new(t).is_absolute()
+    };
+    let unquote = |s: &str| -> String {
+        s.strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| s.strip_prefix('`').and_then(|v| v.strip_suffix('`')))
+            .unwrap_or(s)
+            .to_string()
+    };
+    for raw_line in text.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let body = if in_block {
+            if line == ")" {
+                in_block = false;
+                continue;
+            }
+            line
+        } else if let Some(rest) = line.strip_prefix("replace") {
+            let rest = rest.trim_start();
+            if rest == "(" {
+                in_block = true;
+                continue;
+            }
+            rest.strip_prefix('(')
+                .and_then(|v| v.strip_suffix(')'))
+                .map_or(rest, str::trim)
+        } else {
+            continue;
+        };
+        let Some((lhs, rhs)) = body.split_once("=>") else {
+            continue;
+        };
+        let Some(mod_tok) = lhs.split_whitespace().next() else {
+            continue;
+        };
+        let rhs_tokens: Vec<&str> = rhs.split_whitespace().collect();
+        if rhs_tokens.len() != 1 {
+            continue;
+        }
+        let target = unquote(rhs_tokens[0]);
+        if !is_dir_target(&target) {
+            continue;
+        }
+        let resolved = resolve_relative_to(&scope.to_string_lossy(), PathBuf::from(&target));
+        out.push((unquote(mod_tok), resolved));
+    }
+    out
+}
+
+fn walk_go_dir_for_blocking_inputs(
+    root: &std::path::Path,
+    collect_imports: bool,
+    follow_vendor_symlinks: bool,
+    imports_out: &mut Vec<String>,
+) -> Result<(), CoreError> {
+    let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut pending: Vec<(PathBuf, bool)> = vec![(root.to_path_buf(), false)];
+    if follow_vendor_symlinks {
+        let vendor = root.join("vendor");
+        reject_blocking_special_go_file("vendor/modules.txt", &vendor.join("modules.txt"))?;
+        if std::fs::symlink_metadata(&vendor).is_ok_and(|m| m.file_type().is_symlink())
+            && std::fs::metadata(&vendor).is_ok_and(|m| m.is_dir())
+        {
+            pending.push((vendor, true));
+        }
+    }
+    while let Some((dir, inside_vendor)) = pending.pop() {
+        let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !visited_dirs.insert(canon) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                if !matches!(name, ".git" | ".gnr8") {
+                    let is_vendor = inside_vendor || (dir == root && name == "vendor");
+                    pending.push((path, is_vendor));
+                }
+            } else if kind.is_symlink() {
+                if inside_vendor && std::fs::metadata(&path).is_ok_and(|m| m.is_dir()) {
+                    pending.push((path, true));
+                } else if is_go_source_input_name(name) {
+                    reject_blocking_special_go_file("Go source input", &path)?;
+                    if collect_imports
+                        && std::path::Path::new(name)
+                            .extension()
+                            .is_some_and(|ext| ext == "go")
+                    {
+                        if let Some(bytes) = read_regular_file_nonblocking_bytes(&path) {
+                            imports_out.extend(extract_go_import_paths(&bytes));
+                        }
+                    }
+                }
+            } else if is_go_source_input_name(name) {
+                reject_blocking_special_go_file("Go source input", &path)?;
+                if collect_imports
+                    && std::path::Path::new(name)
+                        .extension()
+                        .is_some_and(|ext| ext == "go")
+                {
+                    if let Some(bytes) = read_regular_file_nonblocking_bytes(&path) {
+                        imports_out.extend(extract_go_import_paths(&bytes));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unquote_go_manifest_token(s: &str) -> String {
+    s.strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('`').and_then(|v| v.strip_suffix('`')))
+        .unwrap_or(s)
+        .to_string()
+}
+
+fn parse_local_replace_entry(line: &str, base_str: &str) -> Option<(String, PathBuf)> {
+    let (lhs, rhs) = line.split_once("=>")?;
+    let mod_tok = lhs.split_whitespace().next()?;
+    let rhs_tokens: Vec<&str> = rhs.split_whitespace().collect();
+    let [target_tok] = rhs_tokens.as_slice() else {
+        return None;
+    };
+    let target = unquote_go_manifest_token(target_tok);
+    if target == "."
+        || target == ".."
+        || target.starts_with("./")
+        || target.starts_with("../")
+        || target.starts_with('/')
+        || target.starts_with(".\\")
+        || target.starts_with("..\\")
+        || target.starts_with('\\')
+        || std::path::Path::new(&target).is_absolute()
+    {
+        Some((
+            unquote_go_manifest_token(mod_tok),
+            resolve_relative_to(base_str, PathBuf::from(target)),
+        ))
+    } else {
+        None
+    }
+}
+
+fn strip_outer_parens(s: &str) -> &str {
+    s.strip_prefix('(')
+        .and_then(|v| v.strip_suffix(')'))
+        .map_or(s, str::trim)
+}
+
+fn parse_go_work_use_and_replace_dirs(
+    gowork_path: &std::path::Path,
+) -> (Vec<PathBuf>, Vec<(String, PathBuf)>) {
+    let Some(base_dir) = gowork_path.parent() else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(bytes) = read_regular_file_nonblocking_bytes(gowork_path) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut use_dirs = Vec::new();
+    let mut reps = Vec::new();
+    let mut in_use = false;
+    let mut in_rep = false;
+    let base_str = base_dir.to_string_lossy();
+    for raw_line in text.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_use {
+            if line == ")" {
+                in_use = false;
+            } else if let Some(tok) = line.split_whitespace().next() {
+                use_dirs.push(resolve_relative_to(
+                    &base_str,
+                    PathBuf::from(unquote_go_manifest_token(tok)),
+                ));
+            }
+        } else if in_rep {
+            if line == ")" {
+                in_rep = false;
+            } else if let Some(entry) = parse_local_replace_entry(line, &base_str) {
+                reps.push(entry);
+            }
+        } else if let Some(rest) = line.strip_prefix("use").map(str::trim_start) {
+            if rest == "(" {
+                in_use = true;
+            } else if let Some(tok) = strip_outer_parens(rest).split_whitespace().next() {
+                use_dirs.push(resolve_relative_to(
+                    &base_str,
+                    PathBuf::from(unquote_go_manifest_token(tok)),
+                ));
+            }
+        } else if let Some(rest) = line.strip_prefix("replace").map(str::trim_start) {
+            if rest == "(" {
+                in_rep = true;
+            } else if let Some(entry) =
+                parse_local_replace_entry(strip_outer_parens(rest), &base_str)
+            {
+                reps.push(entry);
+            }
+        }
+    }
+    (use_dirs, reps)
+}
+
+fn active_gowork_file(target_dir: &std::path::Path) -> Option<PathBuf> {
+    let target_str = target_dir.to_string_lossy();
+    let env_gowork = effective_env_os("GOWORK").filter(|v| !v.is_empty());
+    let chosen = env_gowork.or_else(|| {
+        effective_goenv_candidate(&target_str)
+            .and_then(|p| read_regular_file_nonblocking_bytes(&p))
+            .and_then(|b| parse_goenv_file_setting(&b, "GOWORK"))
+    });
+    if let Some(gowork) = chosen {
+        if gowork == std::ffi::OsStr::new("off") {
+            return None;
+        }
+        return Some(resolve_relative_to(&target_str, PathBuf::from(gowork)));
+    }
+    let mut cur = Some(target_dir);
+    while let Some(dir) = cur {
+        let cand = dir.join("go.work");
+        if cand.is_file() {
+            return Some(cand);
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn go_pattern_matches_module(pkg: &str, mod_path: &str) -> bool {
+    if let Some((prefix, _)) = pkg.split_once("...") {
+        let trimmed = prefix.trim_end_matches('/');
+        return trimmed.is_empty()
+            || mod_path == trimmed
+            || mod_path
+                .strip_prefix(trimmed)
+                .is_some_and(|rest| rest.starts_with('/'))
+            || trimmed
+                .strip_prefix(mod_path)
+                .is_some_and(|rest| rest.starts_with('/'));
+    }
+    pkg == mod_path
+        || pkg
+            .strip_prefix(mod_path)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn reject_blocking_local_replacements(
+    target_dir: &std::path::Path,
+    local_reps: &[(String, PathBuf)],
+    initial_imports: &[String],
+    package_patterns: &[String],
+) -> Result<(), CoreError> {
+    let mut checked_reps: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut queue: Vec<PathBuf> = Vec::new();
+    let enqueue_matching = |pkgs: &[String],
+                            checked: &mut std::collections::HashSet<PathBuf>,
+                            q: &mut Vec<PathBuf>| {
+        for (mod_path, rep_dir) in local_reps {
+            if pkgs
+                .iter()
+                .any(|p| p == "all" || go_pattern_matches_module(p, mod_path))
+            {
+                let key = std::fs::canonicalize(rep_dir).unwrap_or_else(|_| rep_dir.clone());
+                if checked.insert(key) {
+                    q.push(rep_dir.clone());
+                }
+            }
+        }
+    };
+    enqueue_matching(initial_imports, &mut checked_reps, &mut queue);
+    enqueue_matching(package_patterns, &mut checked_reps, &mut queue);
+    for pat in package_patterns {
+        if pat.starts_with("./") || pat.starts_with("../") {
+            let head = pat.split("...").next().unwrap_or(pat);
+            if let Ok(canon_pat) = std::fs::canonicalize(target_dir.join(head)) {
+                for (_, rep_dir) in local_reps {
+                    if let Ok(canon_rep) = std::fs::canonicalize(rep_dir) {
+                        if canon_pat.starts_with(&canon_rep) && checked_reps.insert(canon_rep) {
+                            queue.push(rep_dir.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while let Some(rep_dir) = queue.pop() {
+        reject_blocking_special_go_file("replacement go.mod", &rep_dir.join("go.mod"))?;
+        let mut rep_imports = Vec::new();
+        walk_go_dir_for_blocking_inputs(&rep_dir, true, true, &mut rep_imports)?;
+        enqueue_matching(&rep_imports, &mut checked_reps, &mut queue);
+    }
+    Ok(())
+}
+
+/// Reject blocking non-regular special files (such as FIFOs or devices) in ancestor `go.mod`/
+/// `go.work` manifests, the target Go module (including symlinked `vendor/modules.txt`), active
+/// `go.work` workspace members, and any local `replace` modules imported by the module or targeted
+/// by `package_patterns`, BEFORE any `go env` or `goextract` subprocess spawns.
+pub(crate) fn reject_blocking_go_source_inputs(
+    target_dir: &std::path::Path,
+    package_patterns: &[String],
+) -> Result<(), CoreError> {
+    reject_blocking_ancestor_manifests(target_dir)?;
+    if let Ok(canon) = std::fs::canonicalize(target_dir) {
+        if canon != target_dir {
+            reject_blocking_ancestor_manifests(&canon)?;
+        }
+    }
+    let mut module_root: Option<PathBuf> = None;
+    let mut cur = Some(target_dir);
+    while let Some(dir) = cur {
+        if dir.join("go.mod").is_file() {
+            module_root = Some(dir.to_path_buf());
+            break;
+        }
+        cur = dir.parent();
+    }
+    let walk_root = module_root.unwrap_or_else(|| target_dir.to_path_buf());
+    let mut local_reps = parse_go_mod_local_replace_dirs(&walk_root);
+    let mut work_use_dirs = Vec::new();
+    if let Some(gowork_path) = active_gowork_file(target_dir) {
+        reject_blocking_special_go_file("GOWORK", &gowork_path)?;
+        let (uses, work_reps) = parse_go_work_use_and_replace_dirs(&gowork_path);
+        for use_dir in uses {
+            reject_blocking_special_go_file("workspace go.mod", &use_dir.join("go.mod"))?;
+            work_use_dirs.push(use_dir);
+        }
+        local_reps.extend(work_reps);
+    }
+    let mut imports = Vec::new();
+    walk_go_dir_for_blocking_inputs(
+        &walk_root,
+        !local_reps.is_empty() || !work_use_dirs.is_empty(),
+        true,
+        &mut imports,
+    )?;
+    for use_dir in &work_use_dirs {
+        walk_go_dir_for_blocking_inputs(use_dir, !local_reps.is_empty(), true, &mut imports)?;
+    }
+    for pat in package_patterns {
+        if pat.starts_with("./") || pat.starts_with("../") {
+            let head = pat.split("...").next().unwrap_or(pat);
+            let resolved = target_dir.join(head);
+            reject_blocking_ancestor_manifests(&resolved)?;
+            if resolved.is_dir() {
+                walk_go_dir_for_blocking_inputs(
+                    &resolved,
+                    !local_reps.is_empty(),
+                    true,
+                    &mut imports,
+                )?;
+            }
+        }
+    }
+    if local_reps.is_empty() {
+        return Ok(());
+    }
+    reject_blocking_local_replacements(target_dir, &local_reps, &imports, package_patterns)
 }
 
 fn snapshot_goenv_file(goenv: &std::ffi::OsStr, target_dir: &str) -> GoEnvSnapshot {
@@ -1431,7 +2202,7 @@ fn probe_goenv_path(
     go_bin: &str,
     target_dir: &str,
 ) -> Result<Option<std::ffi::OsString>, CoreError> {
-    reject_blocking_go_inputs_before_spawn(target_dir, true)?;
+    reject_blocking_go_inputs_before_spawn(go_bin, target_dir, None)?;
     let mut cmd = Command::new(go_bin);
     cmd.args([
         "env",
@@ -1484,7 +2255,7 @@ fn probe_noncostly_toolchain(
     target_dir: &str,
     pin: Option<&TempGoEnvPin>,
 ) -> Result<GoToolchain, CoreError> {
-    reject_blocking_go_inputs_before_spawn(target_dir, pin.is_none())?;
+    reject_blocking_go_inputs_before_spawn(go_bin, target_dir, pin)?;
     let mut cmd = Command::new(go_bin);
     cmd.args(["env", "-json", "-changed=false", "-u=false", "-w=false"])
         .args(GO_ENV_SETTINGS)
@@ -2296,7 +3067,11 @@ fn dir_or_nearest_ancestor_is_dir(path: &std::path::Path, require_writable: bool
 /// - if present, it must be a writable directory and none of the 256 hex shard entries (`00`..`ff`)
 ///   may be obstructed by a non-directory, read-only directory, or dangling symlink.
 fn gocache_layout_valid(gocache: &std::path::Path) -> bool {
-    if !gocache.is_absolute() {
+    if !gocache.is_absolute()
+        || gocache
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return false;
     }
     match std::fs::metadata(gocache) {
@@ -2382,14 +3157,29 @@ fn go_cache_and_temp_env_declines_cache(tc: &GoToolchain) -> bool {
     }
     if let Some(gotmpdir) = setting("GOTMPDIR") {
         let gotmp_path = std::path::Path::new(gotmpdir);
-        if !gotmp_path.is_absolute() || !dir_exists_and_writable(gotmp_path) {
+        if !gotmp_path.is_absolute()
+            || gotmp_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !dir_exists_and_writable(gotmp_path)
+        {
             return true;
         }
-    } else if !dir_exists_and_writable(&effective_os_tmpdir_for_go()) {
-        return true;
+    } else {
+        let os_tmp = effective_os_tmpdir_for_go();
+        if os_tmp
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !dir_exists_and_writable(&os_tmp)
+        {
+            return true;
+        }
     }
     !tc.gomodcache.is_empty()
-        && !dir_or_nearest_ancestor_is_dir(std::path::Path::new(&tc.gomodcache), false)
+        && (std::path::Path::new(&tc.gomodcache)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            || !dir_or_nearest_ancestor_is_dir(std::path::Path::new(&tc.gomodcache), false))
 }
 
 fn probe_path_and_ambient_cgo_env_decline(tc: &GoToolchain) -> bool {

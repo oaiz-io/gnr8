@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"go/token"
@@ -1024,12 +1025,123 @@ func TestLoadedExternalRootRelDirsOfTracksGorootAndGomodcache(t *testing.T) {
 		Imports: map[string]*packages.Package{"fmt": fmtPkg, "example.org/dep/sub": depPkg},
 	}
 
-	gotGoroot, gotModcache := loadedExternalRootRelDirsOf(goroot, modcache, &load.Result{Packages: []*packages.Package{mainPkg}})
+	gotGoroot, gotModcache, gotMeta := loadedExternalRootRelDirsOf(goroot, modcache, &load.Result{Packages: []*packages.Package{mainPkg}})
 	if len(gotGoroot) != 1 || gotGoroot[0] != "src/fmt" {
 		t.Fatalf("goroot rel dirs = %v, want [src/fmt]", gotGoroot)
 	}
 	wantMod := []string{"example.org/dep@v1.0.0", "example.org/dep@v1.0.0/sub"}
 	if len(gotModcache) != len(wantMod) || gotModcache[0] != wantMod[0] || gotModcache[1] != wantMod[1] {
 		t.Fatalf("gomodcache rel dirs = %v, want %v", gotModcache, wantMod)
+	}
+	wantMeta := []string{"cache/download/example.org/dep/@v/v1.0.0"}
+	if len(gotMeta) != 1 || gotMeta[0] != wantMeta[0] {
+		t.Fatalf("gomodcache meta = %v, want %v", gotMeta, wantMeta)
+	}
+	if got := escapeGoModCacheString("github.com/Azure/SDK"); got != "github.com/!azure/!s!d!k" {
+		t.Fatalf("escapeGoModCacheString = %q", got)
+	}
+}
+
+func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *testing.T) {
+	root := t.TempDir()
+	goroot := filepath.Join(root, "goroot")
+	modcache := filepath.Join(root, "modcache")
+	fmtDir := filepath.Join(goroot, "src", "fmt")
+	depDir := filepath.Join(modcache, "example.org", "dep@v1.0.0")
+	dlDir := filepath.Join(modcache, "cache", "download", "example.org", "dep", "@v")
+	for _, d := range []string{fmtDir, depDir, dlDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	depSrc := []byte("package dep\n\ntype V string\n")
+	if err := os.WriteFile(filepath.Join(fmtDir, "print.go"), []byte("package fmt\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	depFile := filepath.Join(depDir, "dep.go")
+	if err := os.WriteFile(depFile, depSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dlDir, "v1.0.0.mod"), []byte("module example.org/dep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dlDir, "v1.0.0.ziphash"), []byte("h1:test=\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	parsed := map[string][32]byte{filepath.Clean(depFile): sha256.Sum256(depSrc)}
+	d1 := computeExternalDepsDigest(
+		goroot, []string{"src/fmt"},
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		[]string{"fmt", "localshadow"},
+		parsed,
+	)
+	if d1 == "" {
+		t.Fatal("expected non-empty baseline digest")
+	}
+
+	// Mutating dep.go after ParseFile must return "" because parsedFileHashes disagrees.
+	if err := os.WriteFile(depFile, []byte("package dep\n\ntype V bool\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := computeExternalDepsDigest(
+		goroot, []string{"src/fmt"},
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		[]string{"fmt", "localshadow"},
+		parsed,
+	); got != "" {
+		t.Fatalf("parsedFileHashes mismatch must return empty digest, got %q", got)
+	}
+	if err := os.WriteFile(depFile, depSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Present .partial file must invalidate digest.
+	partial := filepath.Join(dlDir, "v1.0.0.partial")
+	if err := os.WriteFile(partial, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := computeExternalDepsDigest(
+		goroot, []string{"src/fmt"},
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		[]string{"fmt", "localshadow"},
+		parsed,
+	); got != "" {
+		t.Fatalf("present .partial must return empty digest, got %q", got)
+	}
+	if err := os.Remove(partial); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-existing empty GOROOT/src/localshadow dir vs non-empty must produce distinct digests.
+	shadowDir := filepath.Join(goroot, "src", "localshadow")
+	if err := os.MkdirAll(shadowDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dEmpty := computeExternalDepsDigest(
+		goroot, []string{"src/fmt"},
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		[]string{"fmt", "localshadow"},
+		parsed,
+	)
+	if dEmpty == "" || dEmpty == d1 {
+		t.Fatalf("empty shadow dir must differ from absent shadow dir: d1=%q dEmpty=%q", d1, dEmpty)
+	}
+	if err := os.WriteFile(filepath.Join(shadowDir, "s.go"), []byte("package localshadow\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dFilled := computeExternalDepsDigest(
+		goroot, []string{"src/fmt"},
+		modcache, []string{"example.org/dep@v1.0.0"},
+		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
+		[]string{"fmt", "localshadow"},
+		parsed,
+	)
+	if dFilled == "" || dFilled == dEmpty {
+		t.Fatalf("populating empty shadow dir must change digest: dEmpty=%q dFilled=%q", dEmpty, dFilled)
 	}
 }

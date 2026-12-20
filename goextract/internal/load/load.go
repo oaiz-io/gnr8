@@ -8,9 +8,12 @@
 package load
 
 import (
+	"crypto/sha256"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"path/filepath"
+	"sync"
 
 	"golang.org/x/tools/go/packages"
 )
@@ -75,9 +78,11 @@ func ErrorKind(kind packages.ErrorKind) string {
 // Result bundles the loaded packages, the shared FileSet for span resolution, and
 // any per-package errors collected during loading.
 type Result struct {
-	Packages []*packages.Package
-	Fset     *token.FileSet
-	Errors   []LoadError
+	Packages            []*packages.Package
+	Fset                *token.FileSet
+	Errors              []LoadError
+	ParsedFileHashes    map[string][32]byte
+	ParsedFileHashError bool
 }
 
 // Load type-checks the module rooted at targetDir in full-type mode and returns
@@ -92,7 +97,26 @@ type Result struct {
 // is not a module); per-package type/parse errors are returned in Result.Errors
 // for the caller to diagnose without aborting (GO-06).
 func Load(targetDir string, patterns ...string) (*Result, error) {
+	return loadInternal(targetDir, false, patterns...)
+}
+
+// LoadWithHashes behaves like Load, and additionally records the SHA-256 digest of the exact raw
+// source bytes passed to go/parser for every parsed Go file so callers can verify that external
+// dependencies did not change between parsing and post-load hashing.
+func LoadWithHashes(targetDir string, patterns ...string) (*Result, error) {
+	return loadInternal(targetDir, true, patterns...)
+}
+
+func loadInternal(targetDir string, recordHashes bool, patterns ...string) (*Result, error) {
 	fset := token.NewFileSet()
+	var (
+		hashMu       sync.Mutex
+		parsedHash   map[string][32]byte
+		hashConflict bool
+	)
+	if recordHashes {
+		parsedHash = make(map[string][32]byte)
+	}
 	cfg := &packages.Config{
 		Dir:   targetDir,
 		Mode:  loadMode,
@@ -102,6 +126,25 @@ func Load(targetDir string, patterns ...string) (*Result, error) {
 		// AST-level object resolution avoids building ast.File.Scope/Ident.Obj
 		// tables that neither go/types nor goextract reads.
 		ParseFile: func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
+			if recordHashes {
+				sum := sha256.Sum256(src)
+				clean := filepath.Clean(filename)
+				eval, evalErr := filepath.EvalSymlinks(clean)
+				hashMu.Lock()
+				if prev, ok := parsedHash[clean]; ok && prev != sum {
+					hashConflict = true
+				} else {
+					parsedHash[clean] = sum
+				}
+				if evalErr == nil && eval != "" && eval != clean {
+					if prev, ok := parsedHash[eval]; ok && prev != sum {
+						hashConflict = true
+					} else {
+						parsedHash[eval] = sum
+					}
+				}
+				hashMu.Unlock()
+			}
 			return parser.ParseFile(
 				fset,
 				filename,
@@ -131,5 +174,11 @@ func Load(targetDir string, patterns ...string) (*Result, error) {
 		}
 	})
 
-	return &Result{Packages: pkgs, Fset: fset, Errors: loadErrs}, nil
+	return &Result{
+		Packages:            pkgs,
+		Fset:                fset,
+		Errors:              loadErrs,
+		ParsedFileHashes:    parsedHash,
+		ParsedFileHashError: hashConflict,
+	}, nil
 }
