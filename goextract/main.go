@@ -140,23 +140,30 @@ func parseScopes(args []string) (packageScopes, error) {
 	return scopes, nil
 }
 
-func mergeParsedFileHashes(results ...*load.Result) (map[string][32]byte, bool) {
+func mergeParsedFileHashes(results ...*load.Result) (map[string][32]byte, map[string][32]byte, bool) {
 	merged := make(map[string][32]byte)
+	mergedRaw := make(map[string][32]byte)
 	for _, res := range results {
 		if res == nil {
 			continue
 		}
 		if res.ParsedFileHashError {
-			return nil, false
+			return nil, nil, false
 		}
 		for k, v := range res.ParsedFileHashes {
 			if prev, ok := merged[k]; ok && prev != v {
-				return nil, false
+				return nil, nil, false
 			}
 			merged[k] = v
 		}
+		for k, v := range res.ParsedRawFileHashes {
+			if prev, ok := mergedRaw[k]; ok && prev != v {
+				return nil, nil, false
+			}
+			mergedRaw[k] = v
+		}
 	}
-	return merged, true
+	return merged, mergedRaw, true
 }
 
 type metaFileKind uint8
@@ -505,25 +512,11 @@ func inspectMetaFile(path string, preLoadTime time.Time) metaFileState {
 	return metaFileState{kind: metaFileRegular, sum: sha256.Sum256(b)}
 }
 
-func effectiveGoWorkFlag(scopes packageScopes) string {
-	if scopes.gowork != "" {
-		return scopes.gowork
-	}
-	return os.Getenv("GOWORK")
-}
-
-func effectiveGoFlagsStr(scopes packageScopes) string {
-	if scopes.goflags != "" {
-		return scopes.goflags
-	}
-	return os.Getenv("GOFLAGS")
-}
-
 func findGoWorkPath(targetDir, gwFlag string) string {
-	if gwFlag == "off" {
+	if gwFlag == "" || gwFlag == "off" {
 		return ""
 	}
-	if gwFlag != "" && gwFlag != "auto" {
+	if gwFlag != "auto" {
 		if filepath.IsAbs(gwFlag) {
 			return filepath.Clean(gwFlag)
 		}
@@ -681,8 +674,8 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 		preLoadModMeta:     make(map[string]preLoadMetaSnap),
 		preLoadUnpackedMod: make(map[string]metaFileState),
 	}
-	goflags := effectiveGoFlagsStr(scopes)
-	goWorkPath := findGoWorkPath(targetDir, effectiveGoWorkFlag(scopes))
+	goflags := scopes.goflags
+	goWorkPath := findGoWorkPath(targetDir, scopes.gowork)
 
 	var modRootDir string
 	if dir, err := filepath.Abs(targetDir); err == nil {
@@ -1177,6 +1170,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		loadedGomodcacheMetaRelPaths   []string
 		loadedGomodcacheShadowRelPaths []string
 		loadedExternalDepsDigest       string
+		loadedParsedLocalFiles         []facts.ParsedFileDigest
 		loadedPackagePaths             []string
 		loadedHasCgo                   bool
 		loadedHasEmbed                 bool
@@ -1233,9 +1227,23 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 	schemas = append(schemas, syntheticSchemas...)
 
 	if scopes.includeLoadedModules {
-		loadedPackageDirs = loadedPackageDirsOf(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
-		loadedGorootRelDirs, loadedGomodcacheRelDirs, loadedGomodcacheMetaRelPaths = loadedExternalRootRelDirsOf(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
-		loadedPackagePaths = loadedPackagePathsOf(routeRes, schemaRes)
+		closureResults := []*load.Result{routeRes}
+		if schemaRes != routeRes {
+			closureResults = append(closureResults, schemaRes)
+		}
+		implicitRuntimeOK := true
+		if len(routeRes.Errors) == 0 && len(schemaRes.Errors) == 0 && needsImplicitRuntimeClosure(closureResults...) {
+			rtRes, rtErr := load.LoadMetadata(targetDir, "runtime")
+			if rtErr != nil || rtRes == nil || len(rtRes.Errors) > 0 {
+				implicitRuntimeOK = false
+			} else {
+				closureResults = append(closureResults, rtRes)
+			}
+		}
+
+		loadedPackageDirs = loadedPackageDirsOf(scopes.goroot, scopes.gomodcache, closureResults...)
+		loadedGorootRelDirs, loadedGomodcacheRelDirs, loadedGomodcacheMetaRelPaths = loadedExternalRootRelDirsOf(scopes.goroot, scopes.gomodcache, closureResults...)
+		loadedPackagePaths = loadedPackagePathsOf(closureResults...)
 		effectiveVendor := preGraph.vendorMode && len(loadedGomodcacheRelDirs) == 0 && len(loadedGomodcacheMetaRelPaths) == 0
 		if !effectiveVendor {
 			loadedGomodcacheRelDirs, loadedGomodcacheMetaRelPaths, loadedGomodcacheShadowRelPaths = mergeGraphRemoteModules(
@@ -1246,19 +1254,26 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 				loadedGomodcacheMetaRelPaths,
 			)
 		}
-		loadedHasCgo = loadedHasCgoOf(scopes.goroot, routeRes, schemaRes)
-		loadedHasEmbed = loadedHasEmbedOf(routeRes, schemaRes)
+		loadedHasCgo = loadedHasCgoOf(scopes.goroot, closureResults...)
+		loadedHasEmbed = loadedHasEmbedOf(closureResults...)
 		loadedHasAdjustedPositions = loadedHasAdjustedPositionsOf(scopes.goroot, routeRes, schemaRes)
-		if len(routeRes.Errors) == 0 && len(schemaRes.Errors) == 0 {
-			loadedModules = loadedModulesOf(routeRes, schemaRes)
+		if len(routeRes.Errors) == 0 && len(schemaRes.Errors) == 0 && implicitRuntimeOK {
+			loadedModules = loadedModulesOf(closureResults...)
 		}
-		parsedHashes, parsedHashesOK := mergeParsedFileHashes(routeRes, schemaRes)
-		if parsedHashesOK && !loadedHasEmbed && !hasUncacheableRemoteWildcard(scopes, preGraph) {
-			mustExist, knownByDir := collectListedExternalFiles(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
-			resultsList := []*load.Result{routeRes}
-			if schemaRes != routeRes {
-				resultsList = append(resultsList, schemaRes)
-			}
+		parsedHashes, parsedRawHashes, parsedHashesOK := mergeParsedFileHashes(routeRes, schemaRes)
+		var localFilesOK bool
+		if parsedHashesOK && implicitRuntimeOK && !loadedHasEmbed && !loadedHasCgo {
+			loadedParsedLocalFiles, localFilesOK = collectVerifiedLocalFiles(
+				scopes.goroot,
+				scopes.gomodcache,
+				parsedHashes,
+				parsedRawHashes,
+				scopes,
+				closureResults...,
+			)
+		}
+		if parsedHashesOK && implicitRuntimeOK && localFilesOK && !loadedHasEmbed && !hasUncacheableRemoteWildcard(scopes, preGraph) {
+			mustExist, knownByDir := collectListedExternalFiles(scopes.goroot, scopes.gomodcache, closureResults...)
 			integrity = &extDepsLoadIntegrity{
 				preLoadTime:        preLoadTime,
 				parsedFileHashes:   parsedHashes,
@@ -1267,7 +1282,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 				mustExistFiles:     mustExist,
 				knownListedByDir:   knownByDir,
 				scopes:             scopes,
-				results:            resultsList,
+				results:            closureResults,
 			}
 			extDigestBefore = computeExternalDepsDigest(
 				scopes.goroot,
@@ -1295,6 +1310,9 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 				}
 			}
 		}
+		if loadedExternalDepsDigest == "" {
+			loadedParsedLocalFiles = nil
+		}
 	}
 
 	doc := facts.GoFacts{
@@ -1313,6 +1331,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		LoadedGomodcacheMetaRelPaths:   loadedGomodcacheMetaRelPaths,
 		LoadedGomodcacheShadowRelPaths: loadedGomodcacheShadowRelPaths,
 		LoadedExternalDepsDigest:       loadedExternalDepsDigest,
+		LoadedParsedLocalFiles:         loadedParsedLocalFiles,
 		LoadedPackagePaths:             loadedPackagePaths,
 		LoadedHasCgo:                   loadedHasCgo,
 		LoadedHasEmbed:                 loadedHasEmbed,
@@ -1330,6 +1349,367 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 
 func mergeDiagnostics(dst, src *diag.Accumulator) {
 	dst.Append(src.Items())
+}
+
+// needsImplicitRuntimeClosure reports whether any loaded package is a `package main` whose
+// explicit import graph does not already reach `runtime`. Go's `cmd/go` implicitly loads `runtime`
+// and its transitive dependencies for `package main` (for linking/init checks), so zero-import
+// `package main` services must still track `runtime`'s dependency closure in cache metadata.
+func needsImplicitRuntimeClosure(results ...*load.Result) bool {
+	visited := map[*packages.Package]bool{}
+	hasMain := false
+	hasRuntime := false
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if pkg == nil || visited[pkg] {
+			return
+		}
+		visited[pkg] = true
+		if pkg.Name == "main" {
+			hasMain = true
+		}
+		if pkg.PkgPath == "runtime" {
+			hasRuntime = true
+		}
+		for impPath, imp := range pkg.Imports {
+			if impPath == "runtime" {
+				hasRuntime = true
+			}
+			visit(imp)
+		}
+	}
+	for _, res := range results {
+		if res == nil {
+			continue
+		}
+		for _, pkg := range res.Packages {
+			visit(pkg)
+		}
+	}
+	return hasMain && !hasRuntime
+}
+
+// collectVerifiedLocalFiles collects the exact clean file path and SHA-256 hex digest of every
+// parsed local Go file (outside GOROOT and versioned GOMODCACHE) plus any build-ignored local
+// non-test `.go` files verified against Go's `go/build.Context.ImportDir`. Returns `(nil, false)`
+// if any local loaded file lacks a parsed digest, conflicts across parses, or diverges from
+// `go/build` classification (preventing concurrent ABA edits from persisting stale graphs).
+func collectVerifiedLocalFiles(
+	goroot string,
+	gomodcache string,
+	parsedHashes map[string][32]byte,
+	parsedRawHashes map[string][32]byte,
+	scopes packageScopes,
+	results ...*load.Result,
+) ([]facts.ParsedFileDigest, bool) {
+	cleanAndEval := func(dir string) (string, string) {
+		if dir == "" {
+			return "", ""
+		}
+		clean := filepath.Clean(dir)
+		eval := ""
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+			eval = filepath.Clean(resolved)
+		}
+		return clean, eval
+	}
+	cleanGoroot, evalGoroot := cleanAndEval(goroot)
+	cleanGomodcache, evalGomodcache := cleanAndEval(gomodcache)
+
+	isUnder := func(clean, base, evalBase string) bool {
+		if base == "" {
+			return false
+		}
+		if isPathUnderDir(clean, base) {
+			return true
+		}
+		return evalBase != "" && isPathUnderDir(clean, evalBase)
+	}
+	isRemoteCachedModule := func(pkg *packages.Package) bool {
+		if cleanGomodcache == "" || pkg.Module == nil {
+			return false
+		}
+		if pkg.Module.Main {
+			return false
+		}
+		if pkg.Module.Replace != nil && pkg.Module.Replace.Version == "" {
+			return false
+		}
+		return pkg.Module.Version != ""
+	}
+	isExternalPkg := func(pkg *packages.Package) bool {
+		if pkg.Dir == "" {
+			return false
+		}
+		clean := filepath.Clean(pkg.Dir)
+		if isUnder(clean, cleanGoroot, evalGoroot) {
+			return true
+		}
+		return isRemoteCachedModule(pkg) && isUnder(clean, cleanGomodcache, evalGomodcache)
+	}
+
+	baseCtx := build.Default
+	if goroot != "" {
+		baseCtx.GOROOT = goroot
+	}
+	if scopes.goos != "" {
+		baseCtx.GOOS = scopes.goos
+	}
+	if scopes.goarch != "" {
+		baseCtx.GOARCH = scopes.goarch
+	}
+	if scopes.cgoEnabled != "" {
+		baseCtx.CgoEnabled = scopes.cgoEnabled == "1"
+	}
+	baseCtx.BuildTags = parseGoTagsFromGoFlags(scopes.goflags)
+	baseCtx.UseAllFiles = false
+	baseCtx.InstallSuffix = ""
+
+	recorded := make(map[string]string)
+	recordDigest := func(cleanPath string, sum [32]byte) bool {
+		hexSum := hex.EncodeToString(sum[:])
+		if prev, ok := recorded[cleanPath]; ok && prev != hexSum {
+			return false
+		}
+		recorded[cleanPath] = hexSum
+		return true
+	}
+
+	verifyIgnoredInDir := func(pkg *packages.Package) bool {
+		if pkg.Dir == "" {
+			return false
+		}
+		cleanDir := filepath.Clean(pkg.Dir)
+		entries, err := os.ReadDir(cleanDir)
+		if err != nil {
+			return false
+		}
+		dirBytes := make(map[string][]byte)
+		for _, entry := range entries {
+			name := entry.Name()
+			if !strings.HasSuffix(name, ".go") {
+				continue
+			}
+			full := filepath.Join(cleanDir, name)
+			linfo, lerr := os.Lstat(full)
+			if lerr != nil {
+				return false
+			}
+			if linfo.IsDir() {
+				continue
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				sinfo, serr := os.Stat(full)
+				if serr != nil || sinfo.IsDir() || !sinfo.Mode().IsRegular() {
+					if serr == nil && sinfo.IsDir() {
+						continue
+					}
+					return false
+				}
+			} else if !linfo.Mode().IsRegular() {
+				return false
+			}
+			b, ok := readRegularFileBytes(full)
+			if !ok {
+				return false
+			}
+			dirBytes[name] = b
+		}
+
+		ctx := baseCtx
+		ctx.IsDir = func(p string) bool { return filepath.Clean(p) == cleanDir }
+		ctx.HasSubdir = func(root, dir string) (string, bool) { return "", false }
+		ctx.ReadDir = func(p string) ([]fs.FileInfo, error) {
+			if filepath.Clean(p) != cleanDir {
+				return nil, os.ErrNotExist
+			}
+			names := make([]string, 0, len(dirBytes))
+			for name := range dirBytes {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			out := make([]fs.FileInfo, 0, len(names))
+			for _, name := range names {
+				out = append(out, memGoFileInfo{name: name, size: int64(len(dirBytes[name]))})
+			}
+			return out, nil
+		}
+		ctx.OpenFile = func(p string) (io.ReadCloser, error) {
+			if filepath.Clean(filepath.Dir(p)) != cleanDir {
+				return nil, os.ErrNotExist
+			}
+			data, ok := dirBytes[filepath.Base(p)]
+			if !ok {
+				return nil, os.ErrNotExist
+			}
+			return io.NopCloser(bytes.NewReader(data)), nil
+		}
+		bpkg, err := ctx.ImportDir(cleanDir, 0)
+		if err != nil || bpkg.Name != pkg.Name {
+			return false
+		}
+		gotActive := make([]string, 0, len(bpkg.GoFiles)+len(bpkg.CgoFiles))
+		gotActive = append(gotActive, bpkg.GoFiles...)
+		gotActive = append(gotActive, bpkg.CgoFiles...)
+		sort.Strings(gotActive)
+		wantActive := make([]string, 0, len(pkg.GoFiles))
+		for _, f := range pkg.GoFiles {
+			wantActive = append(wantActive, filepath.Base(f))
+		}
+		sort.Strings(wantActive)
+		if !sameStrings(gotActive, wantActive) {
+			return false
+		}
+		for _, name := range gotActive {
+			data, ok := dirBytes[name]
+			if !ok {
+				return false
+			}
+			if !recordDigest(filepath.Join(cleanDir, name), sha256.Sum256(data)) {
+				return false
+			}
+		}
+
+		gotIgnored := make([]string, 0, len(bpkg.IgnoredGoFiles))
+		for _, name := range bpkg.IgnoredGoFiles {
+			if !strings.HasSuffix(name, "_test.go") {
+				gotIgnored = append(gotIgnored, name)
+			}
+		}
+		sort.Strings(gotIgnored)
+		wantIgnored := make([]string, 0, len(pkg.IgnoredFiles))
+		for _, f := range pkg.IgnoredFiles {
+			base := filepath.Base(f)
+			if strings.HasSuffix(base, ".go") && !strings.HasSuffix(base, "_test.go") {
+				wantIgnored = append(wantIgnored, base)
+			}
+		}
+		sort.Strings(wantIgnored)
+		if !sameStrings(gotIgnored, wantIgnored) {
+			return false
+		}
+		for _, name := range gotIgnored {
+			data, ok := dirBytes[name]
+			if !ok {
+				return false
+			}
+			if !recordDigest(filepath.Join(cleanDir, name), sha256.Sum256(data)) {
+				return false
+			}
+		}
+		return true
+	}
+
+	visited := map[*packages.Package]bool{}
+	externalParsedFiles := make(map[string]bool)
+	okAll := true
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if !okAll || pkg == nil || visited[pkg] {
+			return
+		}
+		visited[pkg] = true
+		if isExternalPkg(pkg) || pkg.PkgPath == "unsafe" {
+			// External GOROOT/GOMODCACHE packages (e.g. stdlib `net` / `runtime/cgo` under
+			// `CGO_ENABLED=1`) can produce preprocessed CompiledGoFiles in `GOCACHE`; record
+			// them so they are not mistaken for unwalked local source files below.
+			for _, f := range pkg.CompiledGoFiles {
+				if f != "" {
+					externalParsedFiles[filepath.Clean(f)] = true
+				}
+			}
+			for _, f := range pkg.GoFiles {
+				if f != "" {
+					externalParsedFiles[filepath.Clean(f)] = true
+				}
+			}
+		} else {
+			seenPkgFile := make(map[string]bool)
+			checkParsed := func(f string) {
+				if !okAll || f == "" {
+					return
+				}
+				clean := filepath.Clean(f)
+				if seenPkgFile[clean] {
+					return
+				}
+				seenPkgFile[clean] = true
+				if isUnder(clean, cleanGoroot, evalGoroot) {
+					return
+				}
+				if isRemoteCachedModule(pkg) && isUnder(clean, cleanGomodcache, evalGomodcache) {
+					return
+				}
+				sum, found := parsedHashes[clean]
+				if !found {
+					if eval, err := filepath.EvalSymlinks(clean); err == nil && eval != "" {
+						sum, found = parsedHashes[filepath.Clean(eval)]
+					}
+				}
+				if !found {
+					okAll = false
+					return
+				}
+				if !recordDigest(clean, sum) {
+					okAll = false
+				}
+			}
+			for _, f := range pkg.CompiledGoFiles {
+				checkParsed(f)
+			}
+			for _, f := range pkg.GoFiles {
+				checkParsed(f)
+			}
+			hasNonTestIgnoredGo := false
+			for _, f := range pkg.IgnoredFiles {
+				base := filepath.Base(f)
+				if strings.HasSuffix(base, ".go") && !strings.HasSuffix(base, "_test.go") {
+					hasNonTestIgnoredGo = true
+					break
+				}
+			}
+			if okAll && hasNonTestIgnoredGo {
+				if !verifyIgnoredInDir(pkg) {
+					okAll = false
+				}
+			}
+		}
+		for _, imp := range pkg.Imports {
+			visit(imp)
+		}
+	}
+	for _, res := range results {
+		if res == nil {
+			continue
+		}
+		for _, pkg := range res.Packages {
+			visit(pkg)
+		}
+	}
+	if !okAll {
+		return nil, false
+	}
+
+	for clean, sum := range parsedRawHashes {
+		if externalParsedFiles[clean] || isUnder(clean, cleanGoroot, evalGoroot) || isUnder(clean, cleanGomodcache, evalGomodcache) {
+			continue
+		}
+		if !recordDigest(clean, sum) {
+			return nil, false
+		}
+	}
+
+	out := make([]facts.ParsedFileDigest, 0, len(recorded))
+	for p, h := range recorded {
+		out = append(out, facts.ParsedFileDigest{Path: p, Sha256: h})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		return out[i].Sha256 < out[j].Sha256
+	})
+	return out, true
 }
 
 func loadedModulesOf(results ...*load.Result) []string {
@@ -1737,7 +2117,7 @@ func verifyExternalPackagesWithGoBuild(
 	if integrity.scopes.cgoEnabled != "" {
 		baseCtx.CgoEnabled = integrity.scopes.cgoEnabled == "1"
 	}
-	baseCtx.BuildTags = parseGoTagsFromGoFlags(effectiveGoFlagsStr(integrity.scopes))
+	baseCtx.BuildTags = parseGoTagsFromGoFlags(integrity.scopes.goflags)
 	baseCtx.UseAllFiles = false
 	baseCtx.InstallSuffix = ""
 

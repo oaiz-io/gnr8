@@ -35,6 +35,15 @@ const loadMode = packages.NeedName |
 	packages.NeedEmbedFiles |
 	packages.NeedEmbedPatterns
 
+const metadataLoadMode = packages.NeedName |
+	packages.NeedFiles |
+	packages.NeedCompiledGoFiles |
+	packages.NeedImports |
+	packages.NeedDeps |
+	packages.NeedModule |
+	packages.NeedEmbedFiles |
+	packages.NeedEmbedPatterns
+
 // LoadError is a structured per-package error the caller turns into a diagnostic
 // (GO-06): packages.Load reports per-package errors instead of failing hard, so
 // they must not be silently dropped (Pitfall 2).
@@ -84,6 +93,7 @@ type Result struct {
 	Fset                *token.FileSet
 	Errors              []LoadError
 	ParsedFileHashes    map[string][32]byte
+	ParsedRawFileHashes map[string][32]byte
 	ParsedFileHashError bool
 }
 
@@ -99,29 +109,38 @@ type Result struct {
 // is not a module); per-package type/parse errors are returned in Result.Errors
 // for the caller to diagnose without aborting (GO-06).
 func Load(targetDir string, patterns ...string) (*Result, error) {
-	return loadInternal(targetDir, false, patterns...)
+	return loadInternal(targetDir, loadMode, false, patterns...)
 }
 
 // LoadWithHashes behaves like Load, and additionally records the SHA-256 digest of the exact raw
 // source bytes passed to go/parser for every parsed Go file so callers can verify that external
-// dependencies did not change between parsing and post-load hashing.
+// and local dependencies did not change between parsing and post-load verification.
 func LoadWithHashes(targetDir string, patterns ...string) (*Result, error) {
-	return loadInternal(targetDir, true, patterns...)
+	return loadInternal(targetDir, loadMode, true, patterns...)
 }
 
-func loadInternal(targetDir string, recordHashes bool, patterns ...string) (*Result, error) {
+// LoadMetadata loads package metadata and transitive dependency closure without parsing or
+// type-checking source files (used to capture implicit `runtime` closure for zero-import main
+// packages without repeating full type analysis).
+func LoadMetadata(targetDir string, patterns ...string) (*Result, error) {
+	return loadInternal(targetDir, metadataLoadMode, false, patterns...)
+}
+
+func loadInternal(targetDir string, mode packages.LoadMode, recordHashes bool, patterns ...string) (*Result, error) {
 	fset := token.NewFileSet()
 	var (
-		hashMu       sync.Mutex
-		parsedHash   map[string][32]byte
-		hashConflict bool
+		hashMu        sync.Mutex
+		parsedHash    map[string][32]byte
+		parsedRawHash map[string][32]byte
+		hashConflict  bool
 	)
 	if recordHashes {
 		parsedHash = make(map[string][32]byte)
+		parsedRawHash = make(map[string][32]byte)
 	}
 	cfg := &packages.Config{
 		Dir:   targetDir,
-		Mode:  loadMode,
+		Mode:  mode,
 		Tests: false,
 		Fset:  fset,
 		// go/types resolves every identifier itself; skipping go/parser's redundant
@@ -133,6 +152,11 @@ func loadInternal(targetDir string, recordHashes bool, patterns ...string) (*Res
 				clean := filepath.Clean(filename)
 				eval, evalErr := filepath.EvalSymlinks(clean)
 				hashMu.Lock()
+				if prev, ok := parsedRawHash[clean]; ok && prev != sum {
+					hashConflict = true
+				} else {
+					parsedRawHash[clean] = sum
+				}
 				if prev, ok := parsedHash[clean]; ok && prev != sum {
 					hashConflict = true
 				} else {
@@ -181,6 +205,7 @@ func loadInternal(targetDir string, recordHashes bool, patterns ...string) (*Res
 		Fset:                fset,
 		Errors:              loadErrs,
 		ParsedFileHashes:    parsedHash,
+		ParsedRawFileHashes: parsedRawHash,
 		ParsedFileHashError: hashConflict,
 	}, nil
 }

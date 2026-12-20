@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"go/token"
@@ -1516,5 +1517,137 @@ func TestCollectPreLoadModuleGraphVendorWorkspaceMarkerAndReplacePrecedence(t *t
 	}
 	if len(gWs.localReplacePaths) != 1 || gWs.localReplacePaths[0] != "example.org/dep" {
 		t.Fatalf("expected example.org/dep in localReplacePaths, got %v", gWs.localReplacePaths)
+	}
+}
+
+func TestZeroImportPackageMainIncludesImplicitRuntimeClosureAndLocalHashes(t *testing.T) {
+	root := t.TempDir()
+	appDir := filepath.Join(root, "app")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte("module example.org/mainonly\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mainSrc := []byte("package main\n\nfunc main() {}\n")
+	mainPath := filepath.Join(appDir, "main.go")
+	if err := os.WriteFile(mainPath, mainSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ignSrc := []byte("//go:build ignore\n\npackage main\n\nfunc unused() {}\n")
+	ignPath := filepath.Join(appDir, "ignored.go")
+	if err := os.WriteFile(ignPath, ignSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "ignored_test.go"), []byte("//go:build ignore\n\npackage main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatalf("go env GOROOT: %v", err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+	if goroot == "" {
+		t.Fatalf("go env GOROOT returned empty string")
+	}
+	outFile, err := os.CreateTemp(root, "facts-*.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outFile.Close()
+	if err := run(appDir, packageScopes{
+		includeLoadedModules: true,
+		compact:              true,
+		goroot:               goroot,
+		gowork:               "off",
+	}, outFile); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	raw, err := os.ReadFile(outFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc facts.GoFacts
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if doc.LoadedExternalDepsDigest == "" {
+		t.Fatalf("expected non-empty loaded_external_deps_digest for zero-import package main")
+	}
+	hasRuntimePath := false
+	for _, p := range doc.LoadedPackagePaths {
+		if p == "runtime" {
+			hasRuntimePath = true
+			break
+		}
+	}
+	if !hasRuntimePath {
+		t.Fatalf("expected implicit runtime in loaded_package_paths, got %v", doc.LoadedPackagePaths)
+	}
+	hasRuntimeDir := false
+	for _, d := range doc.LoadedGorootRelDirs {
+		if d == "src/runtime" {
+			hasRuntimeDir = true
+			break
+		}
+	}
+	if !hasRuntimeDir {
+		t.Fatalf("expected src/runtime in loaded_goroot_rel_dirs, got %v", doc.LoadedGorootRelDirs)
+	}
+
+	gotLocal := map[string]string{}
+	for _, entry := range doc.LoadedParsedLocalFiles {
+		gotLocal[filepath.Clean(entry.Path)] = entry.Sha256
+	}
+	mainSum := sha256.Sum256(mainSrc)
+	ignSum := sha256.Sum256(ignSrc)
+	if gotLocal[filepath.Clean(mainPath)] != hex.EncodeToString(mainSum[:]) {
+		t.Fatalf("missing or mismatched main.go parsed digest: got %+v", gotLocal)
+	}
+	if gotLocal[filepath.Clean(ignPath)] != hex.EncodeToString(ignSum[:]) {
+		t.Fatalf("missing or mismatched ignored.go verified digest: got %+v", gotLocal)
+	}
+	for p := range gotLocal {
+		if strings.HasSuffix(p, "_test.go") {
+			t.Fatalf("ignored *_test.go must not be emitted in loaded_parsed_local_files: %v", gotLocal)
+		}
+	}
+}
+
+func TestExplicitEmptyGoWorkAndGoFlagsIgnoreAmbientEnv(t *testing.T) {
+	root := t.TempDir()
+	wsDir := filepath.Join(root, "ws")
+	appDir := filepath.Join(wsDir, "app")
+	if err := os.MkdirAll(appDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "go.work"), []byte("go 1.22\n\nuse ./app\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte("module example.org/app\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "vendor", "modules.txt"), nil, 0o644); err == nil {
+		t.Fatal("unexpected")
+	}
+
+	t.Setenv("GOWORK", filepath.Join(wsDir, "go.work"))
+	t.Setenv("GOFLAGS", "-mod=vendor")
+
+	scopes, err := parseScopes([]string{"--gowork", "", "--goflags", ""})
+	if err != nil {
+		t.Fatalf("parseScopes empty flags: %v", err)
+	}
+	if scopes.gowork != "" || scopes.goflags != "" {
+		t.Fatalf("expected empty explicit scopes, got %+v", scopes)
+	}
+	// Empty explicit gowork/goflags must NOT fall back to ambient GOWORK/GOFLAGS env vars.
+	g := collectPreLoadModuleGraph(appDir, scopes)
+	if g.vendorMode {
+		t.Fatalf("explicit empty --goflags must ignore ambient GOFLAGS=-mod=vendor")
+	}
+	if got := findGoWorkPath(appDir, scopes.gowork); got != "" {
+		t.Fatalf("explicit empty --gowork must not discover workspace %q", got)
 	}
 }

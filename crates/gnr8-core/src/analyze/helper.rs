@@ -286,6 +286,14 @@ pub(crate) fn goextract_identity(
     })
 }
 
+/// One verified local Go source file digest emitted by `goextract --include-loaded-modules`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ParsedLocalFileDigest {
+    pub(crate) path: String,
+    pub(crate) sha256: String,
+}
+
 /// Parsed output from `goextract`, keeping cache-validation closure metadata host-private while
 /// preserving the public [`facts::GoFacts`] struct surface unchanged.
 #[derive(Debug)]
@@ -299,6 +307,7 @@ pub(crate) struct GoExtractOutput {
     pub(crate) loaded_gomodcache_meta_rel_paths: Vec<String>,
     pub(crate) loaded_gomodcache_shadow_rel_paths: Vec<String>,
     pub(crate) loaded_external_deps_digest: String,
+    pub(crate) loaded_parsed_local_files: Vec<ParsedLocalFileDigest>,
     pub(crate) loaded_package_paths: Vec<String>,
     pub(crate) loaded_has_cgo: bool,
     pub(crate) loaded_has_embed: bool,
@@ -331,6 +340,8 @@ struct GoExtractWire {
     #[serde(default)]
     loaded_external_deps_digest: String,
     #[serde(default)]
+    loaded_parsed_local_files: Vec<ParsedLocalFileDigest>,
+    #[serde(default)]
     loaded_package_paths: Vec<String>,
     #[serde(default)]
     loaded_has_cgo: bool,
@@ -360,6 +371,7 @@ impl From<GoExtractWire> for GoExtractOutput {
             loaded_gomodcache_meta_rel_paths: wire.loaded_gomodcache_meta_rel_paths,
             loaded_gomodcache_shadow_rel_paths: wire.loaded_gomodcache_shadow_rel_paths,
             loaded_external_deps_digest: wire.loaded_external_deps_digest,
+            loaded_parsed_local_files: wire.loaded_parsed_local_files,
             loaded_package_paths: wire.loaded_package_paths,
             loaded_has_cgo: wire.loaded_has_cgo,
             loaded_has_embed: wire.loaded_has_embed,
@@ -509,9 +521,9 @@ fn build_goextract_invocation(
 }
 
 fn append_goextract_toolchain_flags(cmd: &mut Command, tc: &GoToolchain) {
-    if !tc.gowork.is_empty() {
-        cmd.args(["--gowork", &tc.gowork]);
-    }
+    // Always pass the host-resolved `GOWORK` and `GOFLAGS` explicitly (including empty values)
+    // so `goextract` consumes one single source of truth without re-reading ambient env vars.
+    cmd.args(["--gowork", &tc.gowork]);
     if !tc.target_os.is_empty() {
         cmd.args(["--goos", &tc.target_os]);
     }
@@ -521,9 +533,7 @@ fn append_goextract_toolchain_flags(cmd: &mut Command, tc: &GoToolchain) {
     if !tc.cgo_enabled.is_empty() {
         cmd.args(["--cgo-enabled", &tc.cgo_enabled]);
     }
-    if !tc.raw_goflags.is_empty() {
-        cmd.args(["--goflags", &tc.raw_goflags]);
-    }
+    cmd.args(["--goflags", &tc.raw_goflags]);
 }
 
 /// Run the `goextract` helper against `target_dir`, with separate route and schema scopes.
@@ -672,19 +682,22 @@ fn resolve_relative_to(base: &str, raw: PathBuf) -> PathBuf {
 }
 
 /// Run a Go toolchain, helper, or compiler subprocess and collect its output without allowing a
-/// blocking named-pipe (`FIFO`) open anywhere in the subprocess tree to hang indefinitely.
-///
-/// On Linux, monitors `/proc/<pid>/task/<tid>/children` and `/proc/<pid>/task/<tid>/wchan` across
-/// the child and all its descendants. The kernel wait channels `wait_for_partner` and `fifo_open`
-/// belong exclusively to `fs/pipe.c:fifo_open()` (blocking open of a named FIFO without a peer);
-/// when the same thread remains in that wait channel across two consecutive polls, the entire
-/// descendant process tree is terminated and [`CoreError::Config`] is returned.
+/// blocking or idle-writer named-pipe (`FIFO`) access anywhere in the subprocess tree (including
+/// reparented pipe-holding descendants) to hang indefinitely.
 fn run_command_with_fifo_guard(cmd: Command) -> Result<std::process::Output, CoreError> {
     #[cfg(target_os = "linux")]
     {
-        run_command_with_linux_fifo_guard(cmd)
+        run_command_with_linux_fifo_guard_inner(cmd, true)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "freebsd")]
+    {
+        run_command_with_freebsd_fifo_guard(cmd)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        run_command_with_macos_fifo_guard(cmd)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "macos")))]
     {
         let mut cmd = cmd;
         cmd.output()
@@ -692,27 +705,104 @@ fn run_command_with_fifo_guard(cmd: Command) -> Result<std::process::Output, Cor
     }
 }
 
-#[cfg(target_os = "linux")]
-fn collect_linux_descendants(root_pid: u32) -> Vec<u32> {
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+struct PipeDrain {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    buf: Option<Vec<u8>>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+impl PipeDrain {
+    fn spawn<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::io::Result<Self> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("gnr8-pipe-drain".to_string())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(mut reader) = pipe {
+                    let _ = reader.read_to_end(&mut buf);
+                }
+                let _ = tx.send(buf);
+            })?;
+        Ok(Self {
+            rx,
+            handle: Some(handle),
+            buf: None,
+        })
+    }
+
+    fn poll_done(&mut self, timeout: Option<Duration>) -> bool {
+        if self.buf.is_some() {
+            return true;
+        }
+        let received = match timeout {
+            Some(wait) => self.rx.recv_timeout(wait).ok(),
+            None => self.rx.try_recv().ok(),
+        };
+        if let Some(bytes) = received {
+            self.buf = Some(bytes);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn take_bytes(&mut self) -> Vec<u8> {
+        self.buf.take().unwrap_or_default()
+    }
+
+    fn finish_blocking(mut self) -> Vec<u8> {
+        if let Some(bytes) = self.buf.take() {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            return bytes;
+        }
+        let bytes = self.rx.recv().unwrap_or_default();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        bytes
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+fn signal_unix_pid(pid: u32, signal: rustix::process::Signal) {
+    if let Some(raw) = i32::try_from(pid)
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process(raw, signal);
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+fn collect_descendants_from_ppid_map(
+    roots: &[u32],
+    ppid_map: &std::collections::BTreeMap<u32, u32>,
+) -> Vec<u32> {
+    let mut by_parent: std::collections::BTreeMap<u32, Vec<u32>> =
+        std::collections::BTreeMap::new();
+    for (&pid, &ppid) in ppid_map {
+        by_parent.entry(ppid).or_default().push(pid);
+    }
     let mut seen = std::collections::BTreeSet::new();
     let mut order = Vec::new();
     let mut queue = std::collections::VecDeque::new();
-    seen.insert(root_pid);
-    queue.push_back(root_pid);
+    for &root in roots {
+        if seen.insert(root) {
+            queue.push_back(root);
+        }
+    }
     while let Some(pid) = queue.pop_front() {
         order.push(pid);
-        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-            continue;
-        };
-        for entry in tasks.flatten() {
-            let Ok(children) = std::fs::read_to_string(entry.path().join("children")) else {
-                continue;
-            };
-            for tok in children.split_whitespace() {
-                if let Ok(cpid) = tok.parse::<u32>() {
-                    if seen.insert(cpid) {
-                        queue.push_back(cpid);
-                    }
+        if let Some(children) = by_parent.get(&pid) {
+            for &cpid in children {
+                if seen.insert(cpid) {
+                    queue.push_back(cpid);
                 }
             }
         }
@@ -720,20 +810,404 @@ fn collect_linux_descendants(root_pid: u32) -> Vec<u32> {
     order
 }
 
-#[cfg(target_os = "linux")]
-fn linux_proc_ppid(pid: u32) -> Option<u32> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let rparen = stat.rfind(')')?;
-    let after = stat.get(rparen + 1..)?.trim_start();
-    let mut fields = after.split_whitespace();
-    let _state = fields.next()?;
-    fields.next()?.parse::<u32>().ok()
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+const fn fifo_guard_sleep_ms(has_observed: bool, poll_count: u32) -> u64 {
+    if has_observed {
+        15
+    } else if poll_count < 5 {
+        2
+    } else if poll_count < 15 {
+        5
+    } else {
+        15
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
+fn fifo_blocked_config_error() -> CoreError {
+    CoreError::Config {
+        message: "Go analysis blocked opening or reading a non-regular special file (FIFO)"
+            .to_string(),
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn find_linux_fifo_blocked_threads(pids: &[u32]) -> std::collections::BTreeSet<(u32, u32)> {
-    let mut blocked = std::collections::BTreeSet::new();
+fn parse_linux_stat_state_and_ppid(bytes: &[u8]) -> Option<(u8, u32)> {
+    // Parse raw bytes after the LAST `)` so arbitrary non-UTF-8 bytes, spaces, or parentheses in
+    // `comm` never break state/PPID extraction.
+    let rparen = bytes.iter().rposition(|&b| b == b')')?;
+    let after = bytes.get(rparen + 1..)?;
+    let mut fields = after
+        .split(u8::is_ascii_whitespace)
+        .filter(|tok| !tok.is_empty());
+    let state = *fields.next()?.first()?;
+    let ppid = std::str::from_utf8(fields.next()?)
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    Some((state, ppid))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_state_and_ppid(pid: u32) -> Option<(u8, u32)> {
+    let bytes = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_linux_stat_state_and_ppid(&bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_task_state(pid: u32, tid: u32) -> Option<u8> {
+    let bytes = std::fs::read(format!("/proc/{pid}/task/{tid}/stat")).ok()?;
+    parse_linux_stat_state_and_ppid(&bytes).map(|(state, _)| state)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_hex_u64(tok: &str) -> Option<u64> {
+    let hex = tok
+        .strip_prefix("0x")
+        .or_else(|| tok.strip_prefix("0X"))
+        .unwrap_or(tok);
+    u64::from_str_radix(hex, 16).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_open_syscall_signature(text: &str) -> Option<(u64, u64, u64, u64, u64)> {
+    let mut fields = text.split_whitespace();
+    let nr = fields.next()?.parse::<u64>().ok()?;
+    let arg0 = parse_linux_hex_u64(fields.next()?)?;
+    let arg1 = parse_linux_hex_u64(fields.next()?)?;
+    let arg2 = parse_linux_hex_u64(fields.next()?)?;
+    let _arg3 = fields.next()?;
+    let _arg4 = fields.next()?;
+    let _arg5 = fields.next()?;
+    let sp = parse_linux_hex_u64(fields.next()?)?;
+    let pc = parse_linux_hex_u64(fields.next()?)?;
+    let nonblock = u64::from(rustix::fs::OFlags::NONBLOCK.bits());
+    let is_blocking_open = match () {
+        () if cfg!(target_arch = "x86_64") => {
+            (nr == 2 && (arg1 & nonblock) == 0)
+                || (nr == 257 && (arg2 & nonblock) == 0)
+                || nr == 437
+        }
+        () if cfg!(any(
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "loongarch64"
+        )) =>
+        {
+            (nr == 56 && (arg2 & nonblock) == 0) || nr == 437
+        }
+        () if cfg!(target_arch = "x86") => {
+            (nr == 5 && (arg1 & nonblock) == 0)
+                || (nr == 295 && (arg2 & nonblock) == 0)
+                || nr == 437
+        }
+        () if cfg!(target_arch = "arm") => {
+            (nr == 5 && (arg1 & nonblock) == 0)
+                || (nr == 322 && (arg2 & nonblock) == 0)
+                || nr == 437
+        }
+        () if cfg!(any(target_arch = "powerpc", target_arch = "powerpc64")) => {
+            (nr == 5 && (arg1 & nonblock) == 0)
+                || (nr == 286 && (arg2 & nonblock) == 0)
+                || nr == 437
+        }
+        () if cfg!(target_arch = "s390x") => {
+            (nr == 5 && (arg1 & nonblock) == 0)
+                || (nr == 288 && (arg2 & nonblock) == 0)
+                || nr == 437
+        }
+        () => nr == 437,
+    };
+    is_blocking_open.then_some((nr, arg0, arg1, sp, pc))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum LinuxFifoIndicator {
+    Wchan {
+        pid: u32,
+        tid: u32,
+    },
+    OpenSyscall {
+        pid: u32,
+        tid: u32,
+        nr: u64,
+        arg0: u64,
+        arg1: u64,
+        sp: u64,
+        pc: u64,
+    },
+    OpenNamedFifo {
+        pid: u32,
+        fd: u32,
+        dev: u64,
+        ino: u64,
+    },
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxFifoIndicator {
+    const fn required_consecutive_polls(self) -> u8 {
+        match self {
+            Self::Wchan { .. } | Self::OpenNamedFifo { .. } => 2,
+            Self::OpenSyscall { .. } => 3,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fdinfo_flags(path: &str) -> Option<u32> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("flags:") {
+            return u32::from_str_radix(rest.trim(), 8).ok();
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_self_inherited_fifos() -> std::collections::BTreeSet<(u32, u64, u64, u32)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let cloexec = rustix::fs::OFlags::CLOEXEC.bits();
+    let accmode = rustix::fs::OFlags::ACCMODE.bits();
+    let mut inherited = std::collections::BTreeSet::new();
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return inherited;
+    };
+    for entry in entries.flatten() {
+        let Some(fd) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if fd < 3 {
+            continue;
+        }
+        // Only record fds that lack O_CLOEXEC (and can therefore actually be inherited by the
+        // spawned child); fds opened with O_CLOEXEC in this process are closed on exec and must
+        // not mask a child opening the same FIFO onto the same fd number.
+        let Some(flags) = linux_fdinfo_flags(&format!("/proc/self/fdinfo/{fd}")) else {
+            continue;
+        };
+        if (flags & cloexec) != 0 {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(target) = std::fs::read_link(&path) else {
+            continue;
+        };
+        if !target.as_os_str().as_bytes().starts_with(b"/") {
+            continue;
+        }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if meta.file_type().is_fifo() {
+                inherited.insert((fd, meta.dev(), meta.ino(), flags & accmode));
+            }
+        }
+    }
+    inherited
+}
+
+#[cfg(target_os = "linux")]
+fn linux_proc_holds_any_pipe(pid: u32, pipe_ids: &[std::ffi::OsString]) -> bool {
+    if pipe_ids.is_empty() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        if pipe_ids
+            .iter()
+            .any(|id| target.as_os_str() == id.as_os_str())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_pipe_holder_pids(
+    pipe_ids: &[std::ffi::OsString],
+    self_pid: u32,
+    owner_uid: u32,
+) -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if pipe_ids.is_empty() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut holders = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.uid() != owner_uid {
+            continue;
+        }
+        if linux_proc_holds_any_pipe(pid, pipe_ids) {
+            holders.push(pid);
+        }
+    }
+    holders
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_uid_ppid_map(owner_uid: u32) -> std::collections::BTreeMap<u32, u32> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let mut ppid_map = std::collections::BTreeMap::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return ppid_map;
+    };
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if entry.metadata().is_ok_and(|meta| meta.uid() == owner_uid) {
+            if let Some((_, ppid)) = linux_proc_state_and_ppid(pid) {
+                ppid_map.insert(pid, ppid);
+            }
+        }
+    }
+    ppid_map
+}
+
+#[cfg(target_os = "linux")]
+fn collect_linux_descendants_from_roots(roots: &[u32], owner_uid: u32) -> Vec<u32> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut order = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut missing_children_file = false;
+    for &root in roots {
+        if seen.insert(root) {
+            queue.push_back(root);
+        }
+    }
+    while let Some(pid) = queue.pop_front() {
+        order.push(pid);
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+            continue;
+        };
+        for entry in tasks.flatten() {
+            let children_path = entry.path().join("children");
+            match std::fs::read_to_string(&children_path) {
+                Ok(children) => {
+                    for tok in children.split_whitespace() {
+                        if let Ok(cpid) = tok.parse::<u32>() {
+                            if seen.insert(cpid) {
+                                queue.push_back(cpid);
+                            }
+                        }
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    if entry.path().exists() {
+                        missing_children_file = true;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    if missing_children_file {
+        let ppid_map = build_linux_uid_ppid_map(owner_uid);
+        return collect_descendants_from_ppid_map(roots, &ppid_map);
+    }
+    order
+}
+
+#[cfg(target_os = "linux")]
+fn find_linux_fifo_indicators(
+    pids: &[u32],
+    self_inherited_fifos: &std::collections::BTreeSet<(u32, u64, u64, u32)>,
+    allow_wchan: bool,
+) -> std::collections::BTreeSet<LinuxFifoIndicator> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let accmode = rustix::fs::OFlags::ACCMODE.bits();
+    let mut indicators = std::collections::BTreeSet::new();
     for &pid in pids {
+        // 1. Detect already-opened named FIFOs (e.g. idle writer `exec 3<>blocked.go`, where
+        //    `open()` completes immediately and Go waits in `ep_poll` for data).
+        if let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) {
+            for entry in fds.flatten() {
+                let Some(fd) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|name| name.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                let fd_path = entry.path();
+                let Ok(target) = std::fs::read_link(&fd_path) else {
+                    continue;
+                };
+                // Anonymous pipes resolve to `pipe:[inode]`; named FIFOs resolve to a mounted
+                // filesystem path starting with `/`. Checking raw bytes handles non-UTF-8 names.
+                if !target.as_os_str().as_bytes().starts_with(b"/") {
+                    continue;
+                }
+                if let Ok(meta) = std::fs::metadata(&fd_path) {
+                    if meta.file_type().is_fifo() {
+                        let is_inherited = !self_inherited_fifos.is_empty()
+                            && linux_fdinfo_flags(&format!("/proc/{pid}/fdinfo/{fd}")).is_some_and(
+                                |flags| {
+                                    self_inherited_fifos.contains(&(
+                                        fd,
+                                        meta.dev(),
+                                        meta.ino(),
+                                        flags & accmode,
+                                    ))
+                                },
+                            );
+                        if !is_inherited {
+                            indicators.insert(LinuxFifoIndicator::OpenNamedFifo {
+                                pid,
+                                fd,
+                                dev: meta.dev(),
+                                ino: meta.ino(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Detect threads blocked inside `fifo_open` (`wait_for_partner` / `fifo_open`), or when
+        //    `wchan` is unreadable/`"0"`, interruptible sleep (`S`) stuck in `open`/`openat`/`openat2`.
         let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
             continue;
         };
@@ -745,44 +1219,91 @@ fn find_linux_fifo_blocked_threads(pids: &[u32]) -> std::collections::BTreeSet<(
             else {
                 continue;
             };
-            let Ok(wchan) = std::fs::read_to_string(entry.path().join("wchan")) else {
-                continue;
+            let wchan_str = if allow_wchan {
+                std::fs::read_to_string(entry.path().join("wchan")).ok()
+            } else {
+                None
             };
-            if matches!(wchan.trim(), "wait_for_partner" | "fifo_open") {
-                blocked.insert((pid, tid));
+            let wchan_trimmed = wchan_str.as_deref().map_or("", str::trim);
+            if matches!(wchan_trimmed, "wait_for_partner" | "fifo_open") {
+                indicators.insert(LinuxFifoIndicator::Wchan { pid, tid });
+                continue;
+            }
+            if wchan_trimmed.is_empty() || wchan_trimmed == "0" {
+                if linux_task_state(pid, tid) != Some(b'S') {
+                    continue;
+                }
+                let Ok(syscall_text) = std::fs::read_to_string(entry.path().join("syscall")) else {
+                    continue;
+                };
+                if let Some((nr, arg0, arg1, sp, pc)) =
+                    parse_linux_open_syscall_signature(&syscall_text)
+                {
+                    indicators.insert(LinuxFifoIndicator::OpenSyscall {
+                        pid,
+                        tid,
+                        nr,
+                        arg0,
+                        arg1,
+                        sp,
+                        pc,
+                    });
+                }
             }
         }
     }
-    blocked
+    indicators
 }
 
 #[cfg(target_os = "linux")]
-fn signal_linux_pid(pid: u32, signal: rustix::process::Signal) {
-    if let Some(raw) = i32::try_from(pid)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        let _ = rustix::process::kill_process(raw, signal);
+fn linux_pid_is_owned(
+    pid: u32,
+    root_pid: Option<u32>,
+    pipe_ids: &[std::ffi::OsString],
+    owned_set: &std::collections::BTreeSet<u32>,
+    self_pid: u32,
+) -> bool {
+    if pid == self_pid {
+        return false;
     }
+    if root_pid == Some(pid) || linux_proc_holds_any_pipe(pid, pipe_ids) {
+        return true;
+    }
+    linux_proc_state_and_ppid(pid).is_some_and(|(_, ppid)| owned_set.contains(&ppid))
 }
 
 #[cfg(target_os = "linux")]
-fn terminate_linux_process_tree(child: &mut std::process::Child) {
-    let root_pid = child.id();
-    // Freeze the subtree top-down before sending SIGKILL bottom-up so no parent can fork an
-    // untracked child during teardown and every descendant PPID check remains valid.
+fn terminate_linux_process_trees(
+    child: &mut std::process::Child,
+    child_reaped: bool,
+    pipe_ids: &[std::ffi::OsString],
+    self_pid: u32,
+    owner_uid: u32,
+) {
+    let root_pid = (!child_reaped).then_some(child.id());
+    let collect_owned = || {
+        let mut roots = Vec::new();
+        if let Some(rp) = root_pid {
+            roots.push(rp);
+        }
+        roots.extend(collect_linux_pipe_holder_pids(
+            pipe_ids, self_pid, owner_uid,
+        ));
+        collect_linux_descendants_from_roots(&roots, owner_uid)
+    };
+
+    // Freeze all owned trees (direct descendants + any reparented pipe holders) top-down before
+    // sending SIGKILL bottom-up so no process can fork untracked children during teardown.
     let mut stopped = std::collections::BTreeSet::new();
-    for _ in 0..3 {
-        let descendants = collect_linux_descendants(root_pid);
-        let descendant_set: std::collections::BTreeSet<u32> = descendants.iter().copied().collect();
+    for _ in 0..4 {
+        let owned = collect_owned();
+        let owned_set: std::collections::BTreeSet<u32> = owned.iter().copied().collect();
         let mut added = false;
-        for &pid in &descendants {
+        for &pid in &owned {
             if stopped.insert(pid) {
                 added = true;
-                if pid == root_pid
-                    || linux_proc_ppid(pid).is_some_and(|ppid| descendant_set.contains(&ppid))
-                {
-                    signal_linux_pid(pid, rustix::process::Signal::STOP);
+                if linux_pid_is_owned(pid, root_pid, pipe_ids, &owned_set, self_pid) {
+                    signal_unix_pid(pid, rustix::process::Signal::STOP);
                 }
             }
         }
@@ -790,94 +1311,1137 @@ fn terminate_linux_process_tree(child: &mut std::process::Child) {
             break;
         }
     }
-    let descendants = collect_linux_descendants(root_pid);
-    let descendant_set: std::collections::BTreeSet<u32> = descendants.iter().copied().collect();
-    for &pid in descendants.iter().rev() {
-        if pid == root_pid {
+    let owned = collect_owned();
+    let owned_set: std::collections::BTreeSet<u32> = owned.iter().copied().collect();
+    for &pid in owned.iter().rev() {
+        if root_pid == Some(pid) {
             continue;
         }
-        if linux_proc_ppid(pid).is_some_and(|ppid| descendant_set.contains(&ppid)) {
-            signal_linux_pid(pid, rustix::process::Signal::KILL);
+        if linux_pid_is_owned(pid, root_pid, pipe_ids, &owned_set, self_pid) {
+            signal_unix_pid(pid, rustix::process::Signal::KILL);
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    if !child_reaped {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn spawn_pipe_drain<R: std::io::Read + Send + 'static>(
-    pipe: Option<R>,
-) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut reader) = pipe {
-            let _ = reader.read_to_end(&mut buf);
+fn finish_linux_drains_after_kill(
+    stdout_drain: &mut PipeDrain,
+    stderr_drain: &mut PipeDrain,
+    pipe_ids: &[std::ffi::OsString],
+    self_pid: u32,
+    owner_uid: u32,
+) {
+    for _ in 0..50 {
+        let out_done = stdout_drain.poll_done(Some(Duration::from_millis(5)));
+        let err_done = stderr_drain.poll_done(Some(Duration::from_millis(5)));
+        if out_done && err_done {
+            return;
         }
-        buf
-    })
+        let stragglers = collect_linux_pipe_holder_pids(pipe_ids, self_pid, owner_uid);
+        if stragglers.is_empty() {
+            continue;
+        }
+        let all = collect_linux_descendants_from_roots(&stragglers, owner_uid);
+        let all_set: std::collections::BTreeSet<u32> = all.iter().copied().collect();
+        for &pid in &all {
+            if linux_pid_is_owned(pid, None, pipe_ids, &all_set, self_pid) {
+                signal_unix_pid(pid, rustix::process::Signal::STOP);
+            }
+        }
+        for &pid in all.iter().rev() {
+            if linux_pid_is_owned(pid, None, pipe_ids, &all_set, self_pid) {
+                signal_unix_pid(pid, rustix::process::Signal::KILL);
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn run_command_with_linux_fifo_guard(mut cmd: Command) -> Result<std::process::Output, CoreError> {
+#[allow(clippy::too_many_lines)]
+fn run_command_with_linux_fifo_guard_inner(
+    mut cmd: Command,
+    allow_wchan: bool,
+) -> Result<std::process::Output, CoreError> {
+    use std::os::fd::AsRawFd;
+
+    let self_pid = std::process::id();
+    let owner_uid = store::current_euid();
+    let self_inherited_fifos = collect_linux_self_inherited_fifos();
+
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|source| CoreError::GoToolchainMissing { source })?;
-    let stdout_handle = spawn_pipe_drain(child.stdout.take());
-    let stderr_handle = spawn_pipe_drain(child.stderr.take());
 
-    let mut observed_blocked: std::collections::BTreeSet<(u32, u32)> =
+    let mut pipe_ids = Vec::with_capacity(2);
+    for raw_fd in [
+        child.stdout.as_ref().map(AsRawFd::as_raw_fd),
+        child.stderr.as_ref().map(AsRawFd::as_raw_fd),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(target) = std::fs::read_link(format!("/proc/self/fd/{raw_fd}")) {
+            pipe_ids.push(target.into_os_string());
+        }
+    }
+
+    let mut stdout_drain = match PipeDrain::spawn(child.stdout.take()) {
+        Ok(drain) => drain,
+        Err(source) => {
+            terminate_linux_process_trees(&mut child, false, &pipe_ids, self_pid, owner_uid);
+            return Err(CoreError::Io {
+                message: format!("failed to spawn stdout drain thread for Go subprocess: {source}"),
+            });
+        }
+    };
+    let mut stderr_drain = match PipeDrain::spawn(child.stderr.take()) {
+        Ok(drain) => drain,
+        Err(source) => {
+            terminate_linux_process_trees(&mut child, false, &pipe_ids, self_pid, owner_uid);
+            let _ = stdout_drain.finish_blocking();
+            return Err(CoreError::Io {
+                message: format!("failed to spawn stderr drain thread for Go subprocess: {source}"),
+            });
+        }
+    };
+
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut streaks: std::collections::BTreeMap<LinuxFifoIndicator, u8> =
+        std::collections::BTreeMap::new();
+    let mut poll_count: u32 = 0;
+
+    loop {
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                }
+                Err(source) => {
+                    terminate_linux_process_trees(
+                        &mut child, false, &pipe_ids, self_pid, owner_uid,
+                    );
+                    finish_linux_drains_after_kill(
+                        &mut stdout_drain,
+                        &mut stderr_drain,
+                        &pipe_ids,
+                        self_pid,
+                        owner_uid,
+                    );
+                    return Err(CoreError::GoToolchainMissing { source });
+                }
+                Ok(None) => {}
+            }
+        }
+
+        if let Some(status) = exit_status {
+            let wait = Some(Duration::from_millis(2));
+            if stdout_drain.poll_done(wait) && stderr_drain.poll_done(wait) {
+                return Ok(std::process::Output {
+                    status,
+                    stdout: stdout_drain.take_bytes(),
+                    stderr: stderr_drain.take_bytes(),
+                });
+            }
+        } else {
+            let _ = stdout_drain.poll_done(None);
+            let _ = stderr_drain.poll_done(None);
+        }
+
+        let mut roots = Vec::new();
+        if exit_status.is_none() {
+            roots.push(child.id());
+        }
+        if exit_status.is_some() || poll_count >= 3 {
+            roots.extend(collect_linux_pipe_holder_pids(
+                &pipe_ids, self_pid, owner_uid,
+            ));
+        }
+        let monitored = collect_linux_descendants_from_roots(&roots, owner_uid);
+        let current = find_linux_fifo_indicators(&monitored, &self_inherited_fifos, allow_wchan);
+        let mut next_streaks = std::collections::BTreeMap::new();
+        let mut triggered = false;
+        for ind in current {
+            let count = streaks.get(&ind).copied().unwrap_or(0).saturating_add(1);
+            if count >= ind.required_consecutive_polls() {
+                triggered = true;
+            }
+            next_streaks.insert(ind, count);
+        }
+        streaks = next_streaks;
+
+        if triggered {
+            terminate_linux_process_trees(
+                &mut child,
+                exit_status.is_some(),
+                &pipe_ids,
+                self_pid,
+                owner_uid,
+            );
+            finish_linux_drains_after_kill(
+                &mut stdout_drain,
+                &mut stderr_drain,
+                &pipe_ids,
+                self_pid,
+                owner_uid,
+            );
+            return Err(fifo_blocked_config_error());
+        }
+
+        std::thread::sleep(Duration::from_millis(fifo_guard_sleep_ms(
+            !streaks.is_empty(),
+            poll_count,
+        )));
+        poll_count = poll_count.saturating_add(1);
+    }
+}
+
+#[cfg(any(target_os = "freebsd", test))]
+fn parse_freebsd_ps_output(
+    text: &str,
+) -> (
+    std::collections::BTreeMap<u32, u32>,
+    std::collections::BTreeSet<u32>,
+) {
+    let mut ppid_map = std::collections::BTreeMap::new();
+    let mut fifo_wchan_pids = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(proc_id_str), Some(parent_id_str)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let (Ok(proc_id), Ok(parent_id)) =
+            (proc_id_str.parse::<u32>(), parent_id_str.parse::<u32>())
+        else {
+            continue;
+        };
+        ppid_map.insert(proc_id, parent_id);
+        if let Some(wchan) = fields.next() {
+            if matches!(wchan, "fifoor" | "fifoow") {
+                fifo_wchan_pids.insert(proc_id);
+            }
+        }
+    }
+    (ppid_map, fifo_wchan_pids)
+}
+
+#[cfg(any(target_os = "freebsd", test))]
+fn parse_freebsd_procstat_named_fifos(bytes: &[u8]) -> Vec<(u32, u32, Vec<u8>, Vec<u8>)> {
+    // Parse `/usr/bin/procstat -h -f <pids...>` raw lines:
+    //   PID COMM FD T V FLAGS REF OFFSET PRO NAME
+    // Scanning for `<fd:digits> v f <flags> <ref> <off> <pro> /...` avoids breaking on spaces or
+    // non-UTF-8 bytes inside COMM or NAME, and preserves FLAGS (`r-------` vs `rw------`) so an
+    // inherited O_RDWR fd never masks a child's O_RDONLY open on the same fd number.
+    let mut out = Vec::new();
+    for line in bytes.split(|&b| b == b'\n') {
+        let tokens: Vec<&[u8]> = line
+            .split(u8::is_ascii_whitespace)
+            .filter(|tok| !tok.is_empty())
+            .collect();
+        if tokens.len() < 9 {
+            continue;
+        }
+        let Some(pid) = std::str::from_utf8(tokens[0])
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        for idx in 2..tokens.len().saturating_sub(6) {
+            if tokens[idx + 1] != b"v" || tokens[idx + 2] != b"f" {
+                continue;
+            }
+            let Some(fd) = std::str::from_utf8(tokens[idx])
+                .ok()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let flags = tokens[idx + 3];
+            let valid_flags = !flags.is_empty()
+                && flags.iter().all(|b| {
+                    matches!(
+                        b,
+                        b'r' | b'w' | b'n' | b'a' | b'l' | b'c' | b't' | b'd' | b'-'
+                    )
+                });
+            if !valid_flags {
+                continue;
+            }
+            let name_tok = tokens[idx + 7];
+            if name_tok.starts_with(b"/") {
+                out.push((pid, fd, flags.to_vec(), name_tok.to_vec()));
+                break;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "freebsd", test))]
+fn parse_freebsd_fstat_pipe_pairs(text: &str) -> Vec<(u32, u32, String, String)> {
+    // Parse `/usr/bin/fstat` pipe lines:
+    //   USER CMD PID FD pipe <local_addr> <-> <peer_addr> ...
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        for idx in 3..tokens.len().saturating_sub(3) {
+            if tokens[idx] != "pipe" || tokens[idx + 2] != "<->" {
+                continue;
+            }
+            let Ok(pid) = tokens[idx - 2].parse::<u32>() else {
+                continue;
+            };
+            let fd_str = tokens[idx - 1].trim_end_matches('*');
+            let Ok(fd) = fd_str.parse::<u32>() else {
+                continue;
+            };
+            out.push((
+                pid,
+                fd,
+                tokens[idx + 1].to_string(),
+                tokens[idx + 3].to_string(),
+            ));
+            break;
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "freebsd")]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum FreeBsdFifoIndicator {
+    Wchan(u32),
+    OpenNamedFifo { pid: u32, fd: u32, name: Vec<u8> },
+}
+
+#[cfg(target_os = "freebsd")]
+fn freebsd_ps_snapshot() -> (
+    std::collections::BTreeMap<u32, u32>,
+    std::collections::BTreeSet<u32>,
+) {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-aHxo", "pid=,ppid=,wchan="])
+        .output()
+    else {
+        return (
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeSet::new(),
+        );
+    };
+    parse_freebsd_ps_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(target_os = "freebsd")]
+fn freebsd_procstat_named_fifos(pids: &[u32]) -> Vec<(u32, u32, Vec<u8>, Vec<u8>)> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let mut cmd = Command::new("/usr/bin/procstat");
+    cmd.args(["-h", "-f"]);
+    for pid in pids {
+        cmd.arg(pid.to_string());
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    parse_freebsd_procstat_named_fifos(&out.stdout)
+}
+
+#[cfg(target_os = "freebsd")]
+fn freebsd_pipe_holder_pids(
+    expected_peer_pairs: &[(String, String)],
+    self_pid: u32,
+    owner_uid: u32,
+) -> Vec<u32> {
+    if expected_peer_pairs.is_empty() {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("/usr/bin/fstat")
+        .args(["-u", &owner_uid.to_string()])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut holders = std::collections::BTreeSet::new();
+    for (pid, _, local_addr, peer_addr) in
+        parse_freebsd_fstat_pipe_pairs(&String::from_utf8_lossy(&out.stdout))
+    {
+        if pid != self_pid
+            && expected_peer_pairs
+                .iter()
+                .any(|(want_local, want_peer)| local_addr == *want_local && peer_addr == *want_peer)
+        {
+            holders.insert(pid);
+        }
+    }
+    holders.into_iter().collect()
+}
+
+#[cfg(target_os = "freebsd")]
+fn terminate_freebsd_process_trees(
+    child: &mut std::process::Child,
+    child_reaped: bool,
+    expected_peer_pairs: &[(String, String)],
+    self_pid: u32,
+    owner_uid: u32,
+) {
+    let root_pid = (!child_reaped).then_some(child.id());
+    let mut stopped = std::collections::BTreeSet::new();
+    for _ in 0..4 {
+        let (ppid_map, _) = freebsd_ps_snapshot();
+        let mut roots = Vec::new();
+        if let Some(rp) = root_pid {
+            roots.push(rp);
+        }
+        let holders = freebsd_pipe_holder_pids(expected_peer_pairs, self_pid, owner_uid);
+        roots.extend(holders.iter().copied());
+        let owned = collect_descendants_from_ppid_map(&roots, &ppid_map);
+        let owned_set: std::collections::BTreeSet<u32> = owned.iter().copied().collect();
+        let holder_set: std::collections::BTreeSet<u32> = holders.into_iter().collect();
+        let mut added = false;
+        for &pid in &owned {
+            if pid != self_pid && stopped.insert(pid) {
+                added = true;
+                if root_pid == Some(pid)
+                    || holder_set.contains(&pid)
+                    || ppid_map
+                        .get(&pid)
+                        .is_some_and(|parent_id| owned_set.contains(parent_id))
+                {
+                    signal_unix_pid(pid, rustix::process::Signal::STOP);
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    let (ppid_map, _) = freebsd_ps_snapshot();
+    let mut roots = Vec::new();
+    if let Some(rp) = root_pid {
+        roots.push(rp);
+    }
+    let holders = freebsd_pipe_holder_pids(expected_peer_pairs, self_pid, owner_uid);
+    roots.extend(holders.iter().copied());
+    let owned = collect_descendants_from_ppid_map(&roots, &ppid_map);
+    let owned_set: std::collections::BTreeSet<u32> = owned.iter().copied().collect();
+    let holder_set: std::collections::BTreeSet<u32> = holders.into_iter().collect();
+    for &pid in owned.iter().rev() {
+        if pid == self_pid || root_pid == Some(pid) {
+            continue;
+        }
+        if holder_set.contains(&pid)
+            || ppid_map
+                .get(&pid)
+                .is_some_and(|parent_id| owned_set.contains(parent_id))
+        {
+            signal_unix_pid(pid, rustix::process::Signal::KILL);
+        }
+    }
+    if !child_reaped {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+#[allow(clippy::too_many_lines)]
+fn run_command_with_freebsd_fifo_guard(
+    mut cmd: Command,
+) -> Result<std::process::Output, CoreError> {
+    use std::os::fd::AsRawFd;
+
+    let self_pid = std::process::id();
+    let owner_uid = store::current_euid();
+    let self_inherited_fifos: std::collections::BTreeSet<(u32, Vec<u8>, Vec<u8>)> =
+        freebsd_procstat_named_fifos(&[self_pid])
+            .into_iter()
+            .filter_map(|(_, fd, flags, name)| (fd >= 3).then_some((fd, flags, name)))
+            .collect();
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|source| CoreError::GoToolchainMissing { source })?;
+
+    let mut pipe_fds = Vec::with_capacity(2);
+    for raw_fd in [
+        child.stdout.as_ref().map(AsRawFd::as_raw_fd),
+        child.stderr.as_ref().map(AsRawFd::as_raw_fd),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(fd) = u32::try_from(raw_fd) {
+            pipe_fds.push(fd);
+        }
+    }
+    let expected_peer_pairs: Vec<(String, String)> = Command::new("/usr/bin/fstat")
+        .args(["-p", &self_pid.to_string()])
+        .output()
+        .ok()
+        .map_or_else(Vec::new, |out| {
+            parse_freebsd_fstat_pipe_pairs(&String::from_utf8_lossy(&out.stdout))
+                .into_iter()
+                .filter_map(|(pid, fd, local_addr, peer_addr)| {
+                    (pid == self_pid && pipe_fds.contains(&fd)).then_some((peer_addr, local_addr))
+                })
+                .collect()
+        });
+
+    let mut stdout_drain = match PipeDrain::spawn(child.stdout.take()) {
+        Ok(drain) => drain,
+        Err(source) => {
+            terminate_freebsd_process_trees(
+                &mut child,
+                false,
+                &expected_peer_pairs,
+                self_pid,
+                owner_uid,
+            );
+            return Err(CoreError::Io {
+                message: format!("failed to spawn stdout drain thread for Go subprocess: {source}"),
+            });
+        }
+    };
+    let mut stderr_drain = match PipeDrain::spawn(child.stderr.take()) {
+        Ok(drain) => drain,
+        Err(source) => {
+            terminate_freebsd_process_trees(
+                &mut child,
+                false,
+                &expected_peer_pairs,
+                self_pid,
+                owner_uid,
+            );
+            let _ = stdout_drain.finish_blocking();
+            return Err(CoreError::Io {
+                message: format!("failed to spawn stderr drain thread for Go subprocess: {source}"),
+            });
+        }
+    };
+
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut observed: std::collections::BTreeSet<FreeBsdFifoIndicator> =
         std::collections::BTreeSet::new();
     let mut poll_count: u32 = 0;
 
     loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let stdout = stdout_handle.join().unwrap_or_default();
-                let stderr = stderr_handle.join().unwrap_or_default();
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exit_status = Some(status),
+                Err(source) => {
+                    terminate_freebsd_process_trees(
+                        &mut child,
+                        false,
+                        &expected_peer_pairs,
+                        self_pid,
+                        owner_uid,
+                    );
+                    let _ = stdout_drain.poll_done(Some(Duration::from_millis(50)));
+                    let _ = stderr_drain.poll_done(Some(Duration::from_millis(50)));
+                    return Err(CoreError::GoToolchainMissing { source });
+                }
+                Ok(None) => {}
+            }
+        }
+        if let Some(status) = exit_status {
+            let wait = Some(Duration::from_millis(2));
+            if stdout_drain.poll_done(wait) && stderr_drain.poll_done(wait) {
                 return Ok(std::process::Output {
                     status,
-                    stdout,
-                    stderr,
+                    stdout: stdout_drain.take_bytes(),
+                    stderr: stderr_drain.take_bytes(),
                 });
             }
-            Err(source) => {
-                terminate_linux_process_tree(&mut child);
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(CoreError::GoToolchainMissing { source });
-            }
-            Ok(None) => {}
+        } else {
+            let _ = stdout_drain.poll_done(None);
+            let _ = stderr_drain.poll_done(None);
         }
 
-        let descendants = collect_linux_descendants(child.id());
-        let current_blocked = find_linux_fifo_blocked_threads(&descendants);
-        if current_blocked
-            .iter()
-            .any(|thread| observed_blocked.contains(thread))
+        let (ppid_map, wchan_pids) = freebsd_ps_snapshot();
+        let mut roots = Vec::new();
+        if exit_status.is_none() {
+            roots.push(child.id());
+        }
+        if exit_status.is_some() || poll_count >= 3 {
+            roots.extend(freebsd_pipe_holder_pids(
+                &expected_peer_pairs,
+                self_pid,
+                owner_uid,
+            ));
+        }
+        let monitored = collect_descendants_from_ppid_map(&roots, &ppid_map);
+        let mut current = std::collections::BTreeSet::new();
+        for &pid in &monitored {
+            if wchan_pids.contains(&pid) {
+                current.insert(FreeBsdFifoIndicator::Wchan(pid));
+            }
+        }
+        for (pid, fd, flags, name) in freebsd_procstat_named_fifos(&monitored) {
+            if !self_inherited_fifos.contains(&(fd, flags, name.clone())) {
+                current.insert(FreeBsdFifoIndicator::OpenNamedFifo { pid, fd, name });
+            }
+        }
+        if current.iter().any(|ind| observed.contains(ind)) {
+            terminate_freebsd_process_trees(
+                &mut child,
+                exit_status.is_some(),
+                &expected_peer_pairs,
+                self_pid,
+                owner_uid,
+            );
+            for _ in 0..25 {
+                if stdout_drain.poll_done(Some(Duration::from_millis(5)))
+                    && stderr_drain.poll_done(Some(Duration::from_millis(5)))
+                {
+                    break;
+                }
+            }
+            return Err(fifo_blocked_config_error());
+        }
+        observed = current;
+        std::thread::sleep(Duration::from_millis(fifo_guard_sleep_ms(
+            !observed.is_empty(),
+            poll_count,
+        )));
+        poll_count = poll_count.saturating_add(1);
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MacOsLsofRecord {
+    pid: u32,
+    fd: u32,
+    access: Vec<u8>,
+    file_type: Vec<u8>,
+    device: Vec<u8>,
+    inode: Option<u64>,
+    name: Vec<u8>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_ps_output(
+    text: &str,
+) -> (
+    std::collections::BTreeMap<u32, u32>,
+    std::collections::BTreeMap<u32, String>,
+) {
+    let mut ppid_map = std::collections::BTreeMap::new();
+    let mut cpu_map = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(proc_id_str), Some(parent_id_str), Some(cpu_s)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (Ok(proc_id), Ok(parent_id)) =
+            (proc_id_str.parse::<u32>(), parent_id_str.parse::<u32>())
+        else {
+            continue;
+        };
+        ppid_map.insert(proc_id, parent_id);
+        cpu_map.insert(proc_id, cpu_s.to_string());
+    }
+    (ppid_map, cpu_map)
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+fn flush_macos_lsof_record(
+    out: &mut Vec<MacOsLsofRecord>,
+    pid: Option<u32>,
+    fd: &mut Option<u32>,
+    access: &mut Vec<u8>,
+    file_type: &mut Vec<u8>,
+    device: &mut Vec<u8>,
+    inode: &mut Option<u64>,
+    name: &mut Vec<u8>,
+) {
+    if let (Some(pid), Some(fd_num)) = (pid, fd.take()) {
+        out.push(MacOsLsofRecord {
+            pid,
+            fd: fd_num,
+            access: std::mem::take(access),
+            file_type: std::mem::take(file_type),
+            device: std::mem::take(device),
+            inode: inode.take(),
+            name: std::mem::take(name),
+        });
+    } else {
+        *fd = None;
+        access.clear();
+        file_type.clear();
+        device.clear();
+        *inode = None;
+        name.clear();
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_lsof_records(bytes: &[u8]) -> Vec<MacOsLsofRecord> {
+    let mut out = Vec::new();
+    let mut cur_pid: Option<u32> = None;
+    let mut cur_fd: Option<u32> = None;
+    let mut cur_access = Vec::new();
+    let mut cur_type = Vec::new();
+    let mut cur_dev = Vec::new();
+    let mut cur_ino = None;
+    let mut cur_name = Vec::new();
+
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        let Some((&tag, rest)) = line.split_first() else {
+            continue;
+        };
+        match tag {
+            b'p' => {
+                flush_macos_lsof_record(
+                    &mut out,
+                    cur_pid,
+                    &mut cur_fd,
+                    &mut cur_access,
+                    &mut cur_type,
+                    &mut cur_dev,
+                    &mut cur_ino,
+                    &mut cur_name,
+                );
+                cur_pid = std::str::from_utf8(rest)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok());
+            }
+            b'f' => {
+                flush_macos_lsof_record(
+                    &mut out,
+                    cur_pid,
+                    &mut cur_fd,
+                    &mut cur_access,
+                    &mut cur_type,
+                    &mut cur_dev,
+                    &mut cur_ino,
+                    &mut cur_name,
+                );
+                cur_fd = std::str::from_utf8(rest)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok());
+            }
+            b'a' => cur_access = rest.to_vec(),
+            b't' => cur_type = rest.to_vec(),
+            b'd' => cur_dev = rest.to_vec(),
+            b'i' => {
+                cur_ino = std::str::from_utf8(rest)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok());
+            }
+            b'n' => cur_name = rest.to_vec(),
+            _ => {}
+        }
+    }
+    flush_macos_lsof_record(
+        &mut out,
+        cur_pid,
+        &mut cur_fd,
+        &mut cur_access,
+        &mut cur_type,
+        &mut cur_dev,
+        &mut cur_ino,
+        &mut cur_name,
+    );
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_sample_indicates_blocking_open(output: &str) -> bool {
+    for line in output.lines() {
+        let trimmed = line.trim_start_matches([' ', '\t', '+', '!', ':', '|']);
+        let mut fields = trimmed.split_whitespace();
+        let (Some(count_s), Some(sym)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        let Ok(count) = count_s.parse::<u32>() else {
+            continue;
+        };
+        if count >= 200
+            && matches!(
+                sym,
+                "open"
+                    | "__open"
+                    | "_open"
+                    | "open_nocancel"
+                    | "__open_nocancel"
+                    | "openat"
+                    | "__openat"
+                    | "_openat"
+                    | "openat_nocancel"
+                    | "__openat_nocancel"
+                    | "fifo_open"
+            )
         {
-            terminate_linux_process_tree(&mut child);
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
-            return Err(CoreError::Config {
-                message: "Go analysis blocked opening a non-regular special file (FIFO)"
-                    .to_string(),
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn macos_ps_snapshot() -> (
+    std::collections::BTreeMap<u32, u32>,
+    std::collections::BTreeMap<u32, String>,
+) {
+    let Ok(out) = Command::new("/bin/ps")
+        .args(["-axo", "pid=,ppid=,cputime="])
+        .output()
+    else {
+        return (
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+        );
+    };
+    parse_macos_ps_output(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_lsof_for_pids(pids: &[u32]) -> Vec<MacOsLsofRecord> {
+    if pids.is_empty() {
+        return Vec::new();
+    }
+    let pid_list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let Ok(out) = Command::new("/usr/sbin/lsof")
+        .args(["-n", "-P", "-F", "pftdain", "-a", "-p", &pid_list])
+        .output()
+    else {
+        return Vec::new();
+    };
+    parse_macos_lsof_records(&out.stdout)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pipe_holder_pids(
+    self_pipe_endpoints: &[(Vec<u8>, Vec<u8>)],
+    self_pid: u32,
+    owner_uid: u32,
+) -> Vec<u32> {
+    if self_pipe_endpoints.is_empty() {
+        return Vec::new();
+    }
+    let Ok(out) = Command::new("/usr/sbin/lsof")
+        .args([
+            "-n",
+            "-P",
+            "-F",
+            "pftdn",
+            "-a",
+            "-u",
+            &owner_uid.to_string(),
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    let mut holders = std::collections::BTreeSet::new();
+    for rec in parse_macos_lsof_records(&out.stdout) {
+        if rec.pid == self_pid || rec.file_type != b"PIPE" {
+            continue;
+        }
+        let rec_peer = rec.name.strip_prefix(b"->").unwrap_or(&[]);
+        let matches_ours = self_pipe_endpoints.iter().any(|(our_dev, our_peer)| {
+            (!our_dev.is_empty() && rec_peer == our_dev.as_slice())
+                || (!our_peer.is_empty() && rec.device == *our_peer)
+        });
+        if matches_ours {
+            holders.insert(rec.pid);
+        }
+    }
+    holders.into_iter().collect()
+}
+
+#[cfg(target_os = "macos")]
+fn terminate_macos_process_trees(
+    child: &mut std::process::Child,
+    child_reaped: bool,
+    self_pipe_endpoints: &[(Vec<u8>, Vec<u8>)],
+    self_pid: u32,
+    owner_uid: u32,
+) {
+    let root_pid = (!child_reaped).then_some(child.id());
+    let mut stopped = std::collections::BTreeSet::new();
+    for _ in 0..4 {
+        let (ppid_map, _) = macos_ps_snapshot();
+        let mut roots = Vec::new();
+        if let Some(rp) = root_pid {
+            roots.push(rp);
+        }
+        let holders = macos_pipe_holder_pids(self_pipe_endpoints, self_pid, owner_uid);
+        roots.extend(holders.iter().copied());
+        let owned = collect_descendants_from_ppid_map(&roots, &ppid_map);
+        let owned_set: std::collections::BTreeSet<u32> = owned.iter().copied().collect();
+        let holder_set: std::collections::BTreeSet<u32> = holders.into_iter().collect();
+        let mut added = false;
+        for &pid in &owned {
+            if pid != self_pid && stopped.insert(pid) {
+                added = true;
+                if root_pid == Some(pid)
+                    || holder_set.contains(&pid)
+                    || ppid_map
+                        .get(&pid)
+                        .is_some_and(|parent_id| owned_set.contains(parent_id))
+                {
+                    signal_unix_pid(pid, rustix::process::Signal::STOP);
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    let (ppid_map, _) = macos_ps_snapshot();
+    let mut roots = Vec::new();
+    if let Some(rp) = root_pid {
+        roots.push(rp);
+    }
+    let holders = macos_pipe_holder_pids(self_pipe_endpoints, self_pid, owner_uid);
+    roots.extend(holders.iter().copied());
+    let owned = collect_descendants_from_ppid_map(&roots, &ppid_map);
+    let owned_set: std::collections::BTreeSet<u32> = owned.iter().copied().collect();
+    let holder_set: std::collections::BTreeSet<u32> = holders.into_iter().collect();
+    for &pid in owned.iter().rev() {
+        if pid == self_pid || root_pid == Some(pid) {
+            continue;
+        }
+        if holder_set.contains(&pid)
+            || ppid_map
+                .get(&pid)
+                .is_some_and(|parent_id| owned_set.contains(parent_id))
+        {
+            signal_unix_pid(pid, rustix::process::Signal::KILL);
+        }
+    }
+    if !child_reaped {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_lines)]
+fn run_command_with_macos_fifo_guard(mut cmd: Command) -> Result<std::process::Output, CoreError> {
+    use std::os::fd::AsRawFd;
+
+    let self_pid = std::process::id();
+    let owner_uid = store::current_euid();
+    let self_inherited_fifos: std::collections::BTreeSet<(u32, Vec<u8>, Option<u64>, Vec<u8>)> =
+        macos_lsof_for_pids(&[self_pid])
+            .into_iter()
+            .filter_map(|rec| {
+                (rec.fd >= 3 && rec.file_type == b"FIFO" && rec.name.starts_with(b"/"))
+                    .then_some((rec.fd, rec.access, rec.inode, rec.name))
+            })
+            .collect();
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|source| CoreError::GoToolchainMissing { source })?;
+
+    let mut pipe_fds = Vec::with_capacity(2);
+    for raw_fd in [
+        child.stdout.as_ref().map(AsRawFd::as_raw_fd),
+        child.stderr.as_ref().map(AsRawFd::as_raw_fd),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Ok(fd) = u32::try_from(raw_fd) {
+            pipe_fds.push(fd);
+        }
+    }
+    let self_pipe_endpoints: Vec<(Vec<u8>, Vec<u8>)> = macos_lsof_for_pids(&[self_pid])
+        .into_iter()
+        .filter_map(|rec| {
+            (rec.file_type == b"PIPE" && pipe_fds.contains(&rec.fd)).then(|| {
+                let peer = rec
+                    .name
+                    .strip_prefix(b"->")
+                    .map_or_else(Vec::new, <[u8]>::to_vec);
+                (rec.device, peer)
+            })
+        })
+        .collect();
+
+    let mut stdout_drain = match PipeDrain::spawn(child.stdout.take()) {
+        Ok(drain) => drain,
+        Err(source) => {
+            terminate_macos_process_trees(
+                &mut child,
+                false,
+                &self_pipe_endpoints,
+                self_pid,
+                owner_uid,
+            );
+            return Err(CoreError::Io {
+                message: format!("failed to spawn stdout drain thread for Go subprocess: {source}"),
             });
         }
-        observed_blocked = current_blocked;
+    };
+    let mut stderr_drain = match PipeDrain::spawn(child.stderr.take()) {
+        Ok(drain) => drain,
+        Err(source) => {
+            terminate_macos_process_trees(
+                &mut child,
+                false,
+                &self_pipe_endpoints,
+                self_pid,
+                owner_uid,
+            );
+            let _ = stdout_drain.finish_blocking();
+            return Err(CoreError::Io {
+                message: format!("failed to spawn stderr drain thread for Go subprocess: {source}"),
+            });
+        }
+    };
 
-        let sleep_ms = if !observed_blocked.is_empty() {
-            15
-        } else if poll_count < 5 {
-            2
-        } else if poll_count < 15 {
-            5
+    let mut exit_status: Option<std::process::ExitStatus> = None;
+    let mut observed_fifos: std::collections::BTreeSet<(u32, u32, Option<u64>, Vec<u8>)> =
+        std::collections::BTreeSet::new();
+    let mut last_cpu: std::collections::BTreeMap<u32, (String, u32)> =
+        std::collections::BTreeMap::new();
+    let mut poll_count: u32 = 0;
+
+    loop {
+        if exit_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(status)) => exit_status = Some(status),
+                Err(source) => {
+                    terminate_macos_process_trees(
+                        &mut child,
+                        false,
+                        &self_pipe_endpoints,
+                        self_pid,
+                        owner_uid,
+                    );
+                    let _ = stdout_drain.poll_done(Some(Duration::from_millis(50)));
+                    let _ = stderr_drain.poll_done(Some(Duration::from_millis(50)));
+                    return Err(CoreError::GoToolchainMissing { source });
+                }
+                Ok(None) => {}
+            }
+        }
+        if let Some(status) = exit_status {
+            let wait = Some(Duration::from_millis(2));
+            if stdout_drain.poll_done(wait) && stderr_drain.poll_done(wait) {
+                return Ok(std::process::Output {
+                    status,
+                    stdout: stdout_drain.take_bytes(),
+                    stderr: stderr_drain.take_bytes(),
+                });
+            }
         } else {
-            15
-        };
-        std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+            let _ = stdout_drain.poll_done(None);
+            let _ = stderr_drain.poll_done(None);
+        }
+
+        let (ppid_map, cpu_map) = macos_ps_snapshot();
+        let mut roots = Vec::new();
+        if exit_status.is_none() {
+            roots.push(child.id());
+        }
+        if exit_status.is_some() || poll_count >= 3 {
+            roots.extend(macos_pipe_holder_pids(
+                &self_pipe_endpoints,
+                self_pid,
+                owner_uid,
+            ));
+        }
+        let monitored = collect_descendants_from_ppid_map(&roots, &ppid_map);
+
+        let mut current_fifos = std::collections::BTreeSet::new();
+        for rec in macos_lsof_for_pids(&monitored) {
+            if rec.file_type == b"FIFO"
+                && rec.name.starts_with(b"/")
+                && !self_inherited_fifos.contains(&(
+                    rec.fd,
+                    rec.access,
+                    rec.inode,
+                    rec.name.clone(),
+                ))
+            {
+                current_fifos.insert((rec.pid, rec.fd, rec.inode, rec.name));
+            }
+        }
+
+        let mut triggered = current_fifos
+            .iter()
+            .any(|item| observed_fifos.contains(item));
+        observed_fifos = current_fifos;
+
+        if !triggered {
+            let mut stalled_pids = Vec::new();
+            for &pid in &monitored {
+                if let Some(cpu) = cpu_map.get(&pid) {
+                    let next_streak = match last_cpu.get(&pid) {
+                        Some((prev, n)) if prev == cpu => n.saturating_add(1),
+                        _ => 1,
+                    };
+                    if next_streak >= 6 {
+                        stalled_pids.push(pid);
+                        last_cpu.insert(pid, (cpu.clone(), 0));
+                    } else {
+                        last_cpu.insert(pid, (cpu.clone(), next_streak));
+                    }
+                }
+            }
+            for pid in stalled_pids {
+                if let Ok(out) = Command::new("/usr/bin/sample")
+                    .args([&pid.to_string(), "1", "-mayDie"])
+                    .output()
+                {
+                    if macos_sample_indicates_blocking_open(&String::from_utf8_lossy(&out.stdout)) {
+                        triggered = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if triggered {
+            terminate_macos_process_trees(
+                &mut child,
+                exit_status.is_some(),
+                &self_pipe_endpoints,
+                self_pid,
+                owner_uid,
+            );
+            for _ in 0..25 {
+                if stdout_drain.poll_done(Some(Duration::from_millis(5)))
+                    && stderr_drain.poll_done(Some(Duration::from_millis(5)))
+                {
+                    break;
+                }
+            }
+            return Err(fifo_blocked_config_error());
+        }
+
+        std::thread::sleep(Duration::from_millis(fifo_guard_sleep_ms(
+            !observed_fifos.is_empty(),
+            poll_count,
+        )));
         poll_count = poll_count.saturating_add(1);
     }
 }
@@ -3530,6 +5094,74 @@ fn checked_sidecar_dir(label: &str, path: PathBuf) -> Result<PathBuf, CoreError>
     })
 }
 
+fn read_goextract_source_file(path: &std::path::Path) -> Result<Vec<u8>, CoreError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{openat, Mode, OFlags, CWD};
+        use std::io::Read as _;
+
+        let fd = openat(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|source| CoreError::Io {
+            message: format!(
+                "failed to open goextract source {} for helper cache key: {source}",
+                path.display()
+            ),
+        })?;
+        let mut file = std::fs::File::from(fd);
+        let meta = file.metadata().map_err(|source| CoreError::Io {
+            message: format!(
+                "failed to stat goextract source {} for helper cache key: {source}",
+                path.display()
+            ),
+        })?;
+        if !meta.is_file() {
+            return Err(CoreError::Config {
+                message: format!(
+                    "goextract source {} is a non-regular special file",
+                    path.display()
+                ),
+            });
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|source| CoreError::Io {
+                message: format!(
+                    "failed to read goextract source {} for helper cache key: {source}",
+                    path.display()
+                ),
+            })?;
+        Ok(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::metadata(path).map_err(|source| CoreError::Io {
+            message: format!(
+                "failed to stat goextract source {} for helper cache key: {source}",
+                path.display()
+            ),
+        })?;
+        if !meta.is_file() {
+            return Err(CoreError::Config {
+                message: format!(
+                    "goextract source {} is a non-regular special file",
+                    path.display()
+                ),
+            });
+        }
+        std::fs::read(path).map_err(|source| CoreError::Io {
+            message: format!(
+                "failed to read goextract source {} for helper cache key: {source}",
+                path.display()
+            ),
+        })
+    }
+}
+
 pub(crate) fn goextract_source_hash(root: &std::path::Path) -> Result<String, CoreError> {
     let mut files = Vec::new();
     collect_goextract_source_files(root, true, &mut files)?;
@@ -3545,12 +5177,7 @@ pub(crate) fn goextract_source_hash(root: &std::path::Path) -> Result<String, Co
         })?;
         hasher.update(rel.to_string_lossy().as_bytes());
         hasher.update(b"\0");
-        let bytes = std::fs::read(&path).map_err(|source| CoreError::Io {
-            message: format!(
-                "failed to read goextract source {} for helper cache key: {source}",
-                path.display()
-            ),
-        })?;
+        let bytes = read_goextract_source_file(&path)?;
         hasher.update(blake3_hex(&bytes).as_bytes());
         hasher.update(b"\0");
     }
@@ -6684,6 +8311,221 @@ mod tests {
                 ),
                 "non-Unix targets must decline cgo caching without verified compiler provenance"
             );
+        }
+
+        #[test]
+        fn r29_cross_unix_fifo_guard_parsers_match_freebsd_and_macos_formats() {
+            // FreeBSD `ps -aHxo pid=,ppid=,wchan=`
+            let (fb_ppid, fb_wchan) = super::super::parse_freebsd_ps_output(
+                "  100     1 wait\n  200   100 fifoor\n  201   200 fifoow\n  202   100 select\n",
+            );
+            assert_eq!(fb_ppid.get(&200), Some(&100));
+            assert_eq!(fb_ppid.get(&201), Some(&200));
+            assert!(fb_wchan.contains(&200));
+            assert!(fb_wchan.contains(&201));
+            assert!(!fb_wchan.contains(&202));
+
+            // FreeBSD `procstat -h -f` with spaces and non-UTF-8 bytes in COMM
+            let mut procstat_line =
+                b"  200 bad \xff comm   3 v f r-------   1       0 -   /var/tmp/blocked.go\n"
+                    .to_vec();
+            procstat_line
+                .extend_from_slice(b"  200 cat           1 p - rw------   2       0 -   -\n");
+            let fb_fifos = super::super::parse_freebsd_procstat_named_fifos(&procstat_line);
+            assert_eq!(
+                fb_fifos,
+                vec![(
+                    200,
+                    3,
+                    b"r-------".to_vec(),
+                    b"/var/tmp/blocked.go".to_vec()
+                )]
+            );
+
+            // FreeBSD `fstat` pipe pairs
+            let fb_pipes = super::super::parse_freebsd_fstat_pipe_pairs(
+                "simon gnr8 100 5* pipe fffff80001 <-> fffff80002 0 rw\n\
+                 simon orphan 300 1* pipe fffff80002 <-> fffff80001 0 rw\n",
+            );
+            assert_eq!(
+                fb_pipes,
+                vec![
+                    (100, 5, "fffff80001".to_string(), "fffff80002".to_string()),
+                    (300, 1, "fffff80002".to_string(), "fffff80001".to_string()),
+                ]
+            );
+
+            // macOS `ps -axo pid=,ppid=,cputime=`
+            let (mac_ppid, mac_cpu) =
+                super::super::parse_macos_ps_output("  100     1 0:00.01\n  200   100 0:00.00\n");
+            assert_eq!(mac_ppid.get(&200), Some(&100));
+            assert_eq!(mac_cpu.get(&200).map(String::as_str), Some("0:00.00"));
+
+            // macOS `lsof -n -P -F pftdain`
+            let lsof_raw =
+                b"p200\nf3\nar\ntFIFO\nd0x100\ni42\nn/var/tmp/blocked.go\nf1\naw\ntPIPE\nd0xabc\nn->0xdef\n";
+            let recs = super::super::parse_macos_lsof_records(lsof_raw);
+            assert_eq!(recs.len(), 2);
+            assert_eq!(recs[0].pid, 200);
+            assert_eq!(recs[0].fd, 3);
+            assert_eq!(recs[0].access, b"r");
+            assert_eq!(recs[0].file_type, b"FIFO");
+            assert_eq!(recs[0].inode, Some(42));
+            assert_eq!(recs[0].name, b"/var/tmp/blocked.go");
+            assert_eq!(recs[1].file_type, b"PIPE");
+            assert_eq!(recs[1].name, b"->0xdef");
+
+            // macOS `sample` output
+            assert!(super::super::macos_sample_indicates_blocking_open(
+                "    +   892 __open  (in libsystem_kernel.dylib) + 10\n"
+            ));
+            assert!(!super::super::macos_sample_indicates_blocking_open(
+                "    +   892 kevent  (in libsystem_kernel.dylib) + 10\n\
+                 +     5 __open  (in libsystem_kernel.dylib) + 10\n"
+            ));
+        }
+
+        #[test]
+        #[cfg(target_os = "linux")]
+        #[allow(clippy::too_many_lines)]
+        fn r29_linux_fifo_guard_handles_non_utf8_comm_idle_writer_no_wchan_orphan_and_helper_hash()
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            use std::os::unix::fs::PermissionsExt as _;
+
+            // 1. Raw-byte `/proc/<pid>/stat` parser handles non-UTF-8 `comm` with `)` and spaces.
+            assert_eq!(
+                super::super::parse_linux_stat_state_and_ppid(
+                    b"4242 (driv\xff ) name) S 1001 1001 1001\n"
+                ),
+                Some((b'S', 1001))
+            );
+
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-r29-linux-guard-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos()),
+            ));
+            std::fs::create_dir_all(&root).expect("mkdir root");
+            let root = std::fs::canonicalize(&root).expect("canon root");
+            let fifo = root.join("blocked.go");
+            let st = std::process::Command::new("mkfifo")
+                .args(["-m", "644"])
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(st.success());
+
+            // 2. Non-UTF-8 child executable `driv\xff` blocked on FIFO is killed (no leak).
+            let mut bad_name = root.as_os_str().to_os_string().into_vec();
+            bad_name.extend_from_slice(b"/driv\xff");
+            let bad_bin = std::path::PathBuf::from(std::ffi::OsString::from_vec(bad_name));
+            let pid_file = root.join("driv.pid");
+            std::fs::write(
+                &bad_bin,
+                format!(
+                    "#!/bin/sh\necho $$ > \"{}\"\nexec /bin/cat \"{}\"\n",
+                    pid_file.display(),
+                    fifo.display()
+                ),
+            )
+            .expect("write driv");
+            std::fs::set_permissions(&bad_bin, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod driv");
+            let mut parent_cmd = std::process::Command::new("/bin/sh");
+            parent_cmd.args(["-c", "\"$1\""]).arg("--").arg(&bad_bin);
+            let err = super::super::run_command_with_fifo_guard(parent_cmd)
+                .expect_err("non-UTF-8 descendant blocking on FIFO must fail");
+            assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
+            if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+                if let Ok(driv_pid) = pid_str.trim().parse::<u32>() {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    assert!(
+                        !std::path::Path::new(&format!("/proc/{driv_pid}")).exists()
+                            || super::super::linux_proc_state_and_ppid(driv_pid)
+                                .is_some_and(|(s, _)| s == b'Z'),
+                        "non-UTF-8 descendant PID {driv_pid} must not survive teardown"
+                    );
+                }
+            }
+
+            // 3. Wrapper that backgrounds a FIFO reader holding stdout and exits 0 must NOT hang
+            //    joining pipe drains and must terminate the orphan.
+            let orphan_pid_file = root.join("orphan.pid");
+            let mut orphan_cmd = std::process::Command::new("/bin/sh");
+            orphan_cmd.arg("-c").arg(format!(
+                "/bin/cat \"{}\" &\necho $! > \"{}\"\nexit 0\n",
+                fifo.display(),
+                orphan_pid_file.display()
+            ));
+            let err = super::super::run_command_with_fifo_guard(orphan_cmd)
+                .expect_err("reparented pipe-holding FIFO orphan must fail cleanly");
+            assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
+            if let Ok(pid_str) = std::fs::read_to_string(&orphan_pid_file) {
+                if let Ok(orphan_pid) = pid_str.trim().parse::<u32>() {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    assert!(
+                        !std::path::Path::new(&format!("/proc/{orphan_pid}")).exists()
+                            || super::super::linux_proc_state_and_ppid(orphan_pid)
+                                .is_some_and(|(s, _)| s == b'Z'),
+                        "reparented pipe-holding orphan PID {orphan_pid} must not survive teardown"
+                    );
+                }
+            }
+
+            // 4. Blocking FIFO open detected even when `/proc/.../wchan` is disabled/unreadable.
+            let mut no_wchan_cmd = std::process::Command::new("/bin/cat");
+            no_wchan_cmd.arg(&fifo);
+            let err = super::super::run_command_with_linux_fifo_guard_inner(no_wchan_cmd, false)
+                .expect_err("blocking openat must be rejected even without wchan");
+            assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
+
+            // 5. Idle writer (`O_RDWR`) on FIFO causes immediate open and blocked read -> detected
+            //    via open named FIFO fd in `/proc/<pid>/fd/*`.
+            let idle_writer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fifo)
+                .expect("open fifo O_RDWR");
+            let mut idle_cmd = std::process::Command::new("/bin/cat");
+            idle_cmd.arg(&fifo);
+            let err = super::super::run_command_with_fifo_guard(idle_cmd)
+                .expect_err("idle-writer FIFO must be rejected");
+            assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
+
+            // 6. `goextract_source_hash` rejects a FIFO `blocked.go` inside the helper dir
+            //    without hanging (both with and without an idle writer).
+            let helper_dir = root.join("fake-goextract");
+            std::fs::create_dir_all(&helper_dir).expect("mkdir fake-goextract");
+            std::fs::write(
+                helper_dir.join("go.mod"),
+                "module example.org/h\n\ngo 1.22\n",
+            )
+            .expect("write go.mod");
+            let helper_fifo = helper_dir.join("blocked.go");
+            let st2 = std::process::Command::new("mkfifo")
+                .args(["-m", "644"])
+                .arg(&helper_fifo)
+                .status()
+                .expect("mkfifo helper");
+            assert!(st2.success());
+            let err = super::super::goextract_source_hash(&helper_dir)
+                .expect_err("FIFO in helper dir must return CoreError::Config");
+            assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
+            let helper_writer = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&helper_fifo)
+                .expect("open helper fifo O_RDWR");
+            let err = super::super::goextract_source_hash(&helper_dir)
+                .expect_err("idle-writer FIFO in helper dir must return CoreError::Config");
+            assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
+
+            drop(helper_writer);
+            drop(idle_writer);
+            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }

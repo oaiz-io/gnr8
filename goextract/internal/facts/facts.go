@@ -20,6 +20,13 @@ import (
 	"sort"
 )
 
+// ParsedFileDigest records the exact clean file path and SHA-256 hex digest of raw
+// source bytes verified for a loaded local Go file during extraction.
+type ParsedFileDigest struct {
+	Path   string `json:"path"`
+	Sha256 string `json:"sha256"`
+}
+
 // GoFacts is the top-level facts document for a single target module.
 //
 // ExtractorToolchain names the toolchain THIS SIDECAR BINARY was built with, which is
@@ -31,22 +38,23 @@ import (
 // by design: any sidecar may report the toolchain identity it runs under, and one that
 // does not simply omits it.
 type GoFacts struct {
-	Module                         string           `json:"module"`
-	ExtractorToolchain             string           `json:"extractor_toolchain,omitempty"`
-	LoadedModules                  []string         `json:"loaded_modules,omitempty"`
-	LoadedPackageDirs              []string         `json:"loaded_package_dirs,omitempty"`
-	LoadedGorootRelDirs            []string         `json:"loaded_goroot_rel_dirs,omitempty"`
-	LoadedGomodcacheRelDirs        []string         `json:"loaded_gomodcache_rel_dirs,omitempty"`
-	LoadedGomodcacheMetaRelPaths   []string         `json:"loaded_gomodcache_meta_rel_paths,omitempty"`
-	LoadedGomodcacheShadowRelPaths []string         `json:"loaded_gomodcache_shadow_rel_paths,omitempty"`
-	LoadedExternalDepsDigest       string           `json:"loaded_external_deps_digest,omitempty"`
-	LoadedPackagePaths             []string         `json:"loaded_package_paths,omitempty"`
-	LoadedHasCgo                   bool             `json:"loaded_has_cgo,omitempty"`
-	LoadedHasEmbed                 bool             `json:"loaded_has_embed,omitempty"`
-	LoadedHasAdjustedPositions     bool             `json:"loaded_has_adjusted_positions,omitempty"`
-	Routes                         []RouteFact      `json:"routes"`
-	Schemas                        []SchemaFact     `json:"schemas"`
-	Diagnostics                    []DiagnosticFact `json:"diagnostics"`
+	Module                         string             `json:"module"`
+	ExtractorToolchain             string             `json:"extractor_toolchain,omitempty"`
+	LoadedModules                  []string           `json:"loaded_modules,omitempty"`
+	LoadedPackageDirs              []string           `json:"loaded_package_dirs,omitempty"`
+	LoadedGorootRelDirs            []string           `json:"loaded_goroot_rel_dirs,omitempty"`
+	LoadedGomodcacheRelDirs        []string           `json:"loaded_gomodcache_rel_dirs,omitempty"`
+	LoadedGomodcacheMetaRelPaths   []string           `json:"loaded_gomodcache_meta_rel_paths,omitempty"`
+	LoadedGomodcacheShadowRelPaths []string           `json:"loaded_gomodcache_shadow_rel_paths,omitempty"`
+	LoadedExternalDepsDigest       string             `json:"loaded_external_deps_digest,omitempty"`
+	LoadedParsedLocalFiles         []ParsedFileDigest `json:"loaded_parsed_local_files,omitempty"`
+	LoadedPackagePaths             []string           `json:"loaded_package_paths,omitempty"`
+	LoadedHasCgo                   bool               `json:"loaded_has_cgo,omitempty"`
+	LoadedHasEmbed                 bool               `json:"loaded_has_embed,omitempty"`
+	LoadedHasAdjustedPositions     bool               `json:"loaded_has_adjusted_positions,omitempty"`
+	Routes                         []RouteFact        `json:"routes"`
+	Schemas                        []SchemaFact       `json:"schemas"`
+	Diagnostics                    []DiagnosticFact   `json:"diagnostics"`
 }
 
 // RouteFact describes one HTTP route, derived PURELY from source code. There is
@@ -392,6 +400,7 @@ func sortDoc(doc *GoFacts) {
 	doc.LoadedGomodcacheRelDirs = sortDedupStrings(doc.LoadedGomodcacheRelDirs)
 	doc.LoadedGomodcacheMetaRelPaths = sortDedupStrings(doc.LoadedGomodcacheMetaRelPaths)
 	doc.LoadedGomodcacheShadowRelPaths = sortDedupStrings(doc.LoadedGomodcacheShadowRelPaths)
+	doc.LoadedParsedLocalFiles = sortDedupParsedFileDigests(doc.LoadedParsedLocalFiles)
 	doc.LoadedPackagePaths = sortDedupStrings(doc.LoadedPackagePaths)
 	sort.Slice(doc.Schemas, func(i, j int) bool {
 		return doc.Schemas[i].ID < doc.Schemas[j].ID
@@ -428,6 +437,25 @@ func sortDedupStrings(items []string) []string {
 		return items
 	}
 	sort.Strings(items)
+	dedup := items[:0]
+	for _, item := range items {
+		if len(dedup) == 0 || dedup[len(dedup)-1] != item {
+			dedup = append(dedup, item)
+		}
+	}
+	return dedup
+}
+
+func sortDedupParsedFileDigests(items []ParsedFileDigest) []ParsedFileDigest {
+	if len(items) == 0 {
+		return items
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].Path != items[j].Path {
+			return items[i].Path < items[j].Path
+		}
+		return items[i].Sha256 < items[j].Sha256
+	})
 	dedup := items[:0]
 	for _, item := range items {
 		if len(dedup) == 0 || dedup[len(dedup)-1] != item {
