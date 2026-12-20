@@ -16361,6 +16361,40 @@ func (s Server) create(c *gin.Context) {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[cfg(unix)]
+    fn make_stdlib_cgo_unused_replace_fixture(prefix: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        for sub in ["core", "unused", "bin", "gc-base", "gc-1", "gc-2", "gc-3"] {
+            std::fs::create_dir_all(root.join(sub)).expect("mkdir test dir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let (core, unused) = (root.join("core"), root.join("unused"));
+        let config_h = unused.join("config.h");
+        std::fs::write(
+            core.join("go.mod"),
+            "module example.org/app\n\ngo 1.22\n\nreplace example.org/unused => ../unused\n",
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("api.go"),
+            "package app\n\ntype PingDTO struct{ OK bool `json:\"ok\"` }\n",
+        )
+        .expect("write api.go");
+        std::fs::write(
+            unused.join("go.mod"),
+            "module example.org/unused\n\ngo 1.22\n",
+        )
+        .expect("write unused go.mod");
+        std::fs::write(&config_h, "#define CONFIG_OK 1\n").expect("write valid config.h");
+        (root, core, config_h)
+    }
+
     #[test]
     #[cfg(unix)]
     fn go_gin_path_compiler_wrapper_declines_stale_cache_for_stdlib_cgo() {
@@ -16371,37 +16405,9 @@ func (s Server) create(c *gin.Context) {
             return;
         };
         let real_cc = std::fs::canonicalize(&real_cc).expect("canonicalize system cc");
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-path-cc-wrapper-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        for sub in ["core", "unused", "bin", "gc-1", "gc-2", "gc-3"] {
-            std::fs::create_dir_all(root.join(sub)).expect("mkdir test dir");
-        }
-        let root = std::fs::canonicalize(&root).expect("canonicalize root");
-        let (core, unused, bin) = (root.join("core"), root.join("unused"), root.join("bin"));
-        let config_h = unused.join("config.h");
-
-        std::fs::write(
-            core.join("go.mod"),
-            "module example.org/app\n\ngo 1.22\n\nreplace example.org/unused => ../unused\n",
-        )
-        .expect("write core go.mod");
-        std::fs::write(
-            core.join("api.go"),
-            "package app\n\nimport _ \"runtime/cgo\"\n\ntype PingDTO struct{ OK bool `json:\"ok\"` }\n",
-        )
-        .expect("write api.go");
-        std::fs::write(
-            unused.join("go.mod"),
-            "module example.org/unused\n\ngo 1.22\n",
-        )
-        .expect("write unused go.mod");
-        std::fs::write(&config_h, "#define CONFIG_OK 1\n").expect("write valid config.h");
-
+        let (root, core, config_h) =
+            make_stdlib_cgo_unused_replace_fixture("gnr8-go-path-cc-wrapper");
+        let bin = root.join("bin");
         let wrapper = bin.join(cc_name);
         let script = format!(
             "#!/bin/sh\nexec '{}' -include '{}' \"$@\"\n",
@@ -16412,12 +16418,39 @@ func (s Server) create(c *gin.Context) {
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
             .expect("chmod cc wrapper");
 
+        let src = GoGin::new().inputs(["."]).packages([".", "runtime/cgo"]);
+
+        // Control baseline: without the PATH wrapper, loading `.` + `runtime/cgo` MUST be
+        // cacheable (`loaded_has_cgo == false`), proving the guard below is what prevents caching.
+        {
+            let base_cx = Cx::new(core.clone());
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("GOCACHE".to_string(), root.join("gc-base").into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let base = src.load(&base_cx, None).expect("baseline load");
+            assert!(
+                !base
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code.starts_with("source.load.")),
+                "baseline must load cleanly: {:?}",
+                base.diagnostics
+            );
+            assert_eq!(
+                go_gin_cache_entries(&base_cx).len(),
+                1,
+                "baseline pure-Go + stdlib runtime/cgo fixture must be cacheable"
+            );
+            let _ = std::fs::remove_dir_all(core.join(".gnr8"));
+        }
+
         let sys_path = std::env::var_os("PATH").unwrap_or_default();
         let wrapper_path =
             std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&sys_path)))
                 .expect("join wrapper PATH");
         let store = crate::store::Store::at(root.join("store"));
-        let src = GoGin::new().inputs(["."]);
         let cx = Cx::new(core.clone());
 
         let run_load = |gocache: &str, target_cx: &Cx, st: Option<&crate::store::Store>| {
@@ -16468,44 +16501,31 @@ func (s Server) create(c *gin.Context) {
             return;
         };
         if cc_name != "gcc" {
-            // `GCC_COMPARE_DEBUG` is specific to GCC; unit coverage for the env guard itself runs
-            // cross-platform in `analyze::helper::tests`.
             return;
         }
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-gcc-compare-debug-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        for sub in ["core", "unused", "gc-1", "gc-2", "gc-3"] {
-            std::fs::create_dir_all(root.join(sub)).expect("mkdir test dir");
-        }
-        let root = std::fs::canonicalize(&root).expect("canonicalize root");
-        let (core, unused) = (root.join("core"), root.join("unused"));
-        let config_h = unused.join("config.h");
+        let (root, core, config_h) =
+            make_stdlib_cgo_unused_replace_fixture("gnr8-go-gcc-compare-debug");
+        let src = GoGin::new().inputs(["."]).packages([".", "runtime/cgo"]);
 
-        std::fs::write(
-            core.join("go.mod"),
-            "module example.org/app\n\ngo 1.22\n\nreplace example.org/unused => ../unused\n",
-        )
-        .expect("write core go.mod");
-        std::fs::write(
-            core.join("api.go"),
-            "package app\n\nimport _ \"runtime/cgo\"\n\ntype PingDTO struct{ OK bool `json:\"ok\"` }\n",
-        )
-        .expect("write api.go");
-        std::fs::write(
-            unused.join("go.mod"),
-            "module example.org/unused\n\ngo 1.22\n",
-        )
-        .expect("write unused go.mod");
-        std::fs::write(&config_h, "#define CONFIG_OK 1\n").expect("write valid config.h");
+        // Control baseline: without GCC_COMPARE_DEBUG, the fixture MUST be cacheable.
+        {
+            let base_cx = Cx::new(core.clone());
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("GOCACHE".to_string(), root.join("gc-base").into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let base = src.load(&base_cx, None).expect("baseline load");
+            assert!(!base
+                .diagnostics
+                .iter()
+                .any(|d| d.code.starts_with("source.load.")));
+            assert_eq!(go_gin_cache_entries(&base_cx).len(), 1);
+            let _ = std::fs::remove_dir_all(core.join(".gnr8"));
+        }
 
         let compare_debug = format!("-include{}", config_h.display());
         let store = crate::store::Store::at(root.join("store"));
-        let src = GoGin::new().inputs(["."]);
         let cx = Cx::new(core.clone());
 
         let run_load = |gocache: &str, target_cx: &Cx, st: Option<&crate::store::Store>| {
@@ -16548,6 +16568,114 @@ func (s Server) create(c *gin.Context) {
             "fresh load must observe #error CONFIG_CHANGED under GCC_COMPARE_DEBUG"
         );
         assert_eq!(after_failed, fresh_failed);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_cgo_disabled_goenv_swap_after_first_probe_matches_cold() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let Some(real_go) = crate::analyze::helper::test_find_executable_on_path("go") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-cgo0-goenv-swap-e2e-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        for sub in ["app", "bin"] {
+            std::fs::create_dir_all(root.join(sub)).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let (app, bin) = (root.join("app"), root.join("bin"));
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            app.join("base.go"),
+            "package app\n\ntype BaseDTO struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write base.go");
+        std::fs::write(
+            app.join("preview.go"),
+            "//go:build preview\n\npackage app\n\ntype PreviewDTO struct{ Flag bool `json:\"flag\"` }\n",
+        )
+        .expect("write preview.go");
+
+        let (goenv, goenv_next, marker, go_wrap) = (
+            root.join("go.env"),
+            root.join("go.env.next"),
+            root.join("swapped"),
+            bin.join("go"),
+        );
+        let script = format!(
+            "#!/bin/sh\n'{}' \"$@\"\nrc=$?\nif [ ! -f '{}' ] && [ -f '{}' ]; then : > '{}'; mv '{}' '{}'; fi\nexit $rc\n",
+            real_go.display(),
+            marker.display(),
+            goenv_next.display(),
+            marker.display(),
+            goenv_next.display(),
+            goenv.display(),
+        );
+        std::fs::write(&go_wrap, script).expect("write go wrapper");
+        std::fs::set_permissions(&go_wrap, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod go wrapper");
+
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        let wrap_path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&sys_path)))
+                .expect("join PATH");
+        let src = GoGin::new().inputs(["."]);
+
+        // 1. Warm cache under CGO_ENABLED=0 and empty GOENV (1 schema: BaseDTO).
+        std::fs::write(&goenv, "").expect("write empty goenv");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOENV".to_string(), goenv.clone().into_os_string()),
+            ]);
+            let cx = Cx::new(app.clone());
+            let warm = src.load(&cx, None).expect("warm load");
+            assert_eq!(warm.schemas.len(), 1);
+            assert_eq!(go_gin_cache_entries(&cx).len(), 1);
+        }
+
+        // 2. Run warm-cached and cold-uncached loads with the identical GOENV transition right
+        //    after the first `go env` call; both must observe PreviewDTO (2 schemas).
+        let run_swapped = |clear_cache: bool| {
+            if clear_cache {
+                let _ = std::fs::remove_dir_all(app.join(".gnr8"));
+            }
+            let _ = std::fs::remove_file(&marker);
+            std::fs::write(&goenv, "").expect("reset goenv");
+            std::fs::write(&goenv_next, "GOFLAGS=-tags=preview\n").expect("stage next goenv");
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), wrap_path.clone()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOENV".to_string(), goenv.clone().into_os_string()),
+            ]);
+            src.load(&Cx::new(app.clone()), None)
+                .expect("swapped goenv load")
+        };
+
+        let warm_swapped = run_swapped(false);
+        let cold_swapped = run_swapped(true);
+        assert_eq!(
+            cold_swapped.schemas.len(),
+            2,
+            "cold run must see BaseDTO + PreviewDTO"
+        );
+        assert_eq!(
+            warm_swapped.schemas.len(),
+            cold_swapped.schemas.len(),
+            "warm run under CGO_ENABLED=0 GOENV transition must match cold run"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

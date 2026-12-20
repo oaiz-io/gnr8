@@ -1044,21 +1044,45 @@ const fn cgo_tools_on_path_decline_cache(
     true
 }
 
-/// Probe the full set of Go toolchain and cgo settings (including Go's `ExtraEnvVarsCostly`
-/// flags) in one atomic `go env -json` invocation pinned to `pin`. Returns `None` if `go env`
-/// fails (for example malformed quoting in `CGO_CFLAGS` while `CGO_ENABLED != 0`).
-fn probe_full_toolchain_with_pin(
+/// Discover the effective `GOENV` path for `target_dir` before snapshotting and pinning it.
+fn probe_goenv_path(go_bin: &str, target_dir: &str) -> Result<String, CoreError> {
+    let mut cmd = Command::new(go_bin);
+    cmd.arg("env")
+        .arg("-json")
+        .arg("GOENV")
+        .current_dir(target_dir);
+    apply_resolved_tmpdir(&mut cmd);
+    apply_test_go_env_isolation(&mut cmd);
+    let output = cmd
+        .output()
+        .map_err(|source| CoreError::GoToolchainMissing { source })?;
+    if !output.status.success() {
+        return Err(CoreError::HelperExit {
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let settings = ["GOENV"];
+    let map = parse_go_env_map(&stdout, &settings)?;
+    let mut reading = extract_go_env_settings(&map, &stdout, &settings)?;
+    Ok(reading.pop().map_or_else(String::new, |(_, val)| val))
+}
+
+/// Probe all non-costly Go toolchain, build, and cgo settings in one `go env -json` invocation
+/// under an optional immutable `TempGoEnvPin`. Safe even when `CGO_ENABLED=0` and `CGO_CFLAGS` has
+/// malformed quoting because Go's `ExtraEnvVarsCostly` are excluded.
+fn probe_noncostly_toolchain(
     go_bin: &str,
     target_dir: &str,
-    pin: &TempGoEnvPin,
-) -> Option<GoToolchain> {
+    pin: Option<&TempGoEnvPin>,
+) -> Result<GoToolchain, CoreError> {
     let mut cmd = Command::new(go_bin);
     cmd.arg("env")
         .arg("-json")
         .args(GO_ENV_SETTINGS)
         .args(GO_HELPER_DOWNLOAD_ENV_SETTINGS)
         .args(GO_CGO_NONCOSTLY_GUARD_SETTINGS)
-        .args(GO_CGO_COSTLY_GUARD_SETTINGS)
         .arg("GOROOT")
         .arg("GOWORK")
         .arg("GOMOD")
@@ -1066,8 +1090,40 @@ fn probe_full_toolchain_with_pin(
         .current_dir(target_dir);
     apply_resolved_tmpdir(&mut cmd);
     apply_test_go_env_isolation(&mut cmd);
-    pin.apply(&mut cmd);
-    go_toolchain_with_command(cmd).ok()
+    if let Some(pin) = pin {
+        pin.apply(&mut cmd);
+    }
+    go_toolchain_with_command(cmd)
+}
+
+/// Probe Go's `ExtraEnvVarsCostly` cgo flags under the same immutable `TempGoEnvPin` used for the
+/// non-costly probe. Returns `true` (decline caching) if any flag is non-default or if `go env`
+/// fails (for example malformed quoting in `CGO_CFLAGS` while `CGO_ENABLED != 0`).
+fn probe_costly_cgo_flags_decline_cache(
+    go_bin: &str,
+    target_dir: &str,
+    pin: Option<&TempGoEnvPin>,
+) -> bool {
+    let mut cmd = Command::new(go_bin);
+    cmd.arg("env")
+        .arg("-json")
+        .args(GO_CGO_COSTLY_GUARD_SETTINGS)
+        .current_dir(target_dir);
+    apply_resolved_tmpdir(&mut cmd);
+    apply_test_go_env_isolation(&mut cmd);
+    if let Some(pin) = pin {
+        pin.apply(&mut cmd);
+    }
+    let Ok(output) = cmd.output() else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&output.stdout) else {
+        return true;
+    };
+    cgo_costly_flags_decline_source_cache(&map)
 }
 
 #[cfg(test)]
@@ -1130,9 +1186,14 @@ pub(crate) fn test_default_cc_for_host() -> Option<(&'static str, PathBuf)> {
         "linux"
     };
     let cc = go_default_cc(target_os);
+    test_find_executable_on_path(cc).map(|found| (cc, found))
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn test_find_executable_on_path(name: &str) -> Option<PathBuf> {
     let path_env = std::env::var_os("PATH")?;
-    match find_executable_on_path(cc, &path_env) {
-        PathLookup::Found(found) => Some((cc, found)),
+    match find_executable_on_path(name, &path_env) {
+        PathLookup::Found(found) => Some(found),
         PathLookup::Missing | PathLookup::RelativeEntryPrecedes => None,
     }
 }
@@ -1604,59 +1665,55 @@ fn go_toolchain_with_pin(
     target_dir: &str,
     pin: Option<&TempGoEnvPin>,
 ) -> Result<GoToolchain, CoreError> {
-    let mut cmd = Command::new(go_bin);
-    cmd.arg("env")
-        .arg("-json")
-        .args(GO_ENV_SETTINGS)
-        .args(GO_HELPER_DOWNLOAD_ENV_SETTINGS)
-        .args(GO_CGO_NONCOSTLY_GUARD_SETTINGS)
-        .arg("GOROOT")
-        .arg("GOWORK")
-        .arg("GOMOD")
-        .arg("GOENV")
-        .current_dir(target_dir);
-    apply_resolved_tmpdir(&mut cmd);
-    apply_test_go_env_isolation(&mut cmd);
-    if let Some(pin) = pin {
-        pin.apply(&mut cmd);
-    }
-    let mut tc = go_toolchain_with_command(cmd)?;
-    let initial_cgo_disabled = tc.identity.lines().any(|line| line == "CGO_ENABLED=\"0\"");
-
-    let owned_snap_and_pin = pin.is_none().then(|| {
-        let snap = snapshot_goenv_file(&tc.goenv, target_dir);
+    // 1. When no pin was supplied, discover the effective GOENV path first and immediately
+    //    snapshot + pin it BEFORE reading any toolchain/build/cgo setting so every probe (both
+    //    when CGO_ENABLED=0 and CGO_ENABLED=1) and any subsequent `goextract` run observe one
+    //    immutable GOENV snapshot.
+    let owned_pin_state = if pin.is_none() {
+        let real_goenv = probe_goenv_path(go_bin, target_dir)?;
+        let snap = snapshot_goenv_file(&real_goenv, target_dir);
         let owned_pin = TempGoEnvPin::from_snapshot(&snap);
-        (snap, owned_pin)
-    });
-    if let Some((snap, owned_pin)) = &owned_snap_and_pin {
-        if !owned_pin.is_pinned() {
-            // An unreadable/oversized/special GOENV file cannot be pinned consistently.
-            tc.has_uncacheable_cgo_env = true;
-            tc.goenv_snapshot = snap.clone();
-            return Ok(tc);
-        }
+        Some((real_goenv, snap, owned_pin))
+    } else {
+        None
+    };
+
+    let unpinnable = owned_pin_state
+        .as_ref()
+        .is_some_and(|(_, _, owned_pin)| !owned_pin.is_pinned());
+    let active_pin = if unpinnable {
+        None
+    } else {
+        pin.or_else(|| owned_pin_state.as_ref().map(|(_, _, p)| p))
+    };
+
+    // 2. Probe all non-costly settings under `active_pin`.
+    let mut tc = probe_noncostly_toolchain(go_bin, target_dir, active_pin)?;
+    if let Some((ref real_goenv, ref snap, _)) = owned_pin_state {
+        tc.goenv.clone_from(real_goenv);
+        tc.goenv_snapshot = snap.clone();
     }
-    let active_pin = pin.or_else(|| owned_snap_and_pin.as_ref().map(|(_, p)| p));
-    if !initial_cgo_disabled && !tc.has_uncacheable_cgo_env {
-        if let Some(active_pin) = active_pin {
-            let real_goenv = tc.goenv.clone();
-            if let Some(mut full) = probe_full_toolchain_with_pin(go_bin, target_dir, active_pin) {
-                full.goenv = real_goenv;
-                tc = full;
-            } else {
-                tc.has_uncacheable_cgo_env = true;
-            }
-        }
-    }
-    if probe_path_and_ambient_cgo_env_decline(&tc) {
+    if unpinnable {
+        // An unreadable/oversized/special GOENV file cannot be pinned consistently.
         tc.has_uncacheable_cgo_env = true;
+        return Ok(tc);
     }
-    if let Some((snap, _)) = owned_snap_and_pin {
-        if snapshot_goenv_file(&tc.goenv, target_dir) != snap {
-            // GOENV mutated concurrently during toolchain probing; decline caching.
+
+    // 3. Only when effective CGO_ENABLED != "0" (from the pinned reading), probe costly cgo flags
+    //    under the exact same immutable `active_pin` and check ambient compiler env + PATH tools.
+    let cgo_disabled = tc.identity.lines().any(|line| line == "CGO_ENABLED=\"0\"");
+    if !cgo_disabled && !tc.has_uncacheable_cgo_env {
+        let costly_declines = probe_costly_cgo_flags_decline_cache(go_bin, target_dir, active_pin);
+        if costly_declines || probe_path_and_ambient_cgo_env_decline(&tc) {
             tc.has_uncacheable_cgo_env = true;
         }
-        tc.goenv_snapshot = snap;
+    }
+
+    // 4. If the user's GOENV file mutated while we were probing, decline caching.
+    if let Some((ref real_goenv, ref snap, _)) = owned_pin_state {
+        if snapshot_goenv_file(real_goenv, target_dir) != *snap {
+            tc.has_uncacheable_cgo_env = true;
+        }
     }
     Ok(tc)
 }
@@ -5313,6 +5370,101 @@ mod tests {
                 tc.has_uncacheable_cgo_env,
                 "swapping GOENV from CGO_CFLAGS to CC between probes must never produce a cacheable hybrid"
             );
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn go_toolchain_atomic_goenv_probe_covers_cgo0_to_preview_and_cgo1_transitions() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _iso = super::super::test_isolate_ambient_cgo_env();
+            let Some(real_go) = super::super::test_find_executable_on_path("go") else {
+                return;
+            };
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-goenv-cgo0-swap-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&root).expect("mkdir root");
+            let root = std::fs::canonicalize(&root).expect("canonicalize root");
+            std::fs::write(
+                root.join("go.mod"),
+                "module example.org/cgo0swap\n\ngo 1.22\n",
+            )
+            .expect("write go.mod");
+
+            let run_case = |label: &str, swap_after_call: u32, init_env: &str, next_env: &str| {
+                let dir = root.join(label);
+                std::fs::create_dir_all(&dir).expect("mkdir case");
+                let (goenv_path, goenv_next, count_file, wrapper) = (
+                    dir.join("go.env"),
+                    dir.join("go.env.next"),
+                    dir.join("count"),
+                    dir.join("go-wrapper"),
+                );
+                std::fs::write(&goenv_path, init_env).expect("write init goenv");
+                std::fs::write(&goenv_next, next_env).expect("write next goenv");
+                let script = format!(
+                    "#!/bin/sh\n'{}' \"$@\"\nrc=$?\nn=0; [ -f '{}' ] && n=$(cat '{}'); n=$((n+1)); printf '%s' \"$n\" > '{}'\nif [ \"$n\" -eq {} ] && [ -f '{}' ]; then mv '{}' '{}'; fi\nexit $rc\n",
+                    real_go.display(),
+                    count_file.display(),
+                    count_file.display(),
+                    count_file.display(),
+                    swap_after_call,
+                    goenv_next.display(),
+                    goenv_next.display(),
+                    goenv_path.display(),
+                );
+                std::fs::write(&wrapper, script).expect("write wrapper");
+                std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod wrapper");
+                let _ov = super::super::test_override_go_env(vec![
+                    ("GOENV".to_string(), goenv_path.into_os_string()),
+                    ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ]);
+                super::super::go_toolchain(
+                    wrapper.to_str().expect("utf8 wrapper"),
+                    root.to_str().expect("utf8 root"),
+                )
+                .expect("probe toolchain")
+            };
+
+            let tc_preview = run_case(
+                "preview",
+                1,
+                "CGO_ENABLED=0\n",
+                "CGO_ENABLED=0\nGOFLAGS=-tags=preview\n",
+            );
+            assert!(
+                tc_preview
+                    .identity
+                    .lines()
+                    .any(|l| l == "GOFLAGS=\"-tags=preview\""),
+                "pinned probe must observe post-discovery GOFLAGS=-tags=preview: {}",
+                tc_preview.identity
+            );
+
+            let tc_cgo1 = run_case(
+                "cgo1",
+                1,
+                "CGO_ENABLED=0\n",
+                "CGO_ENABLED=1\nCGO_CFLAGS=-include /tmp/unused/config.h\n",
+            );
+            assert!(tc_cgo1.identity.lines().any(|l| l == "CGO_ENABLED=\"1\""));
+            assert!(tc_cgo1.has_uncacheable_cgo_env);
+
+            let tc_late = run_case(
+                "late",
+                2,
+                "CGO_ENABLED=0\n",
+                "CGO_ENABLED=0\nGOFLAGS=-tags=preview\n",
+            );
+            assert!(tc_late.has_uncacheable_cgo_env);
 
             let _ = std::fs::remove_dir_all(&root);
         }
