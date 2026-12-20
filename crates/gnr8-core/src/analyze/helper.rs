@@ -9,10 +9,8 @@
 //! Security (threat T-02-01): `target_dir` is passed as a DISCRETE `Command`
 //! argument, never interpolated into a shell string — there is no `sh -c`.
 
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use cap_std::fs::Dir;
@@ -175,8 +173,9 @@ pub(crate) fn goextract_identity(
 /// - [`CoreError::GoToolchainSkew`] if the helper cannot type-check the language version the
 ///   analyzed module selects.
 pub(crate) fn run_goextract(target_dir: &str) -> Result<facts::GoFacts, CoreError> {
-    let store = Store::from_env();
-    let identity = goextract_identity(target_dir, store.as_ref())?;
+    // Library entrypoints do not read ambient store env vars directly (see `store::Store::from_env`
+    // contract); CLI/pipeline callers pass `Option<&Store>` explicitly into `goextract_identity`.
+    let identity = goextract_identity(target_dir, None)?;
     run_goextract_with_identity(&identity, target_dir, &[], &[])
 }
 
@@ -266,9 +265,9 @@ struct GoToolchain {
     host_os: String,
     host_arch: String,
     /// The target-relevant [`GO_ENV_SETTINGS`] reading for source-analysis caching (including
-    /// normalized `GOFLAGS`, `GOEXPERIMENT`, `CGO_ENABLED`, and all Go architecture feature
-    /// build-tag settings), with each value unambiguously escaped so embedded newlines or non-ASCII
-    /// whitespace can never collide across settings.
+    /// normalized `GOFLAGS`, `GOEXPERIMENT`, `GOFIPS140`, `GO111MODULE`, `CGO_ENABLED`, and all Go
+    /// architecture feature build-tag settings), with each value unambiguously escaped so embedded
+    /// newlines or non-ASCII whitespace can never collide across settings.
     identity: String,
     /// The subset of [`GO_ENV_SETTINGS`] that affects the isolated pure-Go host `goextract` build
     /// (`GOVERSION`, `GOHOSTOS`, `GOHOSTARCH`, `GOTOOLCHAIN`).
@@ -297,7 +296,7 @@ const GO_ARCH_FEATURE_SETTINGS: [&str; 9] = [
 ///
 /// Read as JSON so embedded newlines and Unicode whitespace inside values (such as `GOFLAGS`) are
 /// preserved verbatim instead of being split or trimmed as lines.
-const GO_ENV_SETTINGS: [&str; 18] = [
+const GO_ENV_SETTINGS: [&str; 20] = [
     "GOVERSION",
     "GOOS",
     "GOARCH",
@@ -305,6 +304,8 @@ const GO_ENV_SETTINGS: [&str; 18] = [
     "GOHOSTARCH",
     "GOFLAGS",
     "GOEXPERIMENT",
+    "GOFIPS140",
+    "GO111MODULE",
     "CGO_ENABLED",
     "GOTOOLCHAIN",
     "GO386",
@@ -647,14 +648,17 @@ fn go_toolchain(go_bin: &str, target_dir: &str) -> Result<GoToolchain, CoreError
 }
 
 fn apply_helper_build_env(cmd: &mut Command, toolchain: &GoToolchain) {
-    // Isolate the helper build from ambient workspace, cgo, cross-compilation, and target feature
-    // settings: `goextract` is a pure-Go host driver tool (`CGO_ENABLED=0`, `GOOS=GOHOSTOS`,
-    // `GOARCH=GOHOSTARCH`, `GOWORK=off`, `GOENV=off`, empty `GOFLAGS`/`GOEXPERIMENT`/arch-feature
-    // vars). Pin `GOTOOLCHAIN` to the target's selected toolchain and forward download/VCS/cache
-    // settings read from the user's effective Go env (including `go env -w`) so corporate proxies,
-    // `GOVCS`, and custom module caches keep working under `GOENV=off`.
+    // Isolate the helper build from ambient workspace, module-mode, FIPS, cgo, cross-compilation,
+    // and target feature settings: `goextract` is a pure-Go host driver tool (`CGO_ENABLED=0`,
+    // `GO111MODULE=on`, `GOFIPS140=off`, `GOOS=GOHOSTOS`, `GOARCH=GOHOSTARCH`, `GOWORK=off`,
+    // `GOENV=off`, empty `GOFLAGS`/`GOEXPERIMENT`/arch-feature vars). Pin `GOTOOLCHAIN` to the
+    // target's selected toolchain and forward download/VCS/cache settings read from the user's
+    // effective Go env (including `go env -w`) so corporate proxies, `GOVCS`, and custom module
+    // caches keep working under `GOENV=off`.
     cmd.env("GOWORK", "off")
         .env("GOENV", "off")
+        .env("GO111MODULE", "on")
+        .env("GOFIPS140", "off")
         .env("GOFLAGS", "")
         .env("GOEXPERIMENT", "")
         .env("CGO_ENABLED", "0")
@@ -763,8 +767,6 @@ struct HelperBinaryMeta {
     binary_hash: String,
 }
 
-static GOEXTRACT_TMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 /// Content-addressed executable filename inside a helper cache directory.
 ///
 /// Naming the published executable after its own BLAKE3 digest guarantees that a later rebuild
@@ -778,19 +780,73 @@ fn goextract_hashed_binary_name(binary_hash: &str) -> String {
     }
 }
 
-fn temp_goextract_base() -> PathBuf {
+/// Resolve a caller-supplied temporary directory path (such as `TMPDIR=/var/tmp/x/a/../tmp` or a
+/// relative path) physically via `canonicalize` so `..` components inside the ambient temp root are
+/// resolved before creating and validating private cache subdirectories beneath it.
+fn resolve_temp_dir(raw: &std::path::Path) -> std::io::Result<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(raw) {
+        return Ok(canonical);
+    }
+    let mut prefix = raw.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(component) = prefix.components().next_back() {
+        let std::path::Component::Normal(name) = component else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !prefix.pop() {
+            break;
+        }
+        let anchor = if prefix.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            prefix.as_path()
+        };
+        if let Ok(mut canonical) = std::fs::canonicalize(anchor) {
+            for name in tail.into_iter().rev() {
+                canonical.push(name);
+            }
+            return Ok(canonical);
+        }
+    }
+    std::fs::canonicalize(raw)
+}
+
+fn absolutize_path(path: PathBuf) -> Result<PathBuf, CoreError> {
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(|source| CoreError::Io {
+                message: format!(
+                    "failed to resolve current directory for {}: {source}",
+                    path.display()
+                ),
+            })?
+            .join(path))
+    }
+}
+
+fn temp_goextract_base() -> Result<PathBuf, CoreError> {
+    let raw = std::env::temp_dir();
+    let resolved = resolve_temp_dir(&raw).map_err(|source| CoreError::Io {
+        message: format!(
+            "failed to resolve temporary directory {}: {source}",
+            raw.display()
+        ),
+    })?;
     #[cfg(unix)]
     {
-        std::env::temp_dir().join(format!("gnr8-goextract-{}", store::current_euid()))
+        Ok(resolved.join(format!("gnr8-goextract-{}", store::current_euid())))
     }
     #[cfg(not(unix))]
     {
-        std::env::temp_dir().join("gnr8-goextract")
+        Ok(resolved.join("gnr8-goextract"))
     }
 }
 
 fn open_temp_goextract_dir(cache_key: &str) -> Result<(PathBuf, Dir), CoreError> {
-    let base = temp_goextract_base();
+    let base = temp_goextract_base()?;
     store::open_private_dir_under(&base, &[cache_key]).map_err(|source| CoreError::Io {
         message: format!(
             "failed to create goextract cache dir {}: {source}",
@@ -929,86 +985,6 @@ fn reclaim_stale_helper_temps(dir: &Dir) {
     }
 }
 
-fn allocate_helper_temp_name(dir: &Dir) -> Result<String, CoreError> {
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = GOEXTRACT_TMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = format!(".goextract.{pid}.{seq}.tmp");
-        match dir.symlink_metadata(&candidate) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
-            Ok(_) => {}
-            Err(err) => {
-                return Err(CoreError::Io {
-                    message: format!(
-                        "failed to inspect temporary goextract staging name {candidate}: {err}"
-                    ),
-                });
-            }
-        }
-    }
-    Err(CoreError::Io {
-        message: "failed to allocate a unique temporary goextract binary name".to_string(),
-    })
-}
-
-fn publish_verified_helper_into_dir(
-    target_dir: &Dir,
-    source_dir: &Dir,
-    source_name: &str,
-    cache_key: &str,
-    binary_len: u64,
-    binary_hash: &str,
-) -> std::io::Result<String> {
-    let target_name = goextract_hashed_binary_name(binary_hash);
-    if verify_hashed_binary_in_dir(target_dir, &target_name, binary_len, binary_hash) {
-        write_helper_binary_meta_in_dir(
-            target_dir,
-            &HelperBinaryMeta {
-                version: HELPER_BINARY_META_VERSION,
-                cache_key: cache_key.to_string(),
-                binary_len,
-                binary_hash: binary_hash.to_string(),
-            },
-        )?;
-        return Ok(target_name);
-    }
-    if target_dir
-        .symlink_metadata(&target_name)
-        .is_ok_and(|meta| meta.is_dir())
-    {
-        return Err(std::io::Error::other(format!(
-            "helper binary target {target_name} is occupied by a directory"
-        )));
-    }
-    let mut src = store::open_readonly_nofollow_nonblock(source_dir, source_name)?;
-    let (tmp_name, mut dst) = store::create_unique_temporary_in_dir(target_dir, &target_name)?;
-    let write_ok = std::io::copy(&mut src, &mut dst).is_ok()
-        && dst.flush().is_ok()
-        && set_helper_executable_permissions(&dst).is_ok();
-    drop(dst);
-    if !write_ok
-        || !verify_hashed_binary_in_dir(target_dir, &tmp_name, binary_len, binary_hash)
-        || target_dir
-            .rename(&tmp_name, target_dir, &target_name)
-            .is_err()
-    {
-        let _ = target_dir.remove_file(&tmp_name);
-        return Err(std::io::Error::other(format!(
-            "failed to publish verified helper {target_name}"
-        )));
-    }
-    write_helper_binary_meta_in_dir(
-        target_dir,
-        &HelperBinaryMeta {
-            version: HELPER_BINARY_META_VERSION,
-            cache_key: cache_key.to_string(),
-            binary_len,
-            binary_hash: binary_hash.to_string(),
-        },
-    )?;
-    Ok(target_name)
-}
-
 fn goextract_build_command(
     go_bin: &str,
     root: &std::path::Path,
@@ -1030,12 +1006,12 @@ fn build_goextract_in_local_dir(
     root: &std::path::Path,
     toolchain: &GoToolchain,
     cache_key: &str,
-) -> Result<(PathBuf, Dir, String, u64, String), CoreError> {
+) -> Result<(PathBuf, String), CoreError> {
     let (local_path, local_dir) = open_temp_goextract_dir(cache_key)?;
-    if let Some((bin_name, len, verified_hash)) =
+    if let Some((bin_name, _len, verified_hash)) =
         verify_cached_goextract_binary_in_dir(&local_dir, cache_key)
     {
-        return Ok((local_path, local_dir, bin_name, len, verified_hash));
+        return Ok((absolutize_path(local_path.join(bin_name))?, verified_hash));
     }
     let lock_file =
         store::open_lock_file_nofollow(&local_dir, HELPER_BINARY_LOCK_FILE).map_err(|source| {
@@ -1052,57 +1028,32 @@ fn build_goextract_in_local_dir(
             local_path.display()
         ),
     })?;
-    let res =
-        build_goextract_in_locked_dir(go_bin, root, toolchain, cache_key, &local_path, &local_dir);
+    let res = build_goextract_in_locked_dir(
+        go_bin,
+        root,
+        toolchain,
+        cache_key,
+        &local_path,
+        &local_dir,
+        false,
+    );
     let _ = fs2::FileExt::unlock(&lock_file);
-    let (bin_name, len, hash) = res?;
-    Ok((local_path, local_dir, bin_name, len, hash))
+    let (bin_name, _len, hash) = res?;
+    Ok((absolutize_path(local_path.join(bin_name))?, hash))
 }
 
-fn build_goextract_in_locked_dir(
-    go_bin: &str,
-    root: &std::path::Path,
-    toolchain: &GoToolchain,
-    cache_key: &str,
-    dir_path: &std::path::Path,
+fn commit_verified_helper_in_dir(
     dir: &Dir,
+    dir_path: &std::path::Path,
+    tmp_name: &str,
+    cache_key: &str,
+    require_meta_write: bool,
 ) -> Result<(String, u64, String), CoreError> {
-    if let Some((bin_name, len, verified_hash)) =
-        verify_cached_goextract_binary_in_dir(dir, cache_key)
-    {
-        return Ok((bin_name, len, verified_hash));
-    }
-    reclaim_stale_helper_temps(dir);
-
-    let tmp_name = allocate_helper_temp_name(dir)?;
-    let abs_tmp = if dir_path.is_absolute() {
-        dir_path.join(&tmp_name)
-    } else {
-        std::env::current_dir()
-            .map_err(|source| CoreError::Io {
-                message: format!("failed to resolve current directory for helper build: {source}"),
-            })?
-            .join(dir_path)
-            .join(&tmp_name)
-    };
-    let mut build_cmd = goextract_build_command(go_bin, root, toolchain, &abs_tmp);
-    let output = build_cmd.output().map_err(|source| {
-        let _ = dir.remove_file(&tmp_name);
-        CoreError::GoToolchainMissing { source }
-    })?;
-    if !output.status.success() {
-        let _ = dir.remove_file(&tmp_name);
-        return Err(CoreError::HelperExit {
-            code: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
-    }
-
     // Verify the compiled output through the capability directory handle, tighten permissions to
     // 0500 (since `go build` respects the ambient umask such as 0002 -> 0775), re-verify trusted
     // permissions, and publish under its content-addressed filename so live verified binaries are
     // never overwritten.
-    let (binary_len, binary_hash) = store::open_readonly_nofollow_nonblock(dir, &tmp_name)
+    let (binary_len, binary_hash) = store::open_readonly_nofollow_nonblock(dir, tmp_name)
         .ok()
         .filter(|file| {
             file.metadata()
@@ -1116,19 +1067,30 @@ fn build_goextract_in_locked_dir(
         .and_then(|file| blake3_open_file(&file).ok())
         .filter(|(len, _)| *len > 0)
         .ok_or_else(|| {
-            let _ = dir.remove_file(&tmp_name);
+            let _ = dir.remove_file(tmp_name);
             CoreError::Io {
                 message: format!(
                     "goextract build succeeded but produced no readable binary at {}",
-                    abs_tmp.display()
+                    dir_path.join(tmp_name).display()
                 ),
             }
         })?;
     let binary_name = goextract_hashed_binary_name(&binary_hash);
     if verify_hashed_binary_in_dir(dir, &binary_name, binary_len, &binary_hash) {
-        let _ = dir.remove_file(&tmp_name);
-    } else if let Err(err) = dir.rename(&tmp_name, dir, &binary_name) {
-        let _ = dir.remove_file(&tmp_name);
+        let _ = dir.remove_file(tmp_name);
+    } else if dir
+        .symlink_metadata(&binary_name)
+        .is_ok_and(|meta| meta.is_dir())
+    {
+        let _ = dir.remove_file(tmp_name);
+        return Err(CoreError::Io {
+            message: format!(
+                "helper binary target {} is occupied by a directory",
+                dir_path.join(&binary_name).display()
+            ),
+        });
+    } else if let Err(err) = dir.rename(tmp_name, dir, &binary_name) {
+        let _ = dir.remove_file(tmp_name);
         if !verify_hashed_binary_in_dir(dir, &binary_name, binary_len, &binary_hash) {
             return Err(CoreError::Io {
                 message: format!(
@@ -1138,7 +1100,7 @@ fn build_goextract_in_locked_dir(
             });
         }
     }
-    let _ = write_helper_binary_meta_in_dir(
+    let meta_result = write_helper_binary_meta_in_dir(
         dir,
         &HelperBinaryMeta {
             version: HELPER_BINARY_META_VERSION,
@@ -1147,7 +1109,61 @@ fn build_goextract_in_locked_dir(
             binary_hash: binary_hash.clone(),
         },
     );
+    if require_meta_write {
+        meta_result.map_err(|source| CoreError::Io {
+            message: format!(
+                "failed to write goextract metadata in {}: {source}",
+                dir_path.display()
+            ),
+        })?;
+    }
     Ok((binary_name, binary_len, binary_hash))
+}
+
+fn build_goextract_in_locked_dir(
+    go_bin: &str,
+    root: &std::path::Path,
+    toolchain: &GoToolchain,
+    cache_key: &str,
+    dir_path: &std::path::Path,
+    dir: &Dir,
+    require_meta_write: bool,
+) -> Result<(String, u64, String), CoreError> {
+    if let Some((bin_name, len, verified_hash)) =
+        verify_cached_goextract_binary_in_dir(dir, cache_key)
+    {
+        return Ok((bin_name, len, verified_hash));
+    }
+    reclaim_stale_helper_temps(dir);
+
+    // Reserve a unique staging name atomically (O_CREAT|O_EXCL|O_NOFOLLOW) before invoking
+    // `go build`; this also detects read-only directories immediately before spending a compile.
+    let (tmp_name, tmp_handle) =
+        store::create_unique_temporary_in_dir(dir, "goextract").map_err(|source| {
+            CoreError::Io {
+                message: format!(
+                    "failed to create temporary goextract staging file in {}: {source}",
+                    dir_path.display()
+                ),
+            }
+        })?;
+    drop(tmp_handle);
+
+    let abs_tmp = absolutize_path(dir_path.join(&tmp_name))?;
+    let mut build_cmd = goextract_build_command(go_bin, root, toolchain, &abs_tmp);
+    let output = build_cmd.output().map_err(|source| {
+        let _ = dir.remove_file(&tmp_name);
+        CoreError::GoToolchainMissing { source }
+    })?;
+    if !output.status.success() {
+        let _ = dir.remove_file(&tmp_name);
+        return Err(CoreError::HelperExit {
+            code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        });
+    }
+
+    commit_verified_helper_in_dir(dir, dir_path, &tmp_name, cache_key, require_meta_write)
 }
 
 fn goextract_binary(
@@ -1169,41 +1185,36 @@ fn goextract_binary(
         if let Some((bin_name, _len, verified_hash)) =
             verify_cached_goextract_binary_in_dir(&store_dir, &cache_key)
         {
-            return Ok((store_path.join(bin_name), verified_hash));
+            return Ok((absolutize_path(store_path.join(bin_name))?, verified_hash));
         }
-        // Serialize concurrent cold builds targeting the same Store with an outer `.build.lock`,
-        // build privately in the local temp directory, and publish into the Store best-effort so
-        // read-only, obstructed, or full Store directories are always treated as a miss rather than
-        // failing generation.
+        // Build directly inside the locked Store helper directory so a healthy Store leaves no
+        // duplicate copy in `$TMPDIR` and does not depend on `$TMPDIR` trust. Any Store write,
+        // obstruction, metadata, or space failure is treated as a Store cache miss and falls back
+        // to the private local temp cache below.
         if let Ok(lock_file) = store::open_lock_file_nofollow(&store_dir, HELPER_BINARY_LOCK_FILE) {
             if fs2::FileExt::lock_exclusive(&lock_file).is_ok() {
-                if let Some((bin_name, _len, verified_hash)) =
-                    verify_cached_goextract_binary_in_dir(&store_dir, &cache_key)
-                {
-                    let _ = fs2::FileExt::unlock(&lock_file);
-                    return Ok((store_path.join(bin_name), verified_hash));
-                }
-                reclaim_stale_helper_temps(&store_dir);
-                let built = build_goextract_in_local_dir(go_bin, &root, toolchain, &cache_key);
-                let result = built.map(|(local_path, local_dir, local_bin, len, hash)| {
-                    let published = publish_verified_helper_into_dir(
-                        &store_dir, &local_dir, &local_bin, &cache_key, len, &hash,
-                    )
-                    .ok();
-                    match published {
-                        Some(store_bin) => (store_path.join(store_bin), hash),
-                        None => (local_path.join(local_bin), hash),
-                    }
-                });
+                let store_res = build_goextract_in_locked_dir(
+                    go_bin,
+                    &root,
+                    toolchain,
+                    &cache_key,
+                    &store_path,
+                    &store_dir,
+                    true,
+                );
                 let _ = fs2::FileExt::unlock(&lock_file);
-                return result;
+                match store_res {
+                    Ok((store_bin, _len, hash)) => {
+                        return Ok((absolutize_path(store_path.join(store_bin))?, hash));
+                    }
+                    Err(err @ CoreError::GoToolchainMissing { .. }) => return Err(err),
+                    Err(_) => {}
+                }
             }
         }
     }
 
-    let (local_path, _local_dir, local_bin, _len, hash) =
-        build_goextract_in_local_dir(go_bin, &root, toolchain, &cache_key)?;
-    Ok((local_path.join(local_bin), hash))
+    build_goextract_in_local_dir(go_bin, &root, toolchain, &cache_key)
 }
 
 fn checked_sidecar_dir(label: &str, path: PathBuf) -> Result<PathBuf, CoreError> {
@@ -1497,6 +1508,8 @@ mod tests {
             "GOHOSTARCH": "amd64",
             "GOFLAGS": "",
             "GOEXPERIMENT": "",
+            "GOFIPS140": "off",
+            "GO111MODULE": "",
             "CGO_ENABLED": "1",
             "GOTOOLCHAIN": "",
             "GO386": "",
@@ -1513,7 +1526,7 @@ mod tests {
         #[test]
         fn an_unset_gotoolchain_is_the_default_policy_not_the_next_setting() {
             let toolchain =
-                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("18 settings in JSON");
+                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("20 settings in JSON");
             assert_eq!(toolchain.version, "go1.26.5");
             assert_eq!(
                 toolchain.selection, "auto",
@@ -1525,7 +1538,7 @@ mod tests {
         #[test]
         fn an_unset_gotoolchain_pins_the_build_to_the_default_policy() {
             let toolchain =
-                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("18 settings in JSON");
+                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("20 settings in JSON");
             assert_eq!(
                 super::super::goextract_build_toolchain(&toolchain.version, &toolchain.selection),
                 "go1.26.5+auto"
@@ -1539,7 +1552,7 @@ mod tests {
                 &UNSET_GOTOOLCHAIN_READING
                     .replace(r#""GOTOOLCHAIN": """#, r#""GOTOOLCHAIN": "local""#),
             )
-            .expect("18 settings in JSON");
+            .expect("20 settings in JSON");
             assert_eq!(toolchain.version, "go1.26.5");
             assert_eq!(toolchain.selection, "local");
             assert_eq!(
@@ -1548,12 +1561,13 @@ mod tests {
             );
         }
 
-        /// Every target-relevant setting (including architecture feature build tags) is named in
-        /// the identity, while host-only settings govern `helper_identity`.
+        /// Every target-relevant setting (including module mode, FIPS mode, and architecture
+        /// feature build tags) is named in the identity, while host-only settings govern
+        /// `helper_identity`.
         #[test]
         fn the_identity_names_every_setting() {
             let toolchain =
-                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("18 settings in JSON");
+                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("20 settings in JSON");
             assert_eq!(
                 toolchain.identity,
                 concat!(
@@ -1562,6 +1576,8 @@ mod tests {
                     "GOARCH=\"amd64\"\n",
                     "GOFLAGS=\"\"\n",
                     "GOEXPERIMENT=\"\"\n",
+                    "GOFIPS140=\"off\"\n",
+                    "GO111MODULE=\"\"\n",
                     "CGO_ENABLED=\"1\"\n",
                     "GOTOOLCHAIN=\"\"\n",
                     "GO386=\"\"\n",
@@ -1595,12 +1611,12 @@ mod tests {
                 "GOAUTH": secret_auth,
             })
             .to_string();
-            let err = go_toolchain_from_env(&json).expect_err("three settings cannot describe 18");
+            let err = go_toolchain_from_env(&json).expect_err("three settings cannot describe 20");
             assert!(
                 matches!(
                     err,
                     CoreError::GoEnvUnreadable {
-                        expected: 18,
+                        expected: 20,
                         found: 3,
                         ..
                     }
@@ -1638,13 +1654,15 @@ mod tests {
         #[test]
         fn values_pair_with_the_settings_in_order() {
             let reading = go_env_reading(UNSET_GOTOOLCHAIN_READING, &GO_ENV_SETTINGS)
-                .expect("18 settings in JSON");
+                .expect("20 settings in JSON");
             assert_eq!(reading.len(), GO_ENV_SETTINGS.len());
             assert_eq!(reading[0], ("GOVERSION", "go1.26.5".to_string()));
             assert_eq!(reading[3], ("GOHOSTOS", "linux".to_string()));
             assert_eq!(reading[4], ("GOHOSTARCH", "amd64".to_string()));
-            assert_eq!(reading[8], ("GOTOOLCHAIN", String::new()));
-            assert_eq!(reading[10], ("GOAMD64", "v1".to_string()));
+            assert_eq!(reading[7], ("GOFIPS140", "off".to_string()));
+            assert_eq!(reading[8], ("GO111MODULE", String::new()));
+            assert_eq!(reading[10], ("GOTOOLCHAIN", String::new()));
+            assert_eq!(reading[12], ("GOAMD64", "v1".to_string()));
         }
 
         /// Exact Unicode whitespace and embedded newlines inside JSON values are preserved
@@ -1994,13 +2012,13 @@ mod tests {
         #[cfg(unix)]
         use super::super::HELPER_BINARY_LOCK_FILE;
         use super::super::{
-            apply_helper_build_env, go_toolchain, go_toolchain_from_env, go_toolchain_with_command,
-            goextract_build_command, goextract_dir, goextract_hashed_binary_name,
-            goextract_identity, normalize_goflags_for_identity, open_temp_goextract_dir,
-            publish_verified_helper_into_dir, reclaim_stale_helper_temps, temp_goextract_base,
-            verify_cached_goextract_binary_in_dir, write_helper_binary_meta_in_dir,
-            HelperBinaryMeta, GO_ENV_SETTINGS, GO_HELPER_DOWNLOAD_ENV_SETTINGS,
-            HELPER_BINARY_META_FILE, HELPER_BINARY_META_VERSION,
+            absolutize_path, apply_helper_build_env, commit_verified_helper_in_dir, go_toolchain,
+            go_toolchain_from_env, go_toolchain_with_command, goextract_build_command,
+            goextract_dir, goextract_hashed_binary_name, goextract_identity,
+            normalize_goflags_for_identity, open_temp_goextract_dir, reclaim_stale_helper_temps,
+            resolve_temp_dir, temp_goextract_base, verify_cached_goextract_binary_in_dir,
+            write_helper_binary_meta_in_dir, HelperBinaryMeta, GO_ENV_SETTINGS,
+            GO_HELPER_DOWNLOAD_ENV_SETTINGS, HELPER_BINARY_META_FILE, HELPER_BINARY_META_VERSION,
         };
         use crate::manifest::blake3_file;
         use crate::store::Store;
@@ -2037,10 +2055,11 @@ mod tests {
 
             let (fallback, _local_dir) =
                 open_temp_goextract_dir(&key).expect("temp fallback helper dir");
+            let temp_base = temp_goextract_base().expect("temp base");
             assert!(
-                fallback.starts_with(temp_goextract_base()),
+                fallback.starts_with(&temp_base),
                 "expected fallback under {}, got {}",
-                temp_goextract_base().display(),
+                temp_base.display(),
                 fallback.display()
             );
 
@@ -2172,22 +2191,33 @@ mod tests {
             // reclaimed without removing fresh ones.
             let key2 = "c".repeat(64);
             let (dir2_path, dir2) = store.open_helper_dir("goextract", &key2).unwrap();
-            let src_dir_path = root.join("src-helpers");
-            std::fs::create_dir_all(&src_dir_path).unwrap();
-            let src_dir =
-                cap_std::fs::Dir::open_ambient_dir(&src_dir_path, cap_std::ambient_authority())
-                    .unwrap();
-            std::fs::write(src_dir_path.join("h1"), b"helper build one").unwrap();
-            set_executable(&src_dir_path.join("h1"));
-            let (l1, h1) = blake3_file(&src_dir_path.join("h1")).unwrap();
-            let pub1 =
-                publish_verified_helper_into_dir(&dir2, &src_dir, "h1", &key2, l1, &h1).unwrap();
-            std::fs::write(src_dir_path.join("h2"), b"helper build two!!").unwrap();
-            set_executable(&src_dir_path.join("h2"));
-            let (l2, h2) = blake3_file(&src_dir_path.join("h2")).unwrap();
+            let tmp1 = dir2_path.join(".goextract.test1.tmp");
+            std::fs::write(&tmp1, b"helper build one").unwrap();
+            set_executable(&tmp1);
+            let (l1, h1) = blake3_file(&tmp1).unwrap();
+            let (pub1, len1, hash1) = commit_verified_helper_in_dir(
+                &dir2,
+                &dir2_path,
+                ".goextract.test1.tmp",
+                &key2,
+                true,
+            )
+            .unwrap();
+            assert_eq!((len1, hash1.as_str()), (l1, h1.as_str()));
+            let tmp2 = dir2_path.join(".goextract.test2.tmp");
+            std::fs::write(&tmp2, b"helper build two!!").unwrap();
+            set_executable(&tmp2);
+            let (l2, h2) = blake3_file(&tmp2).unwrap();
             let _ = std::fs::remove_file(dir2_path.join(HELPER_BINARY_META_FILE));
-            let pub2 =
-                publish_verified_helper_into_dir(&dir2, &src_dir, "h2", &key2, l2, &h2).unwrap();
+            let (pub2, len2, hash2) = commit_verified_helper_in_dir(
+                &dir2,
+                &dir2_path,
+                ".goextract.test2.tmp",
+                &key2,
+                true,
+            )
+            .unwrap();
+            assert_eq!((len2, hash2.as_str()), (l2, h2.as_str()));
             assert_ne!(pub1, pub2);
             assert_eq!(
                 std::fs::read(dir2_path.join(&pub1)).unwrap(),
@@ -2407,7 +2437,7 @@ mod tests {
 
         #[test]
         fn toolchain_identity_matches_across_valid_parallelism_flags_but_not_semantic_flags() {
-            let mk = |goflags: &str, goexp: &str, goamd64: &str| {
+            let mk = |goflags: &str, goexp: &str, gofips: &str, go111: &str, goamd64: &str| {
                 serde_json::json!({
                     "GOVERSION": "go1.27.0",
                     "GOOS": "linux",
@@ -2416,6 +2446,8 @@ mod tests {
                     "GOHOSTARCH": "amd64",
                     "GOFLAGS": goflags,
                     "GOEXPERIMENT": goexp,
+                    "GOFIPS140": gofips,
+                    "GO111MODULE": go111,
                     "CGO_ENABLED": "1",
                     "GOTOOLCHAIN": "auto",
                     "GO386": "",
@@ -2430,21 +2462,29 @@ mod tests {
                 })
                 .to_string()
             };
-            let base = go_toolchain_from_env(&mk("", "", "v1")).unwrap();
-            let with_p = go_toolchain_from_env(&mk("-p=4", "", "v1")).unwrap();
-            let with_double_p = go_toolchain_from_env(&mk("--p=12", "", "v1")).unwrap();
-            let with_trimpath = go_toolchain_from_env(&mk("-trimpath", "", "v1")).unwrap();
-            let with_bad_p = go_toolchain_from_env(&mk("-p 4", "", "v1")).unwrap();
-            let with_exp = go_toolchain_from_env(&mk("", "arenas", "v1")).unwrap();
-            let with_v3 = go_toolchain_from_env(&mk("", "", "v3")).unwrap();
+            let base = go_toolchain_from_env(&mk("", "", "off", "on", "v1")).unwrap();
+            let with_p = go_toolchain_from_env(&mk("-p=4", "", "off", "on", "v1")).unwrap();
+            let with_double_p =
+                go_toolchain_from_env(&mk("--p=12", "", "off", "on", "v1")).unwrap();
+            let with_trimpath =
+                go_toolchain_from_env(&mk("-trimpath", "", "off", "on", "v1")).unwrap();
+            let with_bad_p = go_toolchain_from_env(&mk("-p 4", "", "off", "on", "v1")).unwrap();
+            let with_exp = go_toolchain_from_env(&mk("", "arenas", "off", "on", "v1")).unwrap();
+            let with_fips = go_toolchain_from_env(&mk("", "", "latest", "on", "v1")).unwrap();
+            let with_mod_off = go_toolchain_from_env(&mk("", "", "off", "off", "v1")).unwrap();
+            let with_v3 = go_toolchain_from_env(&mk("", "", "off", "on", "v3")).unwrap();
 
             assert_eq!(base.identity, with_p.identity);
             assert_eq!(base.identity, with_double_p.identity);
             assert_ne!(base.identity, with_trimpath.identity);
             assert_ne!(base.identity, with_bad_p.identity);
             assert_ne!(base.identity, with_exp.identity);
+            assert_ne!(base.identity, with_fips.identity);
+            assert_ne!(base.identity, with_mod_off.identity);
             assert_ne!(base.identity, with_v3.identity);
             assert_eq!(base.helper_identity, with_exp.helper_identity);
+            assert_eq!(base.helper_identity, with_fips.helper_identity);
+            assert_eq!(base.helper_identity, with_mod_off.helper_identity);
             assert_eq!(base.helper_identity, with_v3.helper_identity);
         }
 
@@ -2524,7 +2564,8 @@ mod tests {
 
             // Applying helper build env under GOENV=off must preserve the user's GOPROXY,
             // GOMODCACHE, GOCACHE, GONOPROXY, and GOVCS from the env file while isolating
-            // CGO_ENABLED=0, GOFLAGS/GOEXPERIMENT/GOWORK, and host OS/arch.
+            // CGO_ENABLED=0, GO111MODULE=on, GOFIPS140=off, GOFLAGS/GOEXPERIMENT/GOWORK, and host
+            // OS/arch.
             let mut check = std::process::Command::new("go");
             check
                 .args([
@@ -2536,6 +2577,8 @@ mod tests {
                     "GONOPROXY",
                     "GOVCS",
                     "CGO_ENABLED",
+                    "GO111MODULE",
+                    "GOFIPS140",
                     "GOFLAGS",
                     "GOEXPERIMENT",
                     "GOWORK",
@@ -2543,6 +2586,8 @@ mod tests {
                     "GOARCH",
                 ])
                 .env("GOENV", &env_file)
+                .env("GO111MODULE", "off")
+                .env("GOFIPS140", "latest")
                 .env("GOOS", "windows")
                 .env("GOARCH", "arm64")
                 .env_remove("GOPROXY")
@@ -2571,6 +2616,8 @@ mod tests {
             assert_eq!(parsed["GONOPROXY"].as_str(), Some("corp.example"));
             assert_eq!(parsed["GOVCS"].as_str(), Some("*:off"));
             assert_eq!(parsed["CGO_ENABLED"].as_str(), Some("0"));
+            assert_eq!(parsed["GO111MODULE"].as_str(), Some("on"));
+            assert_eq!(parsed["GOFIPS140"].as_str(), Some("off"));
             assert_eq!(parsed["GOFLAGS"].as_str(), Some(""));
             assert_eq!(parsed["GOEXPERIMENT"].as_str(), Some(""));
             assert_eq!(parsed["GOWORK"].as_str(), Some("off"));
@@ -2656,8 +2703,61 @@ mod tests {
         }
 
         #[test]
+        fn resolve_temp_dir_handles_parent_traversal_and_missing_leaf_safely() {
+            let root =
+                std::env::temp_dir().join(format!("gnr8-resolve-tmp-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let sub_a = root.join("a");
+            let existing_tmp = root.join("tmp");
+            std::fs::create_dir_all(&sub_a).unwrap();
+            std::fs::create_dir_all(&existing_tmp).unwrap();
+            let canonical_existing = std::fs::canonicalize(&existing_tmp).unwrap();
+
+            // Existing TMPDIR containing `..` resolves physically without tripping Store's
+            // parent-directory traversal rejection.
+            let with_dotdot = sub_a.join("..").join("tmp");
+            let resolved_existing = resolve_temp_dir(&with_dotdot).unwrap();
+            assert_eq!(resolved_existing, canonical_existing);
+
+            // Non-existing leaf beneath an existing `a/..` prefix also resolves cleanly.
+            let missing_leaf = sub_a.join("..").join("fresh-tmp");
+            let resolved_missing = resolve_temp_dir(&missing_leaf).unwrap();
+            assert_eq!(
+                resolved_missing,
+                std::fs::canonicalize(&root).unwrap().join("fresh-tmp")
+            );
+
+            // Non-existing directory before `..` fails per POSIX semantics.
+            let bad = root.join("does-not-exist").join("..").join("tmp");
+            assert!(resolve_temp_dir(&bad).is_err());
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
         #[allow(clippy::too_many_lines)]
         fn concurrent_store_helper_builds_and_unwritable_store_cases_behave_cleanly() {
+            struct CleanupGuard {
+                root: std::path::PathBuf,
+                #[cfg(unix)]
+                chmod_dirs: Vec<std::path::PathBuf>,
+            }
+            impl Drop for CleanupGuard {
+                fn drop(&mut self) {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        for dir in &self.chmod_dirs {
+                            let _ = std::fs::set_permissions(
+                                dir,
+                                std::fs::Permissions::from_mode(0o700),
+                            );
+                        }
+                    }
+                    let _ = std::fs::remove_dir_all(&self.root);
+                }
+            }
+
             if std::process::Command::new("go")
                 .arg("version")
                 .output()
@@ -2669,7 +2769,21 @@ mod tests {
             let root =
                 std::env::temp_dir().join(format!("gnr8-helper-concurrent-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut guard = CleanupGuard {
+                root: root.clone(),
+                #[cfg(unix)]
+                chmod_dirs: Vec::new(),
+            };
             let store_root = root.join("store");
+
+            // Relative paths passed through `absolutize_path` resolve against cwd so relative
+            // `Store::at("rel-store")` helper paths execute cleanly even after `current_dir`
+            // switches to `goextract_dir()`.
+            let rel = std::path::PathBuf::from("rel-store/helpers/goextract/aa/bb/goextract-cc");
+            let abs = absolutize_path(rel.clone()).expect("absolutize relative helper path");
+            assert!(abs.is_absolute());
+            assert_eq!(abs, std::env::current_dir().unwrap().join(&rel));
 
             // Two concurrent cold builds into the same Store must serialize cleanly and return
             // identical verified content-addressed binary paths and hashes.
@@ -2685,20 +2799,32 @@ mod tests {
             });
             let id1 = h1.join().unwrap().expect("first helper build");
             let id2 = h2.join().unwrap().expect("second helper build");
+            assert!(id1.binary.is_absolute());
             assert!(id1.binary.starts_with(&store_root));
             assert_eq!(id1.binary, id2.binary);
             assert_eq!(id1.binary_hash, id2.binary_hash);
+
+            // Deleting the Store helper binary (the `GoToolchainSkew` remedy) forces a rebuild in
+            // the Store without resurrecting stale bytes from `$TMPDIR`.
+            std::fs::remove_file(&id1.binary).unwrap();
+            let store = Store::at(store_root.clone());
+            let rebuilt = goextract_identity(fixture, Some(&store))
+                .expect("deleting Store helper must force a clean rebuild");
+            assert!(rebuilt.binary.starts_with(&store_root));
+            assert!(rebuilt.binary.is_file());
+
+            let temp_base = temp_goextract_base().expect("temp base");
 
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
 
                 let leaf_dir = id1.binary.parent().unwrap().to_path_buf();
+                guard.chmod_dirs.push(leaf_dir.clone());
 
                 // 1. Pre-populated read-only Store still hits without writing.
                 std::fs::set_permissions(&leaf_dir, std::fs::Permissions::from_mode(0o500))
                     .unwrap();
-                let store = Store::at(store_root.clone());
                 let ro_hit = goextract_identity(fixture, Some(&store))
                     .expect("pre-populated read-only store must still hit");
                 assert_eq!(ro_hit.binary, id1.binary);
@@ -2716,8 +2842,9 @@ mod tests {
                 let ro_miss = goextract_identity(fixture, Some(&store))
                     .expect("0500 store leaf with writable lock must fall back to local temp dir");
                 assert!(
-                    ro_miss.binary.starts_with(temp_goextract_base()),
-                    "expected fallback in temp dir, got {}",
+                    ro_miss.binary.starts_with(&temp_base),
+                    "expected fallback in temp dir {}, got {}",
+                    temp_base.display(),
                     ro_miss.binary.display()
                 );
                 assert_eq!(ro_miss.binary_hash, id1.binary_hash);
@@ -2731,8 +2858,9 @@ mod tests {
                 let obstructed = goextract_identity(fixture, Some(&store))
                     .expect("obstructed store binary target must fall back to local temp dir");
                 assert!(
-                    obstructed.binary.starts_with(temp_goextract_base()),
-                    "expected fallback in temp dir, got {}",
+                    obstructed.binary.starts_with(&temp_base),
+                    "expected fallback in temp dir {}, got {}",
+                    temp_base.display(),
                     obstructed.binary.display()
                 );
                 let _ = std::fs::remove_dir(&id1.binary);
@@ -2740,23 +2868,20 @@ mod tests {
                 // 4. Read-only empty Store root falls back cleanly to local temp dir.
                 let ro_empty_root = root.join("ro-empty-store");
                 std::fs::create_dir_all(&ro_empty_root).unwrap();
+                guard.chmod_dirs.push(ro_empty_root.clone());
                 std::fs::set_permissions(&ro_empty_root, std::fs::Permissions::from_mode(0o500))
                     .unwrap();
-                let ro_empty = Store::at(ro_empty_root.clone());
+                let ro_empty = Store::at(ro_empty_root);
                 let fallback = goextract_identity(fixture, Some(&ro_empty))
                     .expect("unwritable store must fall back to local temp dir");
                 assert!(
-                    fallback.binary.starts_with(temp_goextract_base()),
-                    "expected fallback in temp dir, got {}",
+                    fallback.binary.starts_with(&temp_base),
+                    "expected fallback in temp dir {}, got {}",
+                    temp_base.display(),
                     fallback.binary.display()
                 );
-                let _ = std::fs::set_permissions(
-                    &ro_empty_root,
-                    std::fs::Permissions::from_mode(0o700),
-                );
             }
-
-            let _ = std::fs::remove_dir_all(&root);
+            let _ = (&guard, &temp_base);
         }
     }
 }

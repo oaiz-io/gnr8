@@ -26,7 +26,8 @@
 //! ## Trust
 //!
 //! The store is **one user's state on one machine**, at the trust level of `~/.cargo/registry` or
-//! the `$TMPDIR/gnr8-goextract` fallback directory used when sharing is off. gnr8 creates
+//! the per-user `$TMPDIR/gnr8-goextract-<uid>` (`$TMPDIR/gnr8-goextract` on Windows) fallback
+//! directory used when sharing is off. gnr8 creates
 //! it private to the invoking user (`0700` on Unix) and never shares it between users, over a
 //! network, or with a remote. Every restore re-hashes the bytes it copied before anything runs them.
 //!

@@ -188,7 +188,7 @@ What is shared, and nothing else:
 | Entry | Key | Why it is portable |
 |---|---|---|
 | the built `.gnr8/` worker binary | the build fingerprint above | the fingerprint covers every build input and no path |
-| compiled sidecar helper binary (`helpers/`) | helper source content hash plus isolated pure-Go host toolchain identity (`GOVERSION`, `GOHOSTOS`, `GOHOSTARCH`, `GOTOOLCHAIN`) | the helper is compiled in isolation (`CGO_ENABLED=0`, `GOWORK=off`, `GOENV=off`, `-buildvcs=false`, `-trimpath`, empty `GOFLAGS`/`GOEXPERIMENT`/arch-feature vars), stored under its content-addressed filename (`goextract-<hash>`), and verified against its sidecar `goextract.meta.json` length, BLAKE3 digest, and owner-only permissions before execution |
+| compiled sidecar helper binary (`helpers/`) | helper source content hash plus isolated pure-Go host toolchain identity (`GOVERSION`, `GOHOSTOS`, `GOHOSTARCH`, `GOTOOLCHAIN`) | the helper is compiled in isolation (`CGO_ENABLED=0`, `GO111MODULE=on`, `GOFIPS140=off`, `GOWORK=off`, `GOENV=off`, `-buildvcs=false`, `-trimpath`, empty `GOFLAGS`/`GOEXPERIMENT`/arch-feature vars), stored under its content-addressed filename (`goextract-<hash>`), and verified against its sidecar `goextract.meta.json` length, BLAKE3 digest, and owner-only permissions before execution |
 | a Go source analysis | the source cache key above | the key covers the module's build inputs, the extractor binary, the toolchain and the gnr8 version; the stored graph holds only project-relative paths |
 | one `gofmt` call's answers | the resolved `gofmt`'s content hash and the SET of source digests it was asked about | `gofmt` is a pure function of (binary, input bytes) and the key names both; the record is sealed with a BLAKE3 integrity digest and is a sorted map of exactly those digests, so it reproduces its own key — both are checked before it is trusted |
 | built-in target emission (`emission/`) | host binary content hash, built-in target declarations in plan order, `gofmt` content hash (when Go is emitted), and the projected graph | every keyed built-in target is a pure function of the projected graph and its own declaration (`StaticFiles` opts out); each record is sealed with a BLAKE3 integrity digest, bounded in size (256 MiB per entry), and pruned under bounded retention (16 entries / 512 MiB total) |
@@ -239,7 +239,8 @@ version, `.gnr8/Cargo.lock`, toolchain, or source byte is a different key and a 
 worker binary is additionally re-hashed before it is moved into place; a mismatch deletes the entry.
 
 **Trust.** The store is one user's state on one machine, at the trust level of `~/.cargo/registry` or
-the `$TMPDIR/gnr8-goextract` directory used when sharing is off. gnr8 creates it private
+the per-user `$TMPDIR/gnr8-goextract-<uid>` (`$TMPDIR/gnr8-goextract` on Windows) directory used
+when sharing is off. gnr8 creates it private
 to the invoking user (`0700` on Unix) and never shares it between users, machines, or over a network.
 Content verification catches corruption; it cannot make a directory *other* users can write into safe,
 because whoever can rewrite an entry can rewrite the hash beside it. Point `GNR8_CACHE_STORE` at local
