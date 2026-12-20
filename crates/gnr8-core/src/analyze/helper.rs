@@ -289,6 +289,8 @@ pub(crate) struct GoExtractOutput {
     pub(crate) facts: facts::GoFacts,
     pub(crate) loaded_modules: Vec<String>,
     pub(crate) loaded_package_dirs: Vec<String>,
+    pub(crate) loaded_goroot_rel_dirs: Vec<String>,
+    pub(crate) loaded_gomodcache_rel_dirs: Vec<String>,
     pub(crate) loaded_package_paths: Vec<String>,
     pub(crate) loaded_has_cgo: bool,
     pub(crate) loaded_has_adjusted_positions: bool,
@@ -297,7 +299,7 @@ pub(crate) struct GoExtractOutput {
 
 /// Host-private wire mirror for `goextract --include-loaded-modules` stdout.
 ///
-/// Mirrors [`facts::GoFacts`] plus the four cache-closure fields requested by the host while
+/// Mirrors [`facts::GoFacts`] plus the cache-closure fields requested by the host while
 /// preserving `#[serde(deny_unknown_fields)]` and zero-DOM single-pass deserialization.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -309,6 +311,10 @@ struct GoExtractWire {
     loaded_modules: Vec<String>,
     #[serde(default)]
     loaded_package_dirs: Vec<String>,
+    #[serde(default)]
+    loaded_goroot_rel_dirs: Vec<String>,
+    #[serde(default)]
+    loaded_gomodcache_rel_dirs: Vec<String>,
     #[serde(default)]
     loaded_package_paths: Vec<String>,
     #[serde(default)]
@@ -332,6 +338,8 @@ impl From<GoExtractWire> for GoExtractOutput {
             },
             loaded_modules: wire.loaded_modules,
             loaded_package_dirs: wire.loaded_package_dirs,
+            loaded_goroot_rel_dirs: wire.loaded_goroot_rel_dirs,
+            loaded_gomodcache_rel_dirs: wire.loaded_gomodcache_rel_dirs,
             loaded_package_paths: wire.loaded_package_paths,
             loaded_has_cgo: wire.loaded_has_cgo,
             loaded_has_adjusted_positions: wire.loaded_has_adjusted_positions,
@@ -494,9 +502,7 @@ pub(crate) fn run_goextract_with_identity(
     schema_patterns: &[String],
 ) -> Result<GoExtractOutput, CoreError> {
     let goenv_pin = TempGoEnvPin::from_snapshot(&identity.toolchain.goenv_snapshot);
-    if !goenv_pin.is_pinned() {
-        reject_blocking_goenv_before_spawn(target_dir)?;
-    }
+    reject_blocking_go_inputs_before_spawn(target_dir, !goenv_pin.is_pinned())?;
     let mut cmd = build_goextract_invocation(
         &identity.binary,
         target_dir,
@@ -628,8 +634,13 @@ fn resolve_relative_to(base: &str, raw: PathBuf) -> PathBuf {
 }
 
 /// Compute the candidate `GOENV` file path that `cmd/go` itself will attempt to open (matching
-/// Go's `cmd/go/internal/cfg.envFile()`), so blocking special files such as FIFOs can be rejected
-/// before spawning `go env` or `goextract`.
+/// Go's `cmd/go/internal/cfg.EnvFile()` and `os.UserConfigDir()`), so blocking special files such
+/// as FIFOs can be rejected before spawning `go env` or `goextract`.
+///
+/// Explicit `GOENV` is resolved verbatim (matching `os.ReadFile(file)`). Default paths from
+/// `os.UserConfigDir()` are lexically cleaned via `lexical_clean_path` (matching
+/// `filepath.Join(dir, "go/env")`), and a relative `XDG_CONFIG_HOME` is ignored on non-macOS Unix
+/// (matching `os.UserConfigDir()` returning an error when `!filepath.IsAbs(dir)`).
 fn effective_goenv_candidate(target_dir: &str) -> Option<PathBuf> {
     if let Some(goenv) = effective_env_os("GOENV") {
         if !goenv.is_empty() {
@@ -644,31 +655,33 @@ fn effective_goenv_candidate(target_dir: &str) -> Option<PathBuf> {
         effective_env_os("HOME")
             .filter(|v| !v.is_empty())
             .map(|home| {
-                resolve_relative_to(
-                    target_dir,
-                    PathBuf::from(home)
+                let cleaned = lexical_clean_path(
+                    &PathBuf::from(home)
                         .join("Library")
                         .join("Application Support")
                         .join("go")
                         .join("env"),
-                )
+                );
+                resolve_relative_to(target_dir, cleaned)
             })
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(xdg) = effective_env_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
-            return Some(resolve_relative_to(
-                target_dir,
-                PathBuf::from(xdg).join("go").join("env"),
-            ));
+            let xdg_path = PathBuf::from(xdg);
+            if !xdg_path.is_absolute() {
+                // Go's `os.UserConfigDir()` returns an error when `XDG_CONFIG_HOME` is relative,
+                // causing `cmd/go` to skip reading any user `GOENV` file.
+                return None;
+            }
+            return Some(lexical_clean_path(&xdg_path.join("go").join("env")));
         }
         effective_env_os("HOME")
             .filter(|v| !v.is_empty())
             .map(|home| {
-                resolve_relative_to(
-                    target_dir,
-                    PathBuf::from(home).join(".config").join("go").join("env"),
-                )
+                let cleaned =
+                    lexical_clean_path(&PathBuf::from(home).join(".config").join("go").join("env"));
+                resolve_relative_to(target_dir, cleaned)
             })
     }
     #[cfg(windows)]
@@ -676,7 +689,8 @@ fn effective_goenv_candidate(target_dir: &str) -> Option<PathBuf> {
         effective_env_os("AppData")
             .filter(|v| !v.is_empty())
             .map(|appdata| {
-                resolve_relative_to(target_dir, PathBuf::from(appdata).join("go").join("env"))
+                let cleaned = lexical_clean_path(&PathBuf::from(appdata).join("go").join("env"));
+                resolve_relative_to(target_dir, cleaned)
             })
     }
     #[cfg(not(any(unix, windows)))]
@@ -686,11 +700,11 @@ fn effective_goenv_candidate(target_dir: &str) -> Option<PathBuf> {
     }
 }
 
-fn reject_blocking_goenv_file(path: &std::path::Path) -> Result<(), CoreError> {
+fn reject_blocking_special_go_file(kind: &str, path: &std::path::Path) -> Result<(), CoreError> {
     match std::fs::metadata(path) {
         Ok(meta) if !meta.is_file() && !meta.is_dir() => Err(CoreError::Config {
             message: format!(
-                "GOENV path '{}' is a non-regular special file (such as a FIFO or device) and cannot be read safely",
+                "{kind} path '{}' is a non-regular special file (such as a FIFO or device) and cannot be read safely",
                 path.display()
             ),
         }),
@@ -698,9 +712,44 @@ fn reject_blocking_goenv_file(path: &std::path::Path) -> Result<(), CoreError> {
     }
 }
 
-fn reject_blocking_goenv_before_spawn(target_dir: &str) -> Result<(), CoreError> {
-    if let Some(candidate) = effective_goenv_candidate(target_dir) {
-        reject_blocking_goenv_file(&candidate)?;
+fn reject_blocking_ancestor_manifests(start: &std::path::Path) -> Result<(), CoreError> {
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        reject_blocking_special_go_file("go.mod", &dir.join("go.mod"))?;
+        reject_blocking_special_go_file("go.work", &dir.join("go.work"))?;
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+fn reject_blocking_go_inputs_before_spawn(
+    target_dir: &str,
+    check_goenv: bool,
+) -> Result<(), CoreError> {
+    if check_goenv {
+        if let Some(candidate) = effective_goenv_candidate(target_dir) {
+            reject_blocking_special_go_file("GOENV", &candidate)?;
+        }
+    }
+    if let Some(goroot) = effective_env_os("GOROOT").filter(|v| !v.is_empty()) {
+        let go_env_path = resolve_relative_to(
+            target_dir,
+            lexical_clean_path(&PathBuf::from(goroot).join("go.env")),
+        );
+        reject_blocking_special_go_file("GOROOT/go.env", &go_env_path)?;
+    }
+    if let Some(gowork) = effective_env_os("GOWORK").filter(|v| !v.is_empty()) {
+        if gowork != std::ffi::OsStr::new("off") {
+            let gowork_path = resolve_relative_to(target_dir, PathBuf::from(gowork));
+            reject_blocking_special_go_file("GOWORK", &gowork_path)?;
+        }
+    }
+    let raw_target = std::path::Path::new(target_dir);
+    reject_blocking_ancestor_manifests(raw_target)?;
+    if let Ok(canon_target) = std::fs::canonicalize(raw_target) {
+        if canon_target != raw_target {
+            reject_blocking_ancestor_manifests(&canon_target)?;
+        }
     }
     Ok(())
 }
@@ -1382,7 +1431,7 @@ fn probe_goenv_path(
     go_bin: &str,
     target_dir: &str,
 ) -> Result<Option<std::ffi::OsString>, CoreError> {
-    reject_blocking_goenv_before_spawn(target_dir)?;
+    reject_blocking_go_inputs_before_spawn(target_dir, true)?;
     let mut cmd = Command::new(go_bin);
     cmd.args([
         "env",
@@ -1435,9 +1484,7 @@ fn probe_noncostly_toolchain(
     target_dir: &str,
     pin: Option<&TempGoEnvPin>,
 ) -> Result<GoToolchain, CoreError> {
-    if pin.is_none() {
-        reject_blocking_goenv_before_spawn(target_dir)?;
-    }
+    reject_blocking_go_inputs_before_spawn(target_dir, pin.is_none())?;
     let mut cmd = Command::new(go_bin);
     cmd.args(["env", "-json", "-changed=false", "-u=false", "-w=false"])
         .args(GO_ENV_SETTINGS)
@@ -2200,7 +2247,7 @@ fn dir_exists_and_writable(path: &std::path::Path) -> bool {
     }
 }
 
-fn dir_or_nearest_ancestor_is_writable_dir(path: &std::path::Path) -> bool {
+fn dir_or_nearest_ancestor_is_dir(path: &std::path::Path, require_writable: bool) -> bool {
     if !path.is_absolute() {
         return false;
     }
@@ -2208,21 +2255,31 @@ fn dir_or_nearest_ancestor_is_writable_dir(path: &std::path::Path) -> bool {
     loop {
         match std::fs::metadata(cur) {
             Ok(meta) => {
+                if !meta.is_dir() {
+                    return false;
+                }
+                if !require_writable {
+                    return true;
+                }
                 #[cfg(unix)]
                 {
-                    return meta.is_dir()
-                        && rustix::fs::access(
-                            cur,
-                            rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
-                        )
-                        .is_ok();
+                    return rustix::fs::access(
+                        cur,
+                        rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK,
+                    )
+                    .is_ok();
                 }
                 #[cfg(not(unix))]
                 {
-                    return meta.is_dir();
+                    return true;
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Reject dangling symlinks: `os.MkdirAll` fails when the target or an ancestor is
+                // a broken symlink even though its parent directory is writable.
+                if std::fs::symlink_metadata(cur).is_ok() {
+                    return false;
+                }
                 let Some(parent) = cur.parent() else {
                     return false;
                 };
@@ -2231,6 +2288,45 @@ fn dir_or_nearest_ancestor_is_writable_dir(path: &std::path::Path) -> bool {
             Err(_) => return false,
         }
     }
+}
+
+/// Validate `GOCACHE` against Go's `cmd/go/internal/cache.Open` layout requirements:
+/// - must be absolute and not a dangling symlink or regular file;
+/// - if absent, its nearest existing ancestor must be a writable directory;
+/// - if present, it must be a writable directory and none of the 256 hex shard entries (`00`..`ff`)
+///   may be obstructed by a non-directory, read-only directory, or dangling symlink.
+fn gocache_layout_valid(gocache: &std::path::Path) -> bool {
+    if !gocache.is_absolute() {
+        return false;
+    }
+    match std::fs::metadata(gocache) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return dir_or_nearest_ancestor_is_dir(gocache, true);
+        }
+        Err(_) => return false,
+        Ok(_) => {
+            if !dir_exists_and_writable(gocache) {
+                return false;
+            }
+        }
+    }
+    for shard_idx in 0u8..=255 {
+        let shard = gocache.join(format!("{shard_idx:02x}"));
+        match std::fs::metadata(&shard) {
+            Ok(_) => {
+                if !dir_exists_and_writable(&shard) {
+                    return false;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(&shard).is_ok() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn effective_os_tmpdir_for_go() -> PathBuf {
@@ -2264,9 +2360,10 @@ fn effective_os_tmpdir_for_go() -> PathBuf {
     }
 }
 
-/// Whether effective Go build-cache or temporary-directory settings (`GOCACHE=off`, relative
-/// `GOCACHE`, unwritable/non-directory `GOCACHE`, external `GOCACHEPROG`, nonexistent/unwritable
-/// `GOTMPDIR` or `TMPDIR`, or invalid `GOMODCACHE`) would prevent fresh extraction from succeeding.
+/// Whether effective Go build-cache or temporary-directory settings (`GOCACHE=off`, relative or
+/// obstructed `GOCACHE`, dangling symlink `GOCACHE`, external `GOCACHEPROG`, nonexistent/unwritable
+/// `GOTMPDIR` or `TMPDIR`, or invalid `GOMODCACHE` / regular-file ancestor) would prevent fresh
+/// extraction from succeeding.
 fn go_cache_and_temp_env_declines_cache(tc: &GoToolchain) -> bool {
     let setting = |name: &str| -> Option<&str> {
         tc.helper_download_env
@@ -2280,7 +2377,7 @@ fn go_cache_and_temp_env_declines_cache(tc: &GoToolchain) -> bool {
     let Some(gocache) = setting("GOCACHE") else {
         return true;
     };
-    if gocache == "off" || !dir_or_nearest_ancestor_is_writable_dir(std::path::Path::new(gocache)) {
+    if gocache == "off" || !gocache_layout_valid(std::path::Path::new(gocache)) {
         return true;
     }
     if let Some(gotmpdir) = setting("GOTMPDIR") {
@@ -2291,18 +2388,8 @@ fn go_cache_and_temp_env_declines_cache(tc: &GoToolchain) -> bool {
     } else if !dir_exists_and_writable(&effective_os_tmpdir_for_go()) {
         return true;
     }
-    if !tc.gomodcache.is_empty() {
-        let modcache = std::path::Path::new(&tc.gomodcache);
-        if !modcache.is_absolute() {
-            return true;
-        }
-        if let Ok(meta) = std::fs::metadata(modcache) {
-            if !meta.is_dir() {
-                return true;
-            }
-        }
-    }
-    false
+    !tc.gomodcache.is_empty()
+        && !dir_or_nearest_ancestor_is_dir(std::path::Path::new(&tc.gomodcache), false)
 }
 
 fn probe_path_and_ambient_cgo_env_decline(tc: &GoToolchain) -> bool {

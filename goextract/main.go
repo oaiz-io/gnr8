@@ -163,12 +163,15 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 	var (
 		loadedModules              []string
 		loadedPackageDirs          []string
+		loadedGorootRelDirs        []string
+		loadedGomodcacheRelDirs    []string
 		loadedPackagePaths         []string
 		loadedHasCgo               bool
 		loadedHasAdjustedPositions bool
 	)
 	if scopes.includeLoadedModules {
 		loadedPackageDirs = loadedPackageDirsOf(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
+		loadedGorootRelDirs, loadedGomodcacheRelDirs = loadedExternalRootRelDirsOf(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
 		loadedPackagePaths = loadedPackagePathsOf(routeRes, schemaRes)
 		loadedHasCgo = loadedHasCgoOf(scopes.goroot, routeRes, schemaRes)
 		loadedHasAdjustedPositions = loadedHasAdjustedPositionsOf(scopes.goroot, routeRes, schemaRes)
@@ -188,6 +191,8 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		ExtractorToolchain:         runtime.Version(),
 		LoadedModules:              loadedModules,
 		LoadedPackageDirs:          loadedPackageDirs,
+		LoadedGorootRelDirs:        loadedGorootRelDirs,
+		LoadedGomodcacheRelDirs:    loadedGomodcacheRelDirs,
 		LoadedPackagePaths:         loadedPackagePaths,
 		LoadedHasCgo:               loadedHasCgo,
 		LoadedHasAdjustedPositions: loadedHasAdjustedPositions,
@@ -349,6 +354,125 @@ func loadedPackageDirsOf(goroot, gomodcache string, results ...*load.Result) []s
 	}
 	sort.Strings(out)
 	return out
+}
+
+// loadedExternalRootRelDirsOf returns the distinct sorted slash-separated directories under
+// `goroot` and `gomodcache` (for versioned remote cached modules) that contributed packages or
+// module manifests to the loaded transitive closure. Recording root-relative paths lets the host
+// detect standard-library differences across GOROOTs and removed/edited GOMODCACHE dependencies
+// while keeping Store entries portable across checkouts and machines.
+func loadedExternalRootRelDirsOf(goroot, gomodcache string, results ...*load.Result) ([]string, []string) {
+	cleanAndEval := func(dir string) (string, string) {
+		if dir == "" {
+			return "", ""
+		}
+		clean := filepath.Clean(dir)
+		eval := ""
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+			eval = filepath.Clean(resolved)
+		}
+		return clean, eval
+	}
+	cleanGoroot, evalGoroot := cleanAndEval(goroot)
+	cleanGomodcache, evalGomodcache := cleanAndEval(gomodcache)
+
+	relUnder := func(clean, base, evalBase string) (string, bool) {
+		if base == "" {
+			return "", false
+		}
+		if isPathUnderDir(clean, base) {
+			if rel, err := filepath.Rel(base, clean); err == nil {
+				return filepath.ToSlash(rel), true
+			}
+		}
+		if evalBase != "" && isPathUnderDir(clean, evalBase) {
+			if rel, err := filepath.Rel(evalBase, clean); err == nil {
+				return filepath.ToSlash(rel), true
+			}
+		}
+		return "", false
+	}
+	isRemoteCachedModule := func(pkg *packages.Package) bool {
+		if cleanGomodcache == "" || pkg.Module == nil {
+			return false
+		}
+		if pkg.Module.Main {
+			return false
+		}
+		if pkg.Module.Replace != nil && pkg.Module.Replace.Version == "" {
+			return false
+		}
+		return pkg.Module.Version != ""
+	}
+
+	seenGoroot := map[string]bool{}
+	seenModcache := map[string]bool{}
+	visited := map[*packages.Package]bool{}
+
+	recordDir := func(pkg *packages.Package, dir string) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if rel, ok := relUnder(clean, cleanGoroot, evalGoroot); ok {
+			if rel != "" && rel != "." {
+				seenGoroot[rel] = true
+			}
+			return
+		}
+		if isRemoteCachedModule(pkg) {
+			if rel, ok := relUnder(clean, cleanGomodcache, evalGomodcache); ok {
+				if rel != "" && rel != "." {
+					seenModcache[rel] = true
+				}
+			}
+		}
+	}
+
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if pkg == nil || visited[pkg] {
+			return
+		}
+		visited[pkg] = true
+		recordDir(pkg, pkg.Dir)
+		for _, f := range pkg.GoFiles {
+			recordDir(pkg, filepath.Dir(f))
+		}
+		for _, f := range pkg.OtherFiles {
+			recordDir(pkg, filepath.Dir(f))
+		}
+		if isRemoteCachedModule(pkg) && pkg.Module != nil {
+			recordDir(pkg, pkg.Module.Dir)
+			if pkg.Module.Replace != nil {
+				recordDir(pkg, pkg.Module.Replace.Dir)
+			}
+		}
+		for _, imp := range pkg.Imports {
+			visit(imp)
+		}
+	}
+	for _, res := range results {
+		if res == nil {
+			continue
+		}
+		for _, pkg := range res.Packages {
+			visit(pkg)
+		}
+	}
+
+	gorootOut := make([]string, 0, len(seenGoroot))
+	for dir := range seenGoroot {
+		gorootOut = append(gorootOut, dir)
+	}
+	sort.Strings(gorootOut)
+
+	modcacheOut := make([]string, 0, len(seenModcache))
+	for dir := range seenModcache {
+		modcacheOut = append(modcacheOut, dir)
+	}
+	sort.Strings(modcacheOut)
+	return gorootOut, modcacheOut
 }
 
 // loadedPackagePathsOf returns every distinct Go package import path loaded across the transitive

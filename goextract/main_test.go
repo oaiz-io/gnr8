@@ -1001,3 +1001,35 @@ func TestLoadedHasAdjustedPositionsDetectsLineDirectives(t *testing.T) {
 		t.Fatalf("module with //line directive must report LoadedHasAdjustedPositions=true")
 	}
 }
+
+func TestLoadedExternalRootRelDirsOfTracksGorootAndGomodcache(t *testing.T) {
+	goroot := filepath.Join(t.TempDir(), "goroot")
+	modcache := filepath.Join(t.TempDir(), "modcache")
+	fmtDir := filepath.Join(goroot, "src", "fmt")
+	depModDir := filepath.Join(modcache, "example.org", "dep@v1.0.0")
+	depSubDir := filepath.Join(depModDir, "sub")
+	localDir := filepath.Join(t.TempDir(), "app")
+
+	fmtPkg := &packages.Package{PkgPath: "fmt", Dir: fmtDir, GoFiles: []string{filepath.Join(fmtDir, "print.go")}}
+	depPkg := &packages.Package{
+		PkgPath: "example.org/dep/sub",
+		Dir:     depSubDir,
+		GoFiles: []string{filepath.Join(depSubDir, "sub.go")},
+		Module:  &packages.Module{Path: "example.org/dep", Version: "v1.0.0", Dir: depModDir},
+	}
+	mainPkg := &packages.Package{
+		PkgPath: "example.org/app",
+		Dir:     localDir,
+		Module:  &packages.Module{Path: "example.org/app", Main: true, Dir: localDir},
+		Imports: map[string]*packages.Package{"fmt": fmtPkg, "example.org/dep/sub": depPkg},
+	}
+
+	gotGoroot, gotModcache := loadedExternalRootRelDirsOf(goroot, modcache, &load.Result{Packages: []*packages.Package{mainPkg}})
+	if len(gotGoroot) != 1 || gotGoroot[0] != "src/fmt" {
+		t.Fatalf("goroot rel dirs = %v, want [src/fmt]", gotGoroot)
+	}
+	wantMod := []string{"example.org/dep@v1.0.0", "example.org/dep@v1.0.0/sub"}
+	if len(gotModcache) != len(wantMod) || gotModcache[0] != wantMod[0] || gotModcache[1] != wantMod[1] {
+		t.Fatalf("gomodcache rel dirs = %v, want %v", gotModcache, wantMod)
+	}
+}

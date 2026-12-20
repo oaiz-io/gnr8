@@ -35,6 +35,8 @@ type GoFacts struct {
 	ExtractorToolchain         string           `json:"extractor_toolchain,omitempty"`
 	LoadedModules              []string         `json:"loaded_modules,omitempty"`
 	LoadedPackageDirs          []string         `json:"loaded_package_dirs,omitempty"`
+	LoadedGorootRelDirs        []string         `json:"loaded_goroot_rel_dirs,omitempty"`
+	LoadedGomodcacheRelDirs    []string         `json:"loaded_gomodcache_rel_dirs,omitempty"`
 	LoadedPackagePaths         []string         `json:"loaded_package_paths,omitempty"`
 	LoadedHasCgo               bool             `json:"loaded_has_cgo,omitempty"`
 	LoadedHasAdjustedPositions bool             `json:"loaded_has_adjusted_positions,omitempty"`
@@ -382,6 +384,8 @@ func marshalDoc(doc GoFacts, w io.Writer, indent bool) error {
 func sortDoc(doc *GoFacts) {
 	doc.LoadedModules = sortDedupStrings(doc.LoadedModules)
 	doc.LoadedPackageDirs = sortDedupStrings(doc.LoadedPackageDirs)
+	doc.LoadedGorootRelDirs = sortDedupStrings(doc.LoadedGorootRelDirs)
+	doc.LoadedGomodcacheRelDirs = sortDedupStrings(doc.LoadedGomodcacheRelDirs)
 	doc.LoadedPackagePaths = sortDedupStrings(doc.LoadedPackagePaths)
 	sort.Slice(doc.Schemas, func(i, j int) bool {
 		return doc.Schemas[i].ID < doc.Schemas[j].ID
