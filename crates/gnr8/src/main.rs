@@ -1942,7 +1942,7 @@ fn write_duplicated_stdio(
         .with_context(|| format!("failed to write {label} to {}", path.display()))
 }
 
-#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+#[cfg(unix)]
 fn open_append_file(
     path: &Path,
     label: &str,
@@ -1977,6 +1977,30 @@ fn open_append_file(
     }
 }
 
+/// On non-Linux Unix targets (Apple, FreeBSD), opening `/dev/fd/N` duplicates the caller's open
+/// file description and ignores `O_APPEND`. Verify `O_APPEND` is already set on regular-file
+/// descriptors before writing so existing file bytes are never overwritten.
+#[cfg(any(all(unix, not(target_os = "linux")), all(unix, test)))]
+fn ensure_fd_alias_append_mode(file: &std::fs::File, path: &Path, label: &str) -> Result<()> {
+    use rustix::fs::{fcntl_getfl, OFlags};
+    let flags = fcntl_getfl(file)
+        .map_err(std::io::Error::from)
+        .with_context(|| {
+            format!(
+                "failed to inspect descriptor flags for {label} at {}",
+                path.display()
+            )
+        })?;
+    if !flags.contains(OFlags::APPEND) {
+        bail!(
+            "{label} target {} duplicates a non-append regular-file descriptor; open it in append \
+             mode (e.g. `>>`) or pass a file path directly",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn write_verified_append_path(
     path: &Path,
     label: &str,
@@ -2003,19 +2027,9 @@ fn write_verified_append_path(
             );
         }
     }
-    #[cfg(all(unix, not(any(target_os = "linux", target_vendor = "apple"))))]
-    if !allow_fifo_block {
-        use std::os::unix::fs::FileTypeExt;
-        if std::fs::metadata(path).is_ok_and(|pre| pre.file_type().is_fifo()) {
-            bail!(
-                "{label} target {} was replaced concurrently before writing",
-                path.display()
-            );
-        }
-    }
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[cfg(unix)]
     let mut file = open_append_file(path, label, allow_fifo_block, expected_identity)?;
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    #[cfg(not(unix))]
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(path)
@@ -2039,11 +2053,16 @@ fn write_verified_append_path(
             );
         }
     }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    if !require_non_regular && meta.file_type().is_file() {
+        ensure_fd_alias_append_mode(&file, path, label)?;
+    }
     // Restore blocking mode on fresh open file descriptions after verifying identity so large
-    // writes to pipes or terminals never fail mid-report with `EAGAIN`. On Apple, skip
-    // `FdAliasAppend` (`!require_non_regular`) because opening `/dev/fd/N` duplicates the caller's
-    // shared file description; `SpecialAppend` (`require_non_regular`) is always a fresh open.
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    // writes to pipes or terminals never fail mid-report with `EAGAIN`. On non-Linux Unix targets,
+    // skip `FdAliasAppend` (`!require_non_regular`) because opening `/dev/fd/N` duplicates the
+    // caller's shared file description; `SpecialAppend` (`require_non_regular`) is always a fresh
+    // open.
+    #[cfg(unix)]
     if !allow_fifo_block && (cfg!(target_os = "linux") || require_non_regular) {
         use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
         let flags = fcntl_getfl(&file)
@@ -6078,7 +6097,9 @@ ModuleNotFoundError: No module named 'pydantic'"
     #[test]
     #[allow(clippy::too_many_lines)]
     fn write_report_files_stages_atomically_and_preserves_existing_on_failure() {
-        let root = temp_root("changes-output-atomic");
+        // Canonicalize the root so `PublishOps` hook path checks match canonicalized report
+        // destinations even when `TMPDIR` traverses a symlink (e.g. `/var` -> `/private/var`).
+        let root = std::fs::canonicalize(temp_root("changes-output-atomic")).unwrap();
         std::fs::create_dir_all(&root).unwrap();
 
         // 1. Directory sibling fails before modifying pre-existing report.
@@ -9240,10 +9261,9 @@ ModuleNotFoundError: No module named 'pydantic'"
         std::fs::create_dir_all(&root).unwrap();
 
         let alias_backing = root.join("alias-backing.log");
+        std::fs::write(&alias_backing, "prior\n").unwrap();
         let backing_file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
+            .append(true)
             .open(&alias_backing)
             .unwrap();
         let dev_fd_target = PathBuf::from(format!("/dev/fd/{}", backing_file.as_raw_fd()));
@@ -9267,10 +9287,10 @@ ModuleNotFoundError: No module named 'pydantic'"
             "--markdown-output",
             "ok-via-dev-fd\n",
         )
-        .expect("/dev/fd/N regular-file write must succeed");
+        .expect("/dev/fd/N append regular-file write must succeed");
         assert_eq!(
             std::fs::read_to_string(&alias_backing).unwrap(),
-            "ok-via-dev-fd\n"
+            "prior\nok-via-dev-fd\n"
         );
 
         let unrelated_file = root.join("unrelated-file.log");
@@ -9322,24 +9342,87 @@ ModuleNotFoundError: No module named 'pydantic'"
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Pins that non-Linux Unix regular-file `/dev/fd/N` protection rejects descriptors opened
+    /// without `O_APPEND` (preventing prefix overwrites when the kernel duplicates the caller's
+    /// open file description) and accepts `O_APPEND` descriptors.
+    #[cfg(unix)]
+    #[test]
+    fn direct_fd_alias_append_mode_guard_rejects_non_append_regular_descriptor() {
+        let root = temp_root("direct-fd-alias-append-guard");
+        std::fs::create_dir_all(&root).unwrap();
+        let log_path = root.join("existing.log");
+        std::fs::write(&log_path, "prior-bytes\n").unwrap();
+
+        let non_append = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&log_path)
+            .unwrap();
+        let err = super::ensure_fd_alias_append_mode(&non_append, &log_path, "--markdown-output")
+            .expect_err("non-append regular descriptor must be rejected");
+        assert!(
+            err.to_string()
+                .contains("non-append regular-file descriptor"),
+            "unexpected error: {err:#}"
+        );
+        #[cfg(not(target_os = "linux"))]
+        {
+            use std::os::fd::AsRawFd;
+            let dev_fd = PathBuf::from(format!("/dev/fd/{}", non_append.as_raw_fd()));
+            if cfg!(target_vendor = "apple") || dev_fd.exists() {
+                let res = super::resolve_report_destination(&dev_fd, "--markdown-output", &root)
+                    .expect("/dev/fd/N must resolve");
+                let stream = res.stream().expect("expected Direct stream");
+                let write_err = super::write_direct_report(
+                    res.path(),
+                    stream,
+                    "--markdown-output",
+                    "clobber\n",
+                )
+                .expect_err("non-append /dev/fd/N regular write must fail on non-Linux Unix");
+                assert!(
+                    write_err
+                        .to_string()
+                        .contains("non-append regular-file descriptor"),
+                    "unexpected error: {write_err:#}"
+                );
+            }
+        }
+        drop(non_append);
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap(),
+            "prior-bytes\n",
+            "existing bytes must remain untouched"
+        );
+
+        let append_file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        super::ensure_fd_alias_append_mode(&append_file, &log_path, "--markdown-output")
+            .expect("append regular descriptor must be accepted");
+        drop(append_file);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Independent Unix test covering large delayed-reader pipe writes via `/dev/fd/N` and
     /// genuine `ENXIO` on an unreplaced Unix domain socket.
     #[cfg(unix)]
     #[test]
-    fn direct_report_destinations_pipe_socket_and_stdio_collision() {
+    fn direct_report_destinations_pipe_and_unix_socket() {
         use std::os::fd::AsRawFd;
         use std::os::unix::net::UnixListener;
         use std::process::{Command, Stdio};
 
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-direct-pipe-sock-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        struct RemoveDirOnDrop(PathBuf);
+        impl Drop for RemoveDirOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let root = temp_root("direct-pipe-sock");
+        let _root_guard = RemoveDirOnDrop(root.clone());
 
         // 1. `/dev/fd/N` backed by a pipe writes a payload larger than the OS pipe buffer (256 KiB)
         // with a delayed reader without hitting `EAGAIN` (pins restoring blocking mode). Redirect
@@ -9383,16 +9466,29 @@ ModuleNotFoundError: No module named 'pydantic'"
         }
 
         // 2. An unreplaced Unix domain socket surfaces the genuine OS `ENXIO` open error rather
-        // than falsely claiming concurrent replacement. Keep the socket path short to stay well
-        // under Apple/FreeBSD's 104-byte `sun_path` limit even under long `TMPDIR` values.
-        let sock_seq = super::REPORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // than falsely claiming concurrent replacement. Allocate the short directory exclusively
+        // (never adopting a pre-existing directory) so cleanup cannot delete unrelated files and
+        // `sun_path` stays well under Apple/FreeBSD's 104-byte limit.
         let sock_base = if std::env::temp_dir().as_os_str().len() <= 80 {
             std::env::temp_dir()
         } else {
             PathBuf::from("/tmp")
         };
-        let sock_dir = sock_base.join(format!("g8s-{:x}-{sock_seq}", std::process::id() & 0xffff));
-        std::fs::create_dir_all(&sock_dir).unwrap();
+        let sock_dir = (0..64)
+            .find_map(|_| {
+                let seq = super::REPORT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let cand = sock_base.join(format!("g8s-{:x}-{seq}", std::process::id() & 0xffff));
+                match std::fs::create_dir(&cand) {
+                    Ok(()) => Some(cand),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => None,
+                    other => {
+                        other.expect("create exclusive socket dir");
+                        None
+                    }
+                }
+            })
+            .expect("allocate exclusive short socket directory");
+        let _sock_guard = RemoveDirOnDrop(sock_dir.clone());
         let sock_path = sock_dir.join("s");
         let listener = UnixListener::bind(&sock_path).expect("bind unix socket");
         let sock_res = super::resolve_report_destination(&sock_path, "--json-output", &sock_dir)
@@ -9407,8 +9503,6 @@ ModuleNotFoundError: No module named 'pydantic'"
             "unreplaced unix socket must surface OS ENXIO, not replacement: {sock_msg}"
         );
         drop(listener);
-        let _ = std::fs::remove_dir_all(&sock_dir);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Explicit `DirectStream::Stdout` / `Stderr` cross-stream collision detection uses captured
@@ -9490,6 +9584,30 @@ ModuleNotFoundError: No module named 'pydantic'"
         let writer = openat(CWD, &fifo, OFlags::WRONLY | OFlags::CLOEXEC, Mode::empty())
             .expect("open FIFO writer while reader is attached");
         drop(reader);
+        // Wait until any sibling test thread's concurrently forked child completes `exec` (closing
+        // its inherited `CLOEXEC` copy of `reader`) so the FIFO genuinely has zero readers.
+        let mut reader_gone = false;
+        for _ in 0..200 {
+            match openat(
+                CWD,
+                &fifo,
+                OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Err(rustix::io::Errno::NXIO) => {
+                    reader_gone = true;
+                    break;
+                }
+                Ok(probe_fd) => {
+                    drop(probe_fd);
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                other => {
+                    other.expect("probe FIFO reader closure");
+                }
+            }
+        }
+        assert!(reader_gone, "FIFO reader handle did not close within 1s");
 
         let dev_fd = PathBuf::from(format!("/dev/fd/{}", writer.as_raw_fd()));
         let res = super::resolve_report_destination(&dev_fd, "--json-output", &root)
@@ -9507,9 +9625,9 @@ ModuleNotFoundError: No module named 'pydantic'"
     }
 
     /// Pins that `SpecialAppend` (`require_non_regular = true, allow_fifo_block = false`, e.g. a
-    /// PTY slave character device) restores blocking mode on Linux and Apple before writing so a
-    /// large payload against a delayed reader does not fail mid-report with `EAGAIN`.
-    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    /// PTY slave character device) restores blocking mode on Unix before writing so a large
+    /// payload against a delayed reader does not fail mid-report with `EAGAIN`.
+    #[cfg(unix)]
     #[test]
     fn direct_special_append_restores_blocking_mode_for_large_pty_write() {
         use std::io::BufRead;
@@ -9552,13 +9670,20 @@ with open(out_path, 'w') as fh:
 os.close(s)
 os.close(m)
 ";
-        let mut child = Command::new("python3")
+        let spawn_res = Command::new("python3")
             .args(["-c", py, &payload_len.to_string()])
             .arg(&count_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn python3 PTY helper");
+            .spawn();
+        if spawn_res
+            .as_ref()
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+        {
+            let _ = std::fs::remove_dir_all(root);
+            return;
+        }
+        let mut child = spawn_res.expect("spawn python3 PTY helper");
         let mut line = String::new();
         {
             let stdout = child.stdout.take().expect("piped stdout");

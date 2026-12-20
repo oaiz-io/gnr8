@@ -1143,41 +1143,61 @@ fn assert_combined_and_graph_only_changes(
         ],
         None,
     );
-    assert_eq!(
-        combined_gating.status.code(),
-        Some(1),
-        "{}",
-        combined(&combined_gating)
-    );
-    assert_eq!(combined_gating.stdout, gating_json);
-    assert_eq!(std::fs::read(&json_file).unwrap(), gating_json);
-    assert_eq!(std::fs::read(&md_file).unwrap(), full_md.stdout);
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+    {
+        assert_eq!(
+            combined_gating.status.code(),
+            Some(1),
+            "{}",
+            combined(&combined_gating)
+        );
+        assert_eq!(combined_gating.stdout, gating_json);
+        assert_eq!(std::fs::read(&json_file).unwrap(), gating_json);
+        assert_eq!(std::fs::read(&md_file).unwrap(), full_md.stdout);
 
-    let pass_md = out_dir.join("exempt.md");
-    let combined_exempt = gnr8(
-        root,
-        &[
-            "--json",
-            "changes",
-            "--base",
-            "HEAD",
-            "--exempt-tag",
-            "internal",
-            "--graph-only",
-            "--markdown-output",
-            pass_md.to_str().unwrap(),
-        ],
-        None,
-    );
-    assert!(
-        combined_exempt.status.success(),
-        "{}",
-        combined(&combined_exempt)
-    );
-    assert_eq!(combined_exempt.stdout, exempt_json);
-    assert!(std::fs::read_to_string(&pass_md)
-        .unwrap()
-        .contains("Breaking — advisory or exempt"));
+        let pass_md = out_dir.join("exempt.md");
+        let combined_exempt = gnr8(
+            root,
+            &[
+                "--json",
+                "changes",
+                "--base",
+                "HEAD",
+                "--exempt-tag",
+                "internal",
+                "--graph-only",
+                "--markdown-output",
+                pass_md.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(
+            combined_exempt.status.success(),
+            "{}",
+            combined(&combined_exempt)
+        );
+        assert_eq!(combined_exempt.stdout, exempt_json);
+        assert!(std::fs::read_to_string(&pass_md)
+            .unwrap()
+            .contains("Breaking — advisory or exempt"));
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+    {
+        let _ = (&gating_json, &full_md, &exempt_json);
+        assert_eq!(
+            combined_gating.status.code(),
+            Some(2),
+            "{}",
+            combined(&combined_gating)
+        );
+        assert!(
+            combined(&combined_gating).contains("atomic no-replace rename is not supported"),
+            "{}",
+            combined(&combined_gating)
+        );
+        assert!(!md_file.exists());
+        assert!(!json_file.exists());
+    }
 
     let collided = gnr8(
         root,
