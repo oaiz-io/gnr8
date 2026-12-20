@@ -565,19 +565,36 @@ fn paths_refer_to_same_existing_file(left: &Path, right: &Path) -> bool {
 }
 
 #[cfg(unix)]
+fn stdio_fd_metadata(fd: std::os::fd::BorrowedFd<'_>) -> Option<std::fs::Metadata> {
+    let owned = fd.try_clone_to_owned().ok()?;
+    std::fs::File::from(owned).metadata().ok()
+}
+
+#[cfg(unix)]
 fn resolved_existing_file_identity(dest: &ResolvedDestination) -> Option<(u64, u64)> {
+    use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
-    if let Some(DirectStream::FdAliasAppend {
-        expected_identity,
-        is_regular_file,
-    }) = dest.stream()
-    {
-        return is_regular_file.then_some(expected_identity);
+    match dest.stream() {
+        Some(DirectStream::FdAliasAppend {
+            expected_identity,
+            is_regular_file,
+        }) => is_regular_file.then_some(expected_identity),
+        Some(DirectStream::Stdin) => stdio_fd_metadata(std::io::stdin().as_fd())
+            .filter(|m| m.file_type().is_file())
+            .map(|m| (m.dev(), m.ino())),
+        Some(DirectStream::Stdout) => stdio_fd_metadata(std::io::stdout().as_fd())
+            .filter(|m| m.file_type().is_file())
+            .map(|m| (m.dev(), m.ino())),
+        Some(DirectStream::Stderr) => stdio_fd_metadata(std::io::stderr().as_fd())
+            .filter(|m| m.file_type().is_file())
+            .map(|m| (m.dev(), m.ino())),
+        _ => {
+            let meta = std::fs::metadata(dest.path()).ok()?;
+            meta.file_type()
+                .is_file()
+                .then_some((meta.dev(), meta.ino()))
+        }
     }
-    let meta = std::fs::metadata(dest.path()).ok()?;
-    meta.file_type()
-        .is_file()
-        .then_some((meta.dev(), meta.ino()))
 }
 
 fn check_distinct_resolved_destinations(
@@ -621,17 +638,36 @@ fn check_distinct_from_stdio_with(
     stdout_meta: Option<&std::fs::Metadata>,
     stderr_meta: Option<&std::fs::Metadata>,
 ) -> Result<()> {
+    use std::os::fd::AsFd;
     use std::os::unix::fs::MetadataExt;
-    let dest_id = if let Some(DirectStream::FdAliasAppend {
-        expected_identity, ..
-    }) = dest.stream()
-    {
-        expected_identity
-    } else {
-        let Ok(dest_meta) = std::fs::metadata(dest.path()) else {
-            return Ok(());
-        };
-        (dest_meta.dev(), dest_meta.ino())
+    let dest_id = match dest.stream() {
+        Some(DirectStream::FdAliasAppend {
+            expected_identity, ..
+        }) => expected_identity,
+        Some(DirectStream::Stdout) => {
+            let Some(m) = stdout_meta else {
+                return Ok(());
+            };
+            (m.dev(), m.ino())
+        }
+        Some(DirectStream::Stderr) => {
+            let Some(m) = stderr_meta else {
+                return Ok(());
+            };
+            (m.dev(), m.ino())
+        }
+        Some(DirectStream::Stdin) => {
+            let Some(m) = stdio_fd_metadata(std::io::stdin().as_fd()) else {
+                return Ok(());
+            };
+            (m.dev(), m.ino())
+        }
+        _ => {
+            let Ok(dest_meta) = std::fs::metadata(dest.path()) else {
+                return Ok(());
+            };
+            (dest_meta.dev(), dest_meta.ino())
+        }
     };
     let matches_regular = |stdio_meta: Option<&std::fs::Metadata>| {
         stdio_meta
@@ -670,16 +706,8 @@ fn check_distinct_from_stdio(raw: &Path, label: &str, dest: &ResolvedDestination
     #[cfg(unix)]
     {
         use std::os::fd::AsFd;
-        let stdout_meta = std::io::stdout()
-            .as_fd()
-            .try_clone_to_owned()
-            .ok()
-            .and_then(|fd| std::fs::File::from(fd).metadata().ok());
-        let stderr_meta = std::io::stderr()
-            .as_fd()
-            .try_clone_to_owned()
-            .ok()
-            .and_then(|fd| std::fs::File::from(fd).metadata().ok());
+        let stdout_meta = stdio_fd_metadata(std::io::stdout().as_fd());
+        let stderr_meta = stdio_fd_metadata(std::io::stderr().as_fd());
         check_distinct_from_stdio_with(raw, label, dest, stdout_meta.as_ref(), stderr_meta.as_ref())
     }
     #[cfg(not(unix))]
@@ -1915,7 +1943,12 @@ fn write_duplicated_stdio(
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-fn open_append_file(path: &Path, label: &str, allow_fifo_block: bool) -> Result<std::fs::File> {
+fn open_append_file(
+    path: &Path,
+    label: &str,
+    allow_fifo_block: bool,
+    expected_identity: (u64, u64),
+) -> Result<std::fs::File> {
     use rustix::fs::{openat, Mode, OFlags, CWD};
     let mut flags = OFlags::WRONLY | OFlags::APPEND | OFlags::CLOEXEC;
     if !allow_fifo_block {
@@ -1924,10 +1957,21 @@ fn open_append_file(path: &Path, label: &str, allow_fifo_block: bool) -> Result<
     match openat(CWD, path, flags, Mode::empty()) {
         Ok(fd) => Ok(std::fs::File::from(fd)),
         Err(rustix::io::Errno::NXIO) if !allow_fifo_block => {
-            bail!(
-                "{label} target {} was replaced concurrently before writing",
-                path.display()
-            );
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            // Only report concurrent replacement if re-stat confirms an unexpected FIFO or a
+            // changed `(dev, ino)`; otherwise surface the genuine OS `ENXIO` error (e.g. a Unix
+            // socket or `/dev/tty` with no controlling terminal).
+            let replaced = std::fs::metadata(path).is_ok_and(|meta| {
+                meta.file_type().is_fifo() || (meta.dev(), meta.ino()) != expected_identity
+            });
+            if replaced {
+                bail!(
+                    "{label} target {} was replaced concurrently before writing",
+                    path.display()
+                );
+            }
+            Err(std::io::Error::from(rustix::io::Errno::NXIO))
+                .with_context(|| format!("failed to open {label} at {}", path.display()))
         }
         Err(err) => Err(std::io::Error::from(err))
             .with_context(|| format!("failed to open {label} at {}", path.display())),
@@ -1971,7 +2015,7 @@ fn write_verified_append_path(
         }
     }
     #[cfg(any(target_os = "linux", target_vendor = "apple"))]
-    let mut file = open_append_file(path, label, allow_fifo_block)?;
+    let mut file = open_append_file(path, label, allow_fifo_block, expected_identity)?;
     #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
     let mut file = std::fs::OpenOptions::new()
         .append(true)
@@ -1996,15 +2040,30 @@ fn write_verified_append_path(
             );
         }
     }
-    #[cfg(target_os = "linux")]
-    if !allow_fifo_block {
-        // Restore blocking mode on our independent open file description after verifying identity
-        // so large writes to pipes never fail with `EAGAIN`.
+    // Restore blocking mode on fresh open file descriptions after verifying identity so large
+    // writes to pipes or terminals never fail mid-report with `EAGAIN`. On Apple, skip
+    // `FdAliasAppend` (`!require_non_regular`) because opening `/dev/fd/N` duplicates the caller's
+    // shared file description; `SpecialAppend` (`require_non_regular`) is always a fresh open.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    if !allow_fifo_block && (cfg!(target_os = "linux") || require_non_regular) {
         use rustix::fs::{fcntl_getfl, fcntl_setfl, OFlags};
-        if let Ok(flags) = fcntl_getfl(&file) {
-            if flags.contains(OFlags::NONBLOCK) {
-                let _ = fcntl_setfl(&file, flags & !OFlags::NONBLOCK);
-            }
+        let flags = fcntl_getfl(&file)
+            .map_err(std::io::Error::from)
+            .with_context(|| {
+                format!(
+                    "failed to inspect descriptor flags for {label} at {}",
+                    path.display()
+                )
+            })?;
+        if flags.contains(OFlags::NONBLOCK) {
+            fcntl_setfl(&file, flags & !OFlags::NONBLOCK)
+                .map_err(std::io::Error::from)
+                .with_context(|| {
+                    format!(
+                        "failed to restore blocking mode for {label} at {}",
+                        path.display()
+                    )
+                })?;
         }
     }
     file.write_all(contents.as_bytes())
@@ -8900,173 +8959,6 @@ ModuleNotFoundError: No module named 'pydantic'"
                         );
                     }
 
-                    // (i) Replacing a resolved special file (FIFO) with a regular file before
-                    // `write_direct_report` writes must fail closed without appending to that
-                    // regular file.
-                    {
-                        let fifo_dir = notes_dir.join("direct-special-replaced");
-                        std::fs::create_dir_all(&fifo_dir).unwrap();
-                        let fifo_path = fifo_dir.join("report.fifo");
-                        let mk = std::process::Command::new("mkfifo")
-                            .arg(&fifo_path)
-                            .status()
-                            .unwrap();
-                        assert!(mk.success(), "mkfifo must succeed");
-                        let resolved = super::resolve_report_destination(
-                            &fifo_path,
-                            "--json-output",
-                            &fifo_dir,
-                        )
-                        .expect("FIFO must resolve as a direct special destination");
-                        let stream = resolved
-                            .stream()
-                            .expect("expected Direct destination for FIFO");
-                        let path = resolved.path().to_path_buf();
-                        let replacement = fifo_dir.join("regular-repl.tmp");
-                        std::fs::write(&replacement, "concurrent").unwrap();
-                        std::fs::rename(&replacement, &fifo_path).unwrap();
-                        let err = super::write_direct_report(
-                            &path,
-                            stream,
-                            "--json-output",
-                            "{\"appended\":true}\n",
-                        )
-                        .expect_err("FIFO replaced by regular file must be rejected before write");
-                        assert!(
-                            err.to_string()
-                                .contains("changed from a special file to a regular file"),
-                            "unexpected error: {err:#}"
-                        );
-                        assert_eq!(
-                            std::fs::read_to_string(&fifo_path).unwrap(),
-                            "concurrent",
-                            "replacement regular file must not be modified"
-                        );
-
-                        // Replacing a resolved FIFO with a different unread FIFO must fail
-                        // immediately without blocking.
-                        let fifo_a = fifo_dir.join("fifo-a");
-                        let fifo_b = fifo_dir.join("fifo-b");
-                        assert!(std::process::Command::new("mkfifo")
-                            .arg(&fifo_a)
-                            .status()
-                            .unwrap()
-                            .success());
-                        assert!(std::process::Command::new("mkfifo")
-                            .arg(&fifo_b)
-                            .status()
-                            .unwrap()
-                            .success());
-                        let res_a =
-                            super::resolve_report_destination(&fifo_a, "--json-output", &fifo_dir)
-                                .expect("fifo_a must resolve");
-                        let stream_a = res_a.stream().expect("expected Direct stream for fifo_a");
-                        std::fs::rename(&fifo_b, &fifo_a).unwrap();
-                        let swap_err = super::write_direct_report(
-                            res_a.path(),
-                            stream_a,
-                            "--json-output",
-                            "{}\n",
-                        )
-                        .expect_err("FIFO swapped for another unread FIFO must fail immediately");
-                        assert!(
-                            swap_err.to_string().contains("was replaced concurrently"),
-                            "unexpected error: {swap_err:#}"
-                        );
-
-                        // Replacing a resolved fd-alias symlink with an unread FIFO must fail
-                        // immediately (non-blocking open -> ENXIO), never hanging for a reader.
-                        let alias_backing = fifo_dir.join("alias-backing.log");
-                        let backing_file = std::fs::OpenOptions::new()
-                            .create(true)
-                            .truncate(true)
-                            .write(true)
-                            .open(&alias_backing)
-                            .unwrap();
-                        let dev_fd_target = PathBuf::from(format!(
-                            "/dev/fd/{}",
-                            std::os::fd::AsRawFd::as_raw_fd(&backing_file)
-                        ));
-                        let alias_link = fifo_dir.join("fd-alias-link");
-                        std::os::unix::fs::symlink(&dev_fd_target, &alias_link).unwrap();
-                        let res_alias = super::resolve_report_destination(
-                            &alias_link,
-                            "--markdown-output",
-                            &fifo_dir,
-                        )
-                        .expect("/dev/fd/N symlink must resolve as FdAliasAppend");
-                        let stream_alias = res_alias
-                            .stream()
-                            .expect("expected Direct stream for /dev/fd/N");
-                        // First verify the genuine `/dev/fd/N` target writes cleanly on every Unix.
-                        super::write_direct_report(
-                            res_alias.path(),
-                            stream_alias,
-                            "--markdown-output",
-                            "ok-via-dev-fd\n",
-                        )
-                        .expect("/dev/fd/N regular-file write must succeed");
-                        assert_eq!(
-                            std::fs::read_to_string(&alias_backing).unwrap(),
-                            "ok-via-dev-fd\n"
-                        );
-                        // Now replace the symlink with an unread FIFO: must return Err immediately!
-                        let unread_fifo = fifo_dir.join("unread.fifo");
-                        assert!(std::process::Command::new("mkfifo")
-                            .arg(&unread_fifo)
-                            .status()
-                            .unwrap()
-                            .success());
-                        std::fs::rename(&unread_fifo, &alias_link).unwrap();
-                        let nonblock_err = super::write_direct_report(
-                            res_alias.path(),
-                            stream_alias,
-                            "--markdown-output",
-                            "must-not-hang\n",
-                        )
-                        .expect_err("fd alias replaced by unread FIFO must fail without hanging");
-                        assert!(
-                            nonblock_err
-                                .to_string()
-                                .contains("was replaced concurrently"),
-                            "unexpected error: {nonblock_err:#}"
-                        );
-                        drop(backing_file);
-
-                        // Also verify `/dev/fd/N` backed by a pipe succeeds end-to-end on Unix.
-                        let mut pipe_sink = std::process::Command::new("cat")
-                            .stdin(std::process::Stdio::piped())
-                            .stdout(std::process::Stdio::piped())
-                            .spawn()
-                            .expect("spawn cat for /dev/fd/N pipe test");
-                        let pipe_in = pipe_sink.stdin.take().expect("piped stdin");
-                        let pipe_fd_path = PathBuf::from(format!(
-                            "/dev/fd/{}",
-                            std::os::fd::AsRawFd::as_raw_fd(&pipe_in)
-                        ));
-                        let pipe_res = super::resolve_report_destination(
-                            &pipe_fd_path,
-                            "--json-output",
-                            &fifo_dir,
-                        )
-                        .expect("/dev/fd/N pipe must resolve");
-                        let pipe_stream = pipe_res.stream().expect("expected Direct stream");
-                        super::write_direct_report(
-                            pipe_res.path(),
-                            pipe_stream,
-                            "--json-output",
-                            "{\"pipe\":true}\n",
-                        )
-                        .expect("/dev/fd/N pipe write must succeed");
-                        drop(pipe_in);
-                        let pipe_out = pipe_sink.wait_with_output().unwrap();
-                        assert!(pipe_out.status.success());
-                        assert_eq!(
-                            String::from_utf8(pipe_out.stdout).unwrap(),
-                            "{\"pipe\":true}\n"
-                        );
-                    }
-
                     // (j) Missing staged file handle must fail BEFORE touching permissions on any
                     // file sitting at `tmp_path` (no pathname fallback).
                     {
@@ -9247,6 +9139,285 @@ ModuleNotFoundError: No module named 'pydantic'"
                     !name.starts_with(".gnr8-report-tmp-") && !name.starts_with(".gnr8-report-bak-")
                 }),
             "no leftover temp or backup files may remain"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Independent Unix test covering FIFO special destinations so it executes on Linux, macOS,
+    /// and FreeBSD without depending on atomic-exchange support.
+    #[cfg(unix)]
+    #[test]
+    fn direct_fifo_destinations_reject_concurrent_replacement_without_blocking() {
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-direct-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Replacing a resolved FIFO with a regular file fails closed without modifying it.
+        let fifo_path = root.join("report.fifo");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap()
+            .success());
+        let resolved = super::resolve_report_destination(&fifo_path, "--json-output", &root)
+            .expect("FIFO must resolve as a direct special destination");
+        let stream = resolved
+            .stream()
+            .expect("expected Direct destination for FIFO");
+        let replacement = root.join("regular-repl.tmp");
+        std::fs::write(&replacement, "concurrent").unwrap();
+        std::fs::rename(&replacement, &fifo_path).unwrap();
+        let err = super::write_direct_report(
+            resolved.path(),
+            stream,
+            "--json-output",
+            "{\"appended\":true}\n",
+        )
+        .expect_err("FIFO replaced by regular file must be rejected before write");
+        assert!(
+            err.to_string()
+                .contains("changed from a special file to a regular file"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fifo_path).unwrap(),
+            "concurrent",
+            "replacement regular file must not be modified"
+        );
+
+        // 2. Replacing a resolved FIFO with another unread FIFO fails immediately without hanging.
+        let fifo_a = root.join("fifo-a");
+        let fifo_b = root.join("fifo-b");
+        assert!(Command::new("mkfifo")
+            .arg(&fifo_a)
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("mkfifo")
+            .arg(&fifo_b)
+            .status()
+            .unwrap()
+            .success());
+        let res_a = super::resolve_report_destination(&fifo_a, "--json-output", &root)
+            .expect("fifo_a must resolve");
+        let stream_a = res_a.stream().expect("expected Direct stream for fifo_a");
+        std::fs::rename(&fifo_b, &fifo_a).unwrap();
+        let swap_err = super::write_direct_report(res_a.path(), stream_a, "--json-output", "{}\n")
+            .expect_err("FIFO swapped for another unread FIFO must fail immediately");
+        assert!(
+            swap_err.to_string().contains("was replaced concurrently"),
+            "unexpected error: {swap_err:#}"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Independent Unix test covering `/dev/fd/N` destinations: genuine regular-file append,
+    /// concurrent swap to an unrelated regular file, and concurrent swap to an unread FIFO.
+    #[cfg(unix)]
+    #[test]
+    fn direct_fd_alias_destinations_verify_identity_without_blocking() {
+        use std::os::fd::AsRawFd;
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-direct-fd-alias-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let alias_backing = root.join("alias-backing.log");
+        let backing_file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&alias_backing)
+            .unwrap();
+        let dev_fd_target = PathBuf::from(format!("/dev/fd/{}", backing_file.as_raw_fd()));
+        let alias_link = root.join("fd-alias-link");
+        std::os::unix::fs::symlink(&dev_fd_target, &alias_link).unwrap();
+        let res_alias = super::resolve_report_destination(&alias_link, "--markdown-output", &root)
+            .expect("/dev/fd/N symlink must resolve as FdAliasAppend");
+        let stream_alias = res_alias
+            .stream()
+            .expect("expected Direct stream for /dev/fd/N");
+        super::write_direct_report(
+            res_alias.path(),
+            stream_alias,
+            "--markdown-output",
+            "ok-via-dev-fd\n",
+        )
+        .expect("/dev/fd/N regular-file write must succeed");
+        assert_eq!(
+            std::fs::read_to_string(&alias_backing).unwrap(),
+            "ok-via-dev-fd\n"
+        );
+
+        let unrelated_file = root.join("unrelated-file.log");
+        std::fs::write(&unrelated_file, "keep-me").unwrap();
+        let swap_tmp = root.join("swap-regular.tmp");
+        std::os::unix::fs::symlink(&unrelated_file, &swap_tmp).unwrap();
+        std::fs::rename(&swap_tmp, &alias_link).unwrap();
+        let reg_swap_err = super::write_direct_report(
+            res_alias.path(),
+            stream_alias,
+            "--markdown-output",
+            "must-not-append\n",
+        )
+        .expect_err("fd alias replaced by unrelated regular file must fail post-open check");
+        assert!(
+            reg_swap_err
+                .to_string()
+                .contains("was replaced concurrently"),
+            "unexpected error: {reg_swap_err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&unrelated_file).unwrap(),
+            "keep-me",
+            "unrelated regular file must remain unmodified"
+        );
+
+        let unread_fifo = root.join("unread.fifo");
+        assert!(Command::new("mkfifo")
+            .arg(&unread_fifo)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::rename(&unread_fifo, &alias_link).unwrap();
+        let nonblock_err = super::write_direct_report(
+            res_alias.path(),
+            stream_alias,
+            "--markdown-output",
+            "must-not-hang\n",
+        )
+        .expect_err("fd alias replaced by unread FIFO must fail without hanging");
+        assert!(
+            nonblock_err
+                .to_string()
+                .contains("was replaced concurrently"),
+            "unexpected error: {nonblock_err:#}"
+        );
+        drop(backing_file);
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Independent Unix test covering large delayed-reader pipe writes via `/dev/fd/N`, genuine
+    /// `ENXIO` on an unreplaced Unix domain socket, and devfs-safe stdio collision checks.
+    #[cfg(unix)]
+    #[test]
+    fn direct_report_destinations_pipe_socket_and_stdio_collision() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixListener;
+        use std::path::Path;
+        use std::process::{Command, Stdio};
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-direct-pipe-sock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. `/dev/fd/N` backed by a pipe writes a payload larger than the OS pipe buffer (256 KiB)
+        // with a delayed reader without hitting `EAGAIN` (pins restoring blocking mode).
+        let mut pipe_sink = Command::new("sh")
+            .args(["-c", "sleep 0.05; cat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn delayed pipe reader");
+        let pipe_in = pipe_sink.stdin.take().expect("piped stdin");
+        let pipe_fd_path = PathBuf::from(format!("/dev/fd/{}", pipe_in.as_raw_fd()));
+        let pipe_res = super::resolve_report_destination(&pipe_fd_path, "--json-output", &root)
+            .expect("/dev/fd/N pipe must resolve");
+        let pipe_stream = pipe_res.stream().expect("expected Direct stream");
+        let large_payload = "x".repeat(256 * 1024);
+        super::write_direct_report(
+            pipe_res.path(),
+            pipe_stream,
+            "--json-output",
+            &large_payload,
+        )
+        .expect("large /dev/fd/N pipe write must not fail with EAGAIN");
+        drop(pipe_in);
+        let pipe_out = pipe_sink.wait_with_output().unwrap();
+        assert!(pipe_out.status.success());
+        assert_eq!(pipe_out.stdout.len(), large_payload.len());
+
+        // 2. An unreplaced Unix domain socket surfaces the genuine OS `ENXIO` open error rather
+        // than falsely claiming concurrent replacement.
+        let sock_path = root.join("report.sock");
+        let _listener = UnixListener::bind(&sock_path).expect("bind unix socket");
+        let sock_res = super::resolve_report_destination(&sock_path, "--json-output", &root)
+            .expect("unix socket resolves as SpecialAppend");
+        let sock_stream = sock_res.stream().expect("expected Direct stream");
+        let sock_err =
+            super::write_direct_report(sock_res.path(), sock_stream, "--json-output", "{}\n")
+                .expect_err("opening a unix socket for append must fail with ENXIO");
+        let sock_msg = format!("{sock_err:#}");
+        assert!(
+            sock_msg.contains("failed to open") && !sock_msg.contains("was replaced concurrently"),
+            "unreplaced unix socket must surface OS ENXIO, not replacement: {sock_msg}"
+        );
+
+        // 3. Explicit `DirectStream::Stdout` / `Stderr` cross-stream collision detection uses
+        // captured stdio metadata directly rather than pathname `stat` (preventing virtual devfs
+        // `st_dev` mismatches on macOS/FreeBSD from hiding a shared regular file).
+        let shared_log = root.join("shared.log");
+        std::fs::write(&shared_log, "prior\n").unwrap();
+        let shared_meta = std::fs::metadata(&shared_log).unwrap();
+        let virtual_stdout = super::ResolvedDestination::Direct {
+            path: root.join("nonexistent-devfs-stdout"),
+            stream: super::DirectStream::Stdout,
+        };
+        let virtual_stderr = super::ResolvedDestination::Direct {
+            path: root.join("nonexistent-devfs-stderr"),
+            stream: super::DirectStream::Stderr,
+        };
+        let err_out = super::check_distinct_from_stdio_with(
+            Path::new("/dev/stdout"),
+            "--markdown-output",
+            &virtual_stdout,
+            Some(&shared_meta),
+            Some(&shared_meta),
+        )
+        .expect_err("/dev/stdout must detect shared stdout/stderr regular file without path stat");
+        assert!(
+            err_out
+                .to_string()
+                .contains("same regular file as both stdout and stderr"),
+            "{err_out:#}"
+        );
+        let err_err = super::check_distinct_from_stdio_with(
+            Path::new("/dev/stderr"),
+            "--json-output",
+            &virtual_stderr,
+            Some(&shared_meta),
+            Some(&shared_meta),
+        )
+        .expect_err("/dev/stderr must detect shared stdout/stderr regular file without path stat");
+        assert!(
+            err_err
+                .to_string()
+                .contains("same regular file as both stdout and stderr"),
+            "{err_err:#}"
         );
 
         let _ = std::fs::remove_dir_all(root);
