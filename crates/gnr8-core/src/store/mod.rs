@@ -332,8 +332,8 @@ impl Store {
     }
 
     /// Private directory under this store for compiled sidecar helper binaries (e.g. `goextract`),
-    /// returning `None` if `helper` or `key` is invalid or if any path segment traverses a symlink
-    /// or cannot be opened/created safely.
+    /// returning `None` if `helper` or `key` is invalid or if any path segment traverses a symlink,
+    /// has untrusted ownership/permissions, or cannot be opened/created safely.
     #[must_use]
     pub(crate) fn open_helper_dir(&self, helper: &str, key: &str) -> Option<(PathBuf, Dir)> {
         if !is_valid_helper_name(helper) {
@@ -341,8 +341,17 @@ impl Store {
         }
         let shard_str = shard(key)?;
         let root_dir = self.ensure_root_dir().ok()?;
-        let dir = create_dir_nofollow_path(&root_dir, &["helpers", helper, &shard_str, key], true)
-            .ok()?;
+        // The store root itself may be pre-created by the user under a normal umask (e.g. 0775 on
+        // UPG hosts), so reject foreign ownership and world-writability on the root, then enforce
+        // strict owner-only non-group/world-writable trust (`mode & 0o022 == 0`) on every segment
+        // gnr8 owns beneath it.
+        verify_dir_trust(&root_dir, false).ok()?;
+        let dir = create_trusted_dir_nofollow_path(
+            &root_dir,
+            &["helpers", helper, &shard_str, key],
+            true,
+        )
+        .ok()?;
         Some((
             self.root
                 .join("helpers")
@@ -501,14 +510,56 @@ fn create_dir_nofollow_path(root: &Dir, segments: &[&str], private: bool) -> std
     Ok(current)
 }
 
+#[cfg(unix)]
+pub(crate) fn current_euid() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// Verify that an opened directory handle is owned by the current user and not writable by
+/// untrusted users. When `strict_group` is true, both group-write and world-write bits (`0o022`)
+/// are forbidden; otherwise world-write (`0o002`) is forbidden.
+#[cfg(unix)]
+fn verify_dir_trust(dir: &Dir, strict_group: bool) -> std::io::Result<()> {
+    let stat = rustix::fs::fstat(dir).map_err(std::io::Error::from)?;
+    let forbidden_bits = if strict_group { 0o022 } else { 0o002 };
+    if stat.st_uid != current_euid() || (stat.st_mode & forbidden_bits) != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "directory is not owned exclusively by the current user with safe permissions",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn verify_dir_trust(_dir: &Dir, _strict_group: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn create_trusted_dir_nofollow_path(
+    root: &Dir,
+    segments: &[&str],
+    private: bool,
+) -> std::io::Result<Dir> {
+    let mut current = root.try_clone()?;
+    for segment in segments {
+        current = create_single_dir_nofollow(&current, std::ffi::OsStr::new(segment), private)?;
+        verify_dir_trust(&current, true)?;
+    }
+    Ok(current)
+}
+
 /// Open or create `base/<segments...>` privately (`0700` on Unix) without following symlinks on
-/// `base`'s leaf or any child segment.
+/// `base`'s leaf or any child segment, verifying owner UID and non-group/world-writable mode on
+/// `base` and every child segment so executables are never cached in untrusted storage.
 pub(crate) fn open_private_dir_under(
     base: &Path,
     segments: &[&str],
 ) -> std::io::Result<(PathBuf, Dir)> {
     let base_dir = ensure_leaf_dir_nofollow(base, true)?;
-    let leaf_dir = create_dir_nofollow_path(&base_dir, segments, true)?;
+    verify_dir_trust(&base_dir, true)?;
+    let leaf_dir = create_trusted_dir_nofollow_path(&base_dir, segments, true)?;
     let mut path = base.to_path_buf();
     for segment in segments {
         path.push(segment);
@@ -672,7 +723,7 @@ pub(crate) fn write_atomically_in_path(
 
 /// Create a unique temporary file beside `name` inside `dir` using `create_new(true)` and
 /// `FollowSymlinks::No`.
-fn create_unique_temporary_in_dir(
+pub(crate) fn create_unique_temporary_in_dir(
     dir: &Dir,
     name: &str,
 ) -> std::io::Result<(String, std::fs::File)> {
@@ -1485,6 +1536,31 @@ mod tests {
             std::os::unix::fs::symlink(store.root(), &linked_root).unwrap();
             let linked_store = Store::at(linked_root);
             assert!(linked_store.open_helper_dir("goextract", &key).is_none());
+
+            // World-writable store root or world/group-writable temp base is rejected.
+            let ww_store_root = root.join("ww-store");
+            std::fs::create_dir_all(&ww_store_root).unwrap();
+            std::fs::set_permissions(&ww_store_root, std::fs::Permissions::from_mode(0o777))
+                .unwrap();
+            let ww_store = Store::at(ww_store_root.clone());
+            assert!(
+                ww_store.open_helper_dir("goextract", &key).is_none(),
+                "0777 store root must be rejected for helper storage"
+            );
+
+            let ww_temp_base = root.join("ww-temp-base");
+            std::fs::create_dir_all(&ww_temp_base).unwrap();
+            for bad_mode in [0o770, 0o777] {
+                std::fs::set_permissions(&ww_temp_base, std::fs::Permissions::from_mode(bad_mode))
+                    .unwrap();
+                assert!(
+                    super::open_private_dir_under(&ww_temp_base, &[&key]).is_err(),
+                    "mode {bad_mode:04o} temporary cache base must be rejected"
+                );
+            }
+            let _ =
+                std::fs::set_permissions(&ww_store_root, std::fs::Permissions::from_mode(0o700));
+            let _ = std::fs::set_permissions(&ww_temp_base, std::fs::Permissions::from_mode(0o700));
         }
 
         let _ = std::fs::remove_dir_all(root);

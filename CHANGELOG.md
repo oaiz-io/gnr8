@@ -25,13 +25,17 @@ must move the minor version.
 ### Changed
 
 - **Persisted integrity-checked `goextract` helper binaries and normalized `GOFLAGS` cache identity.**
-  `goextract` helper binaries are persisted under `helpers/goextract/` in `GNR8_CACHE_STORE`
-  (serialized with a per-key build lock and verified against a sidecar `goextract.meta.json` length
-  and BLAKE3 digest via no-follow opens, falling back to `$TMPDIR/gnr8-goextract` when sharing is
-  off or the store is unavailable). Go toolchain probing uses `go env -json` to preserve exact
-  whitespace, tracks `GOEXPERIMENT`, strips only validated `-p=N`/`--p=N` parallelism flags from
-  target cache identity, isolates the helper build from `GOWORK`/`GOENV`/`GOFLAGS`/`GOEXPERIMENT`
-  while forwarding download/cache settings, and invokes `goextract` with `--compact`.
+  `goextract` helper binaries are persisted under `helpers/goextract/` in `GNR8_CACHE_STORE` under
+  content-addressed filenames (`goextract-<hash>`), serialized with a per-key build lock and
+  verified against a sidecar `goextract.meta.json` length, BLAKE3 digest, and owner-only
+  permissions via no-follow opens, falling back to a private per-user `$TMPDIR/gnr8-goextract-<uid>`
+  directory when sharing is off or the store is unavailable. Go toolchain probing uses `go env -json`
+  (with credential-redacted error summaries), tracks `GOEXPERIMENT` and Go architecture feature
+  build-tag settings (`GOAMD64`, `GOARM64`, etc.), strips only validated `-p=N`/`--p=N` parallelism
+  flags from target cache identity, compiles `goextract` as an isolated pure-Go host binary
+  (`CGO_ENABLED=0`, `GOOS=GOHOSTOS`, `GOARCH=GOHOSTARCH`, `-buildvcs=false`, `-trimpath`,
+  `GOWORK=off`, `GOENV=off`, empty `GOFLAGS`/`GOEXPERIMENT`) while forwarding download/VCS/cache
+  settings (`GOPROXY`, `GOVCS`, `GOMODCACHE`, etc.), and invokes `goextract` with `--compact`.
 - **Single-pass Action change reporting and CI/test cache reuse.** `scripts/run-action-changes.sh`
   renders JSON and Markdown in one `gnr8 changes --json --markdown-output` invocation when supported
   by the installed CLI; CI workflows add explicit `go.sum` cache-dependency paths and release

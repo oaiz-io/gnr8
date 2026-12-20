@@ -188,7 +188,7 @@ What is shared, and nothing else:
 | Entry | Key | Why it is portable |
 |---|---|---|
 | the built `.gnr8/` worker binary | the build fingerprint above | the fingerprint covers every build input and no path |
-| compiled sidecar helper binary (`helpers/`) | helper source content hash plus isolated Go toolchain identity (`GOVERSION`, `GOOS`, `GOARCH`, `CGO_ENABLED`, `GOTOOLCHAIN`) | the helper is compiled in isolation (`GOWORK=off`, `GOENV=off`, empty `GOFLAGS`/`GOEXPERIMENT`) and verified against its sidecar `goextract.meta.json` length and BLAKE3 digest before execution |
+| compiled sidecar helper binary (`helpers/`) | helper source content hash plus isolated pure-Go host toolchain identity (`GOVERSION`, `GOHOSTOS`, `GOHOSTARCH`, `GOTOOLCHAIN`) | the helper is compiled in isolation (`CGO_ENABLED=0`, `GOWORK=off`, `GOENV=off`, `-buildvcs=false`, `-trimpath`, empty `GOFLAGS`/`GOEXPERIMENT`/arch-feature vars), stored under its content-addressed filename (`goextract-<hash>`), and verified against its sidecar `goextract.meta.json` length, BLAKE3 digest, and owner-only permissions before execution |
 | a Go source analysis | the source cache key above | the key covers the module's build inputs, the extractor binary, the toolchain and the gnr8 version; the stored graph holds only project-relative paths |
 | one `gofmt` call's answers | the resolved `gofmt`'s content hash and the SET of source digests it was asked about | `gofmt` is a pure function of (binary, input bytes) and the key names both; the record is sealed with a BLAKE3 integrity digest and is a sorted map of exactly those digests, so it reproduces its own key — both are checked before it is trusted |
 | built-in target emission (`emission/`) | host binary content hash, built-in target declarations in plan order, `gofmt` content hash (when Go is emitted), and the projected graph | every keyed built-in target is a pure function of the projected graph and its own declaration (`StaticFiles` opts out); each record is sealed with a BLAKE3 integrity digest, bounded in size (256 MiB per entry), and pruned under bounded retention (16 entries / 512 MiB total) |
@@ -226,10 +226,12 @@ BLAKE3 integrity digest and capped by bounded entry size and namespace retention
 can reuse identical built-in outputs without unbounded disk growth. A store hit populates the local
 `.gnr8/cache/emission.memo`; any corrupt store entry is discarded and recomputed.
 
-The compiled `goextract` sidecar is persisted under `helpers/goextract/` inside the store (verified
-against its sidecar `goextract.meta.json` length and BLAKE3 digest before execution), falling back
-to `$TMPDIR/gnr8-goextract` when sharing is off or the store is unavailable. The cargo and Go build
-caches remain machine-global and untouched.
+The compiled `goextract` sidecar is persisted under `helpers/goextract/` inside the store (under its
+content-addressed filename `goextract-<hash>`, verified against its sidecar `goextract.meta.json`
+length and BLAKE3 digest before execution), falling back to a private per-user directory under
+`$TMPDIR` (`$TMPDIR/gnr8-goextract-<uid>` on Unix, `$TMPDIR/gnr8-goextract` on Windows) when
+sharing is off or the store is unavailable. The cargo and Go build caches remain machine-global and
+untouched.
 
 A store hit is an entry proving it answers the same key, so it is equal to recomputing by the same
 determinism rule that makes gnr8's output byte-identical for identical input: a differing gnr8
