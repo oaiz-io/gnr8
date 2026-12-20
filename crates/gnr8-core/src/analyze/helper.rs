@@ -877,6 +877,55 @@ fn cgo_env_declines_source_cache(
     cgo_costly_flags_decline_source_cache(env_map)
 }
 
+/// Lexically clean a path matching Go's `filepath.Clean` component semantics (`a/b/..` -> `a`,
+/// dropping `.`, clamping `..` at an absolute root, and preserving raw non-UTF-8 `OsStr` bytes).
+pub(crate) fn lexical_clean_path(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut has_root = false;
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix = Some(p.as_os_str().to_os_string());
+            }
+            Component::RootDir => {
+                has_root = true;
+                stack.clear();
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Some(last) = stack.last() {
+                    if last != std::ffi::OsStr::new("..") {
+                        stack.pop();
+                        continue;
+                    }
+                }
+                if !has_root {
+                    stack.push(std::ffi::OsString::from(".."));
+                }
+            }
+            Component::Normal(part) => {
+                stack.push(part.to_os_string());
+            }
+        }
+    }
+    let mut out = PathBuf::new();
+    if let Some(p) = prefix {
+        out.push(p);
+    }
+    if has_root {
+        out.push(Component::RootDir.as_os_str());
+    }
+    for part in stack {
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
 #[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum PathLookup {
@@ -888,14 +937,29 @@ enum PathLookup {
 #[cfg(unix)]
 fn find_executable_on_path(name: &str, path_env: &std::ffi::OsStr) -> PathLookup {
     use std::os::unix::fs::PermissionsExt;
+    if path_env.is_empty() {
+        return PathLookup::Missing;
+    }
+    let is_exec_file = |candidate: &std::path::Path| {
+        std::fs::metadata(candidate)
+            .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    };
     for dir in std::env::split_paths(path_env) {
         if dir.as_os_str().is_empty() || !dir.is_absolute() {
             return PathLookup::RelativeEntryPrecedes;
         }
-        let candidate = dir.join(name);
-        if let Ok(meta) = std::fs::metadata(&candidate) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                return PathLookup::Found(candidate);
+        // Match Go's `exec.LookPath` (`filepath.Join(dir, name)`), which lexically cleans `..`
+        // components (`missing/..` or `symlink/..`), and also check the uncleaned physical path
+        // when they differ so neither resolution can slip past verification.
+        let cleaned = lexical_clean_path(&dir);
+        let cleaned_candidate = cleaned.join(name);
+        if is_exec_file(&cleaned_candidate) {
+            return PathLookup::Found(cleaned_candidate);
+        }
+        if cleaned != dir {
+            let physical_candidate = dir.join(name);
+            if is_exec_file(&physical_candidate) {
+                return PathLookup::Found(physical_candidate);
             }
         }
     }
@@ -5602,6 +5666,65 @@ mod tests {
                         .any(|line| line == format!("GOFLAGS={flags:?}")),
                     "toolchain identity must retain GOFLAGS={flags:?}: {}",
                     tc.identity
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        #[cfg(unix)]
+        fn lexical_clean_path_and_uncleaned_path_lookup_detect_wrappers() {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+
+            assert_eq!(
+                super::super::lexical_clean_path(std::path::Path::new("/tmp/a/missing/..")),
+                std::path::PathBuf::from("/tmp/a")
+            );
+            assert_eq!(
+                super::super::lexical_clean_path(std::path::Path::new("/../../../usr//bin/./")),
+                std::path::PathBuf::from("/usr/bin")
+            );
+
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-clean-path-cc-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            let cc_bin = root.join("cc-bin");
+            let target = root.join("other/nested");
+            std::fs::create_dir_all(&cc_bin).expect("mkdir cc-bin");
+            std::fs::create_dir_all(&target).expect("mkdir target");
+            let root = std::fs::canonicalize(&root).expect("canonicalize root");
+            let cc_bin = root.join("cc-bin");
+            let link_dir = cc_bin.join("link");
+            symlink(root.join("other/nested"), &link_dir).expect("symlink link");
+
+            let target_os = if cfg!(target_os = "macos") {
+                "darwin"
+            } else if cfg!(target_os = "freebsd") {
+                "freebsd"
+            } else {
+                "linux"
+            };
+            let cc_name = super::super::go_default_cc(target_os);
+            let wrapper = cc_bin.join(cc_name);
+            std::fs::write(&wrapper, "#!/bin/sh\nexec /usr/bin/true \"$@\"\n")
+                .expect("write wrapper");
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod wrapper");
+
+            let sys_path = std::env::var_os("PATH").unwrap_or_default();
+            for entry in [cc_bin.join("missing/.."), link_dir.join("..")] {
+                let joined = std::env::join_paths(
+                    std::iter::once(entry).chain(std::env::split_paths(&sys_path)),
+                )
+                .expect("join PATH");
+                assert!(
+                    super::super::cgo_tools_on_path_decline_cache(target_os, Some(&joined)),
+                    "uncleaned PATH entry reaching {cc_name} wrapper must decline caching"
                 );
             }
 

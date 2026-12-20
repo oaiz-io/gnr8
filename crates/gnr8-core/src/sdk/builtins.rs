@@ -2212,6 +2212,20 @@ fn relative_pattern_dir_presence_digest(
 }
 
 /// Whether `go/packages` would consult an external `GOPACKAGESDRIVER` binary instead of `go list`.
+fn dir_has_gopackagesdriver(dir: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        dir.join("gopackagesdriver").is_file()
+            || [".exe", ".bat", ".cmd", ".com"]
+                .iter()
+                .any(|ext| dir.join(format!("gopackagesdriver{ext}")).is_file())
+    }
+    #[cfg(not(windows))]
+    {
+        dir.join("gopackagesdriver").is_file()
+    }
+}
+
 fn go_packages_driver_active_from(
     env_val: Option<&std::ffi::OsStr>,
     path_env: Option<&std::ffi::OsStr>,
@@ -2220,22 +2234,22 @@ fn go_packages_driver_active_from(
         Some(v) if v == std::ffi::OsStr::new("off") => false,
         Some(v) if !v.is_empty() => true,
         _ => path_env.is_some_and(|paths| {
+            if paths.is_empty() {
+                return false;
+            }
             std::env::split_paths(paths).any(|dir| {
                 if dir.as_os_str().is_empty() {
-                    return false;
+                    return dir_has_gopackagesdriver(Path::new("."));
                 }
-                if dir.join("gopackagesdriver").is_file() {
+                if !dir.is_absolute() {
                     return true;
                 }
-                #[cfg(windows)]
-                {
-                    for ext in [".exe", ".bat", ".cmd", ".com"] {
-                        if dir.join(format!("gopackagesdriver{ext}")).is_file() {
-                            return true;
-                        }
-                    }
-                }
-                false
+                // Match Go's `exec.LookPath` (`filepath.Join`), which lexically cleans `..`
+                // segments (such as `missing/..` or `symlink/..`), and also check the uncleaned
+                // physical path when they differ.
+                let cleaned = crate::analyze::helper::lexical_clean_path(&dir);
+                dir_has_gopackagesdriver(&cleaned)
+                    || (cleaned != dir && dir_has_gopackagesdriver(&dir))
             })
         }),
     }
@@ -16943,6 +16957,156 @@ func (s Server) create(c *gin.Context) {
                 with_driver.schemas.len(),
                 0,
                 "non-UTF-8 GOPACKAGESDRIVER must bypass warm cache and invoke driver"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_gopackagesdriver_via_uncleaned_path_declines_stale_cache() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-uncleaned-driver-path-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        for sub in ["app", "drivers", "other/nested"] {
+            std::fs::create_dir_all(root.join(sub)).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let (app, drivers) = (root.join("app"), root.join("drivers"));
+        let link = drivers.join("link");
+        symlink(root.join("other/nested"), &link).expect("symlink");
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("write go.mod");
+        std::fs::write(
+            app.join("app.go"),
+            "package app\n\ntype CacheDTO struct { ID string `json:\"id\"` }\n",
+        )
+        .expect("write app.go");
+
+        let driver = drivers.join("gopackagesdriver");
+        std::fs::write(
+            &driver,
+            "#!/bin/sh\ncat >/dev/null\necho '{\"Roots\":[],\"Packages\":[]}'\n",
+        )
+        .expect("write gopackagesdriver");
+        std::fs::set_permissions(&driver, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod driver");
+
+        let src = GoGin::new().inputs(["."]);
+        let cx = Cx::new(app);
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOPACKAGESDRIVER".to_string(), std::ffi::OsString::new()),
+            ]);
+            let warm = src.load(&cx, None).expect("warm baseline load");
+            assert!(warm.schemas.iter().any(|s| s.name == "CacheDTO"));
+            assert_eq!(go_gin_cache_entries(&cx).len(), 1);
+        }
+
+        for entry in [drivers.join("missing/.."), link.join("..")] {
+            let driver_path = std::env::join_paths(
+                std::iter::once(entry).chain(std::env::split_paths(&sys_path)),
+            )
+            .expect("join PATH");
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), driver_path),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOPACKAGESDRIVER".to_string(), std::ffi::OsString::new()),
+            ]);
+            let warm_with_driver = src.load(&cx, None).expect("warm load with driver on PATH");
+            assert_eq!(
+                warm_with_driver.schemas.len(),
+                0,
+                "uncleaned PATH reaching gopackagesdriver must bypass warm cache"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_path_compiler_wrapper_via_uncleaned_path_declines_stale_cache() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let Some((cc_name, real_cc)) = crate::analyze::helper::test_default_cc_for_host() else {
+            return;
+        };
+        let real_cc = std::fs::canonicalize(&real_cc).expect("canonicalize system cc");
+        let (root, core, config_h) =
+            make_stdlib_cgo_unused_replace_fixture("gnr8-go-uncleaned-cc-path");
+        std::fs::create_dir_all(root.join("other/nested")).expect("mkdir other");
+        let bin = root.join("bin");
+        let link = bin.join("link");
+        symlink(root.join("other/nested"), &link).expect("symlink");
+
+        let src = GoGin::new().inputs(["."]).packages([".", "runtime/cgo"]);
+        let cx = Cx::new(core);
+
+        // 1. Pre-warm the project-local cache under clean system PATH.
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("GOCACHE".to_string(), root.join("gc-base").into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let warm = src.load(&cx, None).expect("warm baseline load");
+            assert!(!warm
+                .diagnostics
+                .iter()
+                .any(|d| d.code.starts_with("source.load.")));
+            assert_eq!(go_gin_cache_entries(&cx).len(), 1);
+        }
+
+        // 2. Install failing compiler wrapper and reach it via `missing/..` and `link/..`.
+        std::fs::write(&config_h, "#error CONFIG_CHANGED\n").expect("write failing header");
+        let wrapper = bin.join(cc_name);
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexec '{}' -include '{}' \"$@\"\n",
+                real_cc.display(),
+                config_h.display()
+            ),
+        )
+        .expect("write wrapper");
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod wrapper");
+
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        for (entry, gocache) in [(bin.join("missing/.."), "gc-1"), (link.join(".."), "gc-2")] {
+            let wrapped_path = std::env::join_paths(
+                std::iter::once(entry).chain(std::env::split_paths(&sys_path)),
+            )
+            .expect("join PATH");
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), wrapped_path),
+                ("GOCACHE".to_string(), root.join(gocache).into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ]);
+            let loaded = src
+                .load(&cx, None)
+                .expect("load with uncleaned PATH wrapper");
+            assert!(
+                loaded
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "source.load.failed"),
+                "uncleaned PATH reaching {cc_name} wrapper must bypass warm cache and observe #error"
             );
         }
 
