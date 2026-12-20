@@ -16360,4 +16360,157 @@ func (s Server) create(c *gin.Context) {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_path_compiler_wrapper_declines_stale_cache_for_stdlib_cgo() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let Some((cc_name, real_cc)) = crate::analyze::helper::test_default_cc_for_host() else {
+            return;
+        };
+        let real_cc = std::fs::canonicalize(&real_cc).expect("canonicalize system cc");
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-path-cc-wrapper-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        for sub in ["core", "unused", "bin", "gc-1", "gc-2", "gc-3"] {
+            std::fs::create_dir_all(root.join(sub)).expect("mkdir test dir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let (core, unused, bin) = (root.join("core"), root.join("unused"), root.join("bin"));
+        let config_h = unused.join("config.h");
+
+        std::fs::write(
+            core.join("go.mod"),
+            "module example.org/app\n\ngo 1.22\n\nreplace example.org/unused => ../unused\n",
+        )
+        .expect("write core go.mod");
+        std::fs::write(
+            core.join("api.go"),
+            "package app\n\nimport _ \"net/http\"\n\ntype PingDTO struct{ OK bool `json:\"ok\"` }\n",
+        )
+        .expect("write api.go");
+        std::fs::write(
+            unused.join("go.mod"),
+            "module example.org/unused\n\ngo 1.22\n",
+        )
+        .expect("write unused go.mod");
+        std::fs::write(&config_h, "#define CONFIG_OK 1\n").expect("write valid config.h");
+
+        let wrapper = bin.join(cc_name);
+        let script = format!(
+            "#!/bin/sh\nexec '{}' -include '{}' \"$@\"\n",
+            real_cc.display(),
+            config_h.display()
+        );
+        std::fs::write(&wrapper, script).expect("write cc wrapper");
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod cc wrapper");
+
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        let wrapper_path =
+            std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&sys_path)))
+                .expect("join wrapper PATH");
+        let store = crate::store::Store::at(root.join("store"));
+        let src = GoGin::new().inputs(["."]);
+        let cx = Cx::new(core.clone());
+
+        let run_load = |gocache: &str, target_cx: &Cx, st: Option<&crate::store::Store>| {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), wrapper_path.clone()),
+                ("GOCACHE".to_string(), root.join(gocache).into_os_string()),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("1")),
+            ]);
+            src.load(target_cx, st).expect("load under cc wrapper")
+        };
+
+        let warm = run_load("gc-1", &cx, Some(&store));
+        assert!(
+            !warm
+                .diagnostics
+                .iter()
+                .any(|d| d.code.starts_with("source.load.")),
+            "valid header must load cleanly: {:?}",
+            warm.diagnostics
+        );
+        assert_eq!(
+            go_gin_cache_entries(&cx).len(),
+            0,
+            "PATH compiler wrapper must decline caching"
+        );
+
+        std::fs::write(&config_h, "#error CONFIG_CHANGED\n").expect("mutate config.h");
+        let has_load_err = |g: &crate::graph::ApiGraph| {
+            g.diagnostics.iter().any(|d| d.code == "source.load.failed")
+        };
+        let after_failed = has_load_err(&run_load("gc-2", &cx, Some(&store)));
+        let fresh_failed = has_load_err(&run_load("gc-3", &Cx::new(core), None));
+        assert!(
+            fresh_failed,
+            "fresh load must observe #error CONFIG_CHANGED"
+        );
+        assert_eq!(after_failed, fresh_failed);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_cgo_disabled_ignores_malformed_cgo_cflags() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let _env = crate::analyze::helper::test_override_go_env(vec![
+            ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+            (
+                "CGO_CFLAGS".to_string(),
+                std::ffi::OsString::from("'-include"),
+            ),
+        ]);
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-cgo0-malformed-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        std::fs::create_dir_all(root.join("app")).expect("mkdir app");
+        let root = std::fs::canonicalize(&root).expect("canonicalize root");
+        let mod_dir = root.join("app");
+        let store_dir = root.join("store");
+        std::fs::write(
+            mod_dir.join("go.mod"),
+            "module example.org/app\n\ngo 1.22\n",
+        )
+        .expect("write go.mod");
+        std::fs::write(
+            mod_dir.join("api.go"),
+            "package app\n\ntype HealthDTO struct{ OK bool `json:\"ok\"` }\n",
+        )
+        .expect("write api.go");
+
+        let store = crate::store::Store::at(&store_dir);
+        let src = GoGin::new().inputs(["."]);
+        let cx = Cx::new(mod_dir);
+        let first = src
+            .load(&cx, Some(&store))
+            .expect("CGO_ENABLED=0 must ignore malformed CGO_CFLAGS");
+        assert!(
+            first.schemas.iter().any(|s| s.name == "HealthDTO"),
+            "expected HealthDTO schema"
+        );
+        assert_eq!(
+            go_gin_cache_entries(&cx).len(),
+            1,
+            "CGO_ENABLED=0 with malformed CGO_CFLAGS must remain cacheable"
+        );
+        let second = src
+            .load(&cx, Some(&store))
+            .expect("cached load under CGO_ENABLED=0 + malformed CGO_CFLAGS");
+        assert_eq!(first, second);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
