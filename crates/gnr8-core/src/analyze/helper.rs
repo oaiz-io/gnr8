@@ -142,6 +142,12 @@ impl ExtractorIdentity {
         &self.toolchain.gowork
     }
 
+    /// The analyzed module's effective `go env GOMOD` reading when probed from a real Go toolchain
+    /// (`None` for synthetic unit-test identities without a toolchain).
+    pub(crate) fn gomod(&self) -> Option<&str> {
+        self.toolchain.gomod.as_deref()
+    }
+
     /// Whether the analyzed module's effective `GOFLAGS` configures an external input/remapping
     /// flag (`-overlay`, `-modfile`, `-toolexec`, `-C`) or malformed quoting whose surface cannot
     /// be bounded by the module tree.
@@ -150,8 +156,9 @@ impl ExtractorIdentity {
     }
 
     /// Whether the analyzed module's effective cgo / C-compiler environment (from env or `GOENV`)
-    /// configures non-default flags (such as `CGO_CFLAGS=-include ...`, `CGO_CPPFLAGS`,
-    /// `PKG_CONFIG`, or `CPATH`/`C_INCLUDE_PATH`) while `CGO_ENABLED != "0"`.
+    /// configures non-default flags or compiler commands (such as `CGO_CFLAGS=-include ...`,
+    /// `CC="gcc -include ..."`, `CGO_CPPFLAGS`, `PKG_CONFIG`, or `CPATH`/`C_INCLUDE_PATH`) while
+    /// `CGO_ENABLED != "0"`.
     pub(crate) fn has_uncacheable_cgo_env(&self) -> bool {
         self.toolchain.has_uncacheable_cgo_env
     }
@@ -168,6 +175,7 @@ impl ExtractorIdentity {
             && after.goroot == self.toolchain.goroot
             && after.gomodcache == self.toolchain.gomodcache
             && after.gowork == self.toolchain.gowork
+            && after.gomod == self.toolchain.gomod
             && !after.has_uncacheable_goflags
             && !after.has_uncacheable_cgo_env
     }
@@ -189,6 +197,25 @@ impl ExtractorIdentity {
         gowork: &str,
         has_uncacheable_goflags: bool,
     ) -> Self {
+        Self::for_test_with_guards(
+            binary_hash,
+            module_toolchain,
+            gowork,
+            has_uncacheable_goflags,
+            false,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_guards(
+        binary_hash: &str,
+        module_toolchain: &str,
+        gowork: &str,
+        has_uncacheable_goflags: bool,
+        has_uncacheable_cgo_env: bool,
+        gomod: Option<&str>,
+    ) -> Self {
         Self {
             toolchain: GoToolchain {
                 version: module_toolchain
@@ -206,8 +233,9 @@ impl ExtractorIdentity {
                 goroot: String::new(),
                 gomodcache: String::new(),
                 gowork: gowork.to_string(),
+                gomod: gomod.map(str::to_string),
                 has_uncacheable_goflags,
-                has_uncacheable_cgo_env: false,
+                has_uncacheable_cgo_env,
                 goenv: String::new(),
                 goenv_snapshot: GoEnvSnapshot::Off,
             },
@@ -463,6 +491,7 @@ pub(crate) fn run_goextract_with_identity(
         route_patterns,
         schema_patterns,
     );
+    apply_test_go_env_isolation(&mut cmd);
     goenv_pin.apply(&mut cmd);
     let mut parsed = match run_goextract_command(cmd) {
         Ok(parsed) => parsed,
@@ -490,6 +519,7 @@ pub(crate) fn run_goextract_with_identity(
                 route_patterns,
                 schema_patterns,
             );
+            apply_test_go_env_isolation(&mut retry_cmd);
             goenv_pin.apply(&mut retry_cmd);
             run_goextract_command(retry_cmd)?
         }
@@ -621,6 +651,10 @@ struct GoToolchain {
     /// governs the target; otherwise a workspace path, including one configured via `go env -w`).
     /// Excluded from cache identity keys.
     gowork: String,
+    /// The target toolchain's effective `GOMOD` path (e.g. `<scope>/go.mod`, or `/dev/null` / `""`
+    /// when Go ignores `go.mod` at a system temp root or in GOPATH mode). Excluded from cache
+    /// identity keys; verified against the discovered module root before accepting a cache key.
+    gomod: Option<String>,
     /// Whether the target's effective `GOFLAGS` (from env or `go env -w`) configures external
     /// remapping/override flags (`-overlay`, `-modfile`, `-toolexec`, `-C`) or malformed quoting.
     /// Excluded from cache identity keys (active flags decline Go source caching).
@@ -695,10 +729,15 @@ const GO_HELPER_DOWNLOAD_ENV_SETTINGS: [&str; 13] = [
     "GOAUTH",
 ];
 
-/// Effective cgo/pkg-config settings inspected via `go env -json` (combining process env and
-/// `GOENV`) when `CGO_ENABLED != "0"`. Non-default values can inject external headers or flags
-/// even into standard-library cgo packages (`net`, `os/user`), so they decline Go source caching.
-const GO_CGO_CACHE_GUARD_SETTINGS: [&str; 16] = [
+/// Effective cgo/compiler/pkg-config settings inspected via `go env -json` (combining process env
+/// and `GOENV`) when `CGO_ENABLED != "0"`. Non-default flags or compiler commands (such as
+/// `CC="gcc -include ..."` or `CGO_CFLAGS=-include ...`) can inject external headers even into
+/// standard-library cgo packages (`net`, `os/user`), so they decline Go source caching.
+const GO_CGO_CACHE_GUARD_SETTINGS: [&str; 20] = [
+    "CC",
+    "CXX",
+    "AR",
+    "GCCGO",
     "CGO_CFLAGS",
     "CGO_CPPFLAGS",
     "CGO_CXXFLAGS",
@@ -728,7 +767,24 @@ const C_COMPILER_INCLUDE_ENV_VARS: [&str; 6] = [
     "GCC_EXEC_PREFIX",
 ];
 
+fn go_default_cc(goos: &str) -> &'static str {
+    if matches!(goos, "darwin" | "ios" | "freebsd" | "openbsd") {
+        "clang"
+    } else {
+        "gcc"
+    }
+}
+
+fn go_default_cxx(goos: &str) -> &'static str {
+    if matches!(goos, "darwin" | "ios" | "freebsd" | "openbsd") {
+        "clang++"
+    } else {
+        "g++"
+    }
+}
+
 fn cgo_env_declines_source_cache(
+    goos: &str,
     cgo_enabled: &str,
     env_map: &serde_json::Map<String, serde_json::Value>,
 ) -> bool {
@@ -741,6 +797,22 @@ fn cgo_env_declines_source_cache(
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default()
     };
+    let cc = get("CC");
+    if !cc.is_empty() && cc != go_default_cc(goos) {
+        return true;
+    }
+    let cxx = get("CXX");
+    if !cxx.is_empty() && cxx != go_default_cxx(goos) {
+        return true;
+    }
+    let ar = get("AR");
+    if !ar.is_empty() && ar != "ar" {
+        return true;
+    }
+    let gccgo = get("GCCGO");
+    if !gccgo.is_empty() && gccgo != "gccgo" {
+        return true;
+    }
     for name in ["CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_FFLAGS", "CGO_LDFLAGS"] {
         let val = get(name);
         if !val.is_empty() && val != "-O2 -g" {
@@ -768,8 +840,59 @@ fn cgo_env_declines_source_cache(
     !pkg_config.is_empty() && pkg_config != "pkg-config"
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ISOLATE_CGO_ENV_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestGoEnvIsolationGuard;
+
+#[cfg(test)]
+impl Drop for TestGoEnvIsolationGuard {
+    fn drop(&mut self) {
+        TEST_ISOLATE_CGO_ENV_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Isolate child `go env` / `goextract` subprocesses spawned on the current test thread from
+/// ambient cgo / C-compiler / `GOENV` settings without mutating process-wide environment state.
+#[cfg(test)]
+pub(crate) fn test_isolate_ambient_cgo_env() -> TestGoEnvIsolationGuard {
+    TEST_ISOLATE_CGO_ENV_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    TestGoEnvIsolationGuard
+}
+
+#[cfg(test)]
+fn test_go_env_isolation_active() -> bool {
+    TEST_ISOLATE_CGO_ENV_DEPTH.with(|depth| depth.get() > 0)
+}
+
+#[cfg(not(test))]
+const fn test_go_env_isolation_active() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn apply_test_go_env_isolation(cmd: &mut Command) {
+    if !test_go_env_isolation_active() {
+        return;
+    }
+    cmd.env("GOENV", "off");
+    cmd.env_remove("CGO_ENABLED");
+    for var in GO_CGO_CACHE_GUARD_SETTINGS {
+        cmd.env_remove(var);
+    }
+    for var in C_COMPILER_INCLUDE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+#[cfg(not(test))]
+fn apply_test_go_env_isolation(_cmd: &mut Command) {}
+
 fn ambient_c_compiler_env_declines_cache(cgo_enabled: &str) -> bool {
-    if cgo_enabled == "0" {
+    if cgo_enabled == "0" || test_go_env_isolation_active() {
         return false;
     }
     C_COMPILER_INCLUDE_ENV_VARS
@@ -1112,13 +1235,18 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let gomod = env_map
+        .get("GOMOD")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
     let goenv = env_map
         .get("GOENV")
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
     let has_uncacheable_goflags = goflags_declines_source_cache(value("GOFLAGS"));
-    let has_uncacheable_cgo_env = cgo_env_declines_source_cache(value("CGO_ENABLED"), &env_map);
+    let has_uncacheable_cgo_env =
+        cgo_env_declines_source_cache(value("GOOS"), value("CGO_ENABLED"), &env_map);
     Ok(GoToolchain {
         version,
         selection,
@@ -1130,6 +1258,7 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         goroot,
         gomodcache,
         gowork,
+        gomod,
         has_uncacheable_goflags,
         has_uncacheable_cgo_env,
         goenv,
@@ -1163,9 +1292,11 @@ fn go_toolchain_with_pin(
         .args(GO_CGO_CACHE_GUARD_SETTINGS)
         .arg("GOROOT")
         .arg("GOWORK")
+        .arg("GOMOD")
         .arg("GOENV")
         .current_dir(target_dir);
     apply_resolved_tmpdir(&mut cmd);
+    apply_test_go_env_isolation(&mut cmd);
     if let Some(pin) = pin {
         pin.apply(&mut cmd);
     }
@@ -4284,6 +4415,7 @@ mod tests {
 
         #[test]
         fn goenv_pin_isolates_relative_goenv_and_detects_concurrent_edits() {
+            let _iso = super::super::test_isolate_ambient_cgo_env();
             let root = std::env::temp_dir().join(format!(
                 "gnr8-goenv-pin-{}-{}",
                 std::process::id(),
@@ -4457,6 +4589,10 @@ mod tests {
                 "GOPPC64": "power8",
                 "GORISCV64": "rva20u64",
                 "GOWASM": "",
+                "CC": "gcc",
+                "CXX": "g++",
+                "AR": "ar",
+                "GCCGO": "gccgo",
                 "CGO_CFLAGS": "-O2 -g",
                 "CGO_CPPFLAGS": "",
                 "CGO_CXXFLAGS": "-O2 -g",
@@ -4464,29 +4600,49 @@ mod tests {
                 "CGO_LDFLAGS": "-O2 -g",
                 "PKG_CONFIG": "pkg-config"
             }"#;
-            let defaults = go_toolchain_from_env(base_json).expect("default cgo env");
             assert!(
-                !defaults.has_uncacheable_cgo_env,
-                "Go's default CGO_* values must allow source caching"
+                !go_toolchain_from_env(base_json)
+                    .unwrap()
+                    .has_uncacheable_cgo_env
+            );
+            let darwin_default = base_json
+                .replace("\"GOOS\": \"linux\"", "\"GOOS\": \"darwin\"")
+                .replace("\"CC\": \"gcc\"", "\"CC\": \"clang\"")
+                .replace("\"CXX\": \"g++\"", "\"CXX\": \"clang++\"");
+            assert!(
+                !go_toolchain_from_env(&darwin_default)
+                    .unwrap()
+                    .has_uncacheable_cgo_env
             );
 
-            let with_include = base_json.replace("\"-O2 -g\"", "\"-include /tmp/ext/config.h\"");
-            let custom_cflags = go_toolchain_from_env(&with_include).expect("custom cflags");
+            for mutated in [
+                base_json.replace("\"-O2 -g\"", "\"-include /tmp/ext/config.h\""),
+                base_json.replace("\"CC\": \"gcc\"", "\"CC\": \"gcc -include /tmp/h.h\""),
+                base_json.replace("\"CC\": \"gcc\"", "\"CC\": \"/tmp/wrapper-cc\""),
+                base_json.replace("\"CXX\": \"g++\"", "\"CXX\": \"g++ -include /tmp/h.h\""),
+                base_json.replace("\"AR\": \"ar\"", "\"AR\": \"/tmp/custom-ar\""),
+                base_json.replace("\"GCCGO\": \"gccgo\"", "\"GCCGO\": \"/tmp/custom-gccgo\""),
+            ] {
+                assert!(
+                    go_toolchain_from_env(&mutated)
+                        .unwrap()
+                        .has_uncacheable_cgo_env,
+                    "custom compiler/cgo config must decline source caching"
+                );
+            }
+            let cgo_off = base_json
+                .replace("\"CC\": \"gcc\"", "\"CC\": \"gcc -include /tmp/h.h\"")
+                .replace("\"CGO_ENABLED\": \"1\"", "\"CGO_ENABLED\": \"0\"");
             assert!(
-                custom_cflags.has_uncacheable_cgo_env,
-                "custom CGO_CFLAGS=-include must decline source caching"
+                !go_toolchain_from_env(&cgo_off)
+                    .unwrap()
+                    .has_uncacheable_cgo_env
             );
+        }
 
-            let with_cgo_off =
-                with_include.replace("\"CGO_ENABLED\": \"1\"", "\"CGO_ENABLED\": \"0\"");
-            let cgo_off = go_toolchain_from_env(&with_cgo_off).expect("cgo disabled");
-            assert!(
-                !cgo_off.has_uncacheable_cgo_env,
-                "CGO_ENABLED=0 does not invoke cgo even when CGO_CFLAGS is customized"
-            );
-
-            // End-to-end check: `CGO_CFLAGS=-include ...` set inside a `GOENV` file is picked up
-            // by `go_toolchain_with_pin` and marks `has_uncacheable_cgo_env = true`.
+        #[test]
+        fn cgo_env_guard_live_go_env_detects_env_and_goenv_overrides() {
+            let _iso = super::super::test_isolate_ambient_cgo_env();
             let root = std::env::temp_dir().join(format!(
                 "gnr8-cgo-goenv-{}-{}",
                 std::process::id(),
@@ -4502,20 +4658,100 @@ mod tests {
                 "module example.org/cgoguard\n\ngo 1.22\n",
             )
             .expect("write go.mod");
-            let pin_custom =
-                super::super::TempGoEnvPin::from_snapshot(&super::super::GoEnvSnapshot::Bytes(
-                    b"CGO_ENABLED=1\nCGO_CFLAGS=-include /tmp/header.h\n".to_vec(),
-                ));
-            if std::env::var_os("CGO_CFLAGS").is_none() && std::env::var_os("CGO_ENABLED").is_none()
-            {
-                let tc = super::super::go_toolchain_with_pin("go", target_str, Some(&pin_custom))
-                    .expect("probe toolchain with custom GOENV CGO_CFLAGS");
+
+            for goenv_bytes in [
+                b"CGO_ENABLED=1\nCGO_CFLAGS=-include /tmp/header.h\n".as_slice(),
+                b"CGO_ENABLED=1\nCC=gcc -include /tmp/header.h\n".as_slice(),
+            ] {
+                let pin = super::super::TempGoEnvPin::from_snapshot(
+                    &super::super::GoEnvSnapshot::Bytes(goenv_bytes.to_vec()),
+                );
+                let tc = super::super::go_toolchain_with_pin("go", target_str, Some(&pin))
+                    .expect("probe toolchain with custom GOENV");
                 assert!(
                     tc.has_uncacheable_cgo_env,
-                    "GOENV-supplied CGO_CFLAGS=-include must set has_uncacheable_cgo_env"
+                    "GOENV custom cgo/CC must decline caching"
                 );
             }
-            drop(pin_custom);
+
+            let mut env_cc_cmd = std::process::Command::new("go");
+            env_cc_cmd
+                .arg("env")
+                .arg("-json")
+                .args(super::super::GO_ENV_SETTINGS)
+                .args(super::super::GO_CGO_CACHE_GUARD_SETTINGS)
+                .args(["GOROOT", "GOWORK", "GOMOD", "GOENV"])
+                .env("GOENV", "off")
+                .env("CGO_ENABLED", "1")
+                .env("CC", "gcc -include /tmp/header.h")
+                .current_dir(&root);
+            let tc_env_cc = go_toolchain_with_command(env_cc_cmd).expect("env CC probe");
+            assert!(
+                tc_env_cc.has_uncacheable_cgo_env,
+                "process env CC with compiler flags must decline caching"
+            );
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn gomod_probe_detects_tmpdir_at_module_root() {
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-gomod-tmpdir-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&root).expect("mkdir root");
+            let root = std::fs::canonicalize(&root).expect("canonicalize root");
+            std::fs::write(
+                root.join("go.mod"),
+                "module example.org/tmproot\n\ngo 1.22\n",
+            )
+            .expect("write go.mod");
+            let expected_gomod =
+                std::fs::canonicalize(root.join("go.mod")).expect("canonical go.mod");
+
+            let mut normal_cmd = std::process::Command::new("go");
+            normal_cmd
+                .arg("env")
+                .arg("-json")
+                .args(super::super::GO_ENV_SETTINGS)
+                .args(["GOROOT", "GOWORK", "GOMOD", "GOENV"])
+                .env("GOENV", "off")
+                .current_dir(&root);
+            let tc_normal = go_toolchain_with_command(normal_cmd).expect("normal GOMOD probe");
+            assert_eq!(
+                tc_normal
+                    .gomod
+                    .as_deref()
+                    .and_then(|p| std::fs::canonicalize(p).ok()),
+                Some(expected_gomod.clone()),
+                "normal GOMOD probe must resolve to the module's go.mod"
+            );
+
+            let mut tmp_mod_cmd = std::process::Command::new("go");
+            tmp_mod_cmd
+                .arg("env")
+                .arg("-json")
+                .args(super::super::GO_ENV_SETTINGS)
+                .args(["GOROOT", "GOWORK", "GOMOD", "GOENV"])
+                .env("GOENV", "off")
+                .env("TMPDIR", &root)
+                .env("TMP", &root)
+                .env("TEMP", &root)
+                .current_dir(&root);
+            let tc_tmp = go_toolchain_with_command(tmp_mod_cmd).expect("TMPDIR=root probe");
+            assert_ne!(
+                tc_tmp
+                    .gomod
+                    .as_deref()
+                    .and_then(|p| std::fs::canonicalize(p).ok()),
+                Some(expected_gomod),
+                "TMPDIR equal to module root must suppress GOMOD selection"
+            );
+
             let _ = std::fs::remove_dir_all(&root);
         }
     }

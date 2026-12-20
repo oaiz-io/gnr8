@@ -2338,6 +2338,14 @@ fn go_gin_cache_key_for_load(
     if surface.main_has_cgo {
         return None;
     }
+    if let Some(effective_gomod) = extractor.gomod() {
+        let expected_gomod = std::fs::canonicalize(surface.scope.join("go.mod")).ok()?;
+        if effective_gomod.is_empty()
+            || std::fs::canonicalize(effective_gomod).ok()? != expected_gomod
+        {
+            return None;
+        }
+    }
     let rel_pattern_dirs = relative_pattern_dir_presence_digest(
         input,
         route_package_patterns,
@@ -12212,6 +12220,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_differential_test_file_body_hits_cache_while_header_and_malformed_edits_invalidate() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let (root, core, _used, _unused) = make_go_differential_workspace("test-files");
         let cx = Cx::new(root.clone());
         let src = GoGin::new().inputs(["core"]);
@@ -12327,6 +12336,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_differential_local_replacement_closure_hit_and_miss() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let (root, _core, used, unused) = make_go_differential_workspace("replacements-hit-miss");
         let cx = Cx::new(root.clone());
         let src = GoGin::new().inputs(["core"]);
@@ -12395,6 +12405,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_differential_local_replacement_new_import_and_incomplete_load() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let (root, core, _used, unused) = make_go_differential_workspace("replacements-new-import");
         let cx = Cx::new(root.clone());
         let src = GoGin::new().inputs(["core"]);
@@ -12610,6 +12621,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_differential_overlapping_module_prefix_invalidates_on_ambiguity() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-overlap-{}-{}",
             std::process::id(),
@@ -12706,6 +12718,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_differential_bare_dotdot_replacement_invalidates() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-dotdot-{}-{}",
             std::process::id(),
@@ -13186,6 +13199,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_default_pattern_invalidates_when_go_package_added_under_node_modules() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-nm-add-{}-{}",
             std::process::id(),
@@ -13251,6 +13265,7 @@ func (s Server) create(c *gin.Context) {
     ) {
         use std::os::unix::fs::symlink;
 
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-nm-unimported-sym-{}-{}",
             std::process::id(),
@@ -14613,6 +14628,62 @@ func (s Server) create(c *gin.Context) {
     }
 
     #[test]
+    fn go_gin_cache_key_declines_custom_cgo_env_and_mismatched_gomod() {
+        let (root, core, _used, _unused) = make_go_differential_workspace("cgo-gomod-guard");
+        let cx = Cx::new(root.clone());
+        let surface = go_gin_scope_surface(&core, &cx).expect("surface");
+        let tc = "go1.27.0\nlinux\namd64\n\nauto";
+        let real_gomod = core.join("go.mod");
+        let real_gomod_str = real_gomod.to_string_lossy();
+
+        let matching = ExtractorIdentity::for_test_with_guards(
+            "h1",
+            tc,
+            "",
+            false,
+            false,
+            Some(&real_gomod_str),
+        );
+        assert!(
+            super::go_gin_cache_key_for_load(&core, &[], &[], &matching, &cx, Some(&surface))
+                .is_some(),
+            "matching GOMOD and default cgo env must allow caching"
+        );
+
+        let custom_cgo = ExtractorIdentity::for_test_with_guards(
+            "h1",
+            tc,
+            "",
+            false,
+            true,
+            Some(&real_gomod_str),
+        );
+        assert!(
+            super::go_gin_cache_key_for_load(&core, &[], &[], &custom_cgo, &cx, Some(&surface))
+                .is_none(),
+            "custom cgo/compiler env must decline caching"
+        );
+
+        for bad_gomod in ["", "/dev/null", "nonexistent/go.mod"] {
+            let mismatched = ExtractorIdentity::for_test_with_guards(
+                "h1",
+                tc,
+                "",
+                false,
+                false,
+                Some(bad_gomod),
+            );
+            assert!(
+                super::go_gin_cache_key_for_load(&core, &[], &[], &mismatched, &cx, Some(&surface))
+                    .is_none(),
+                "mismatched or suppressed GOMOD ({bad_gomod:?}) must decline caching"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn go_gin_cache_key_changes_with_route_schema_and_guarded_patterns() {
         let cx = go_module_cx("pattern-key-distinct");
         std::fs::write(
@@ -14792,6 +14863,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_standalone_c_h_and_template_go_still_cache_and_preserve_test_narrowing() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-cgo-narrow-{}-{}",
             std::process::id(),
@@ -15012,6 +15084,7 @@ func (s Server) create(c *gin.Context) {
     fn go_gin_import_path_patterns_still_cache_with_unrelated_pnpm_symlinks() {
         use std::os::unix::fs::symlink;
 
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-import-pat-pnpm-{}-{}",
             std::process::id(),
@@ -15066,6 +15139,7 @@ func (s Server) create(c *gin.Context) {
     fn go_gin_dangling_symlink_still_caches_and_invalidates_when_target_appears() {
         use std::os::unix::fs::symlink;
 
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-dangling-sym-{}-{}",
             std::process::id(),
@@ -15255,6 +15329,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_empty_relative_pattern_directory_deletion_invalidates_cache() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-empty-pat-dir-{}-{}",
             std::process::id(),
@@ -15296,6 +15371,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_non_portable_provenance_is_not_shared_via_store() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-store-prov-{}-{}",
             std::process::id(),
@@ -15420,6 +15496,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_bookstore_example_writes_and_reuses_source_cache_with_remote_deps() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let example_dir =
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/bookstore");
         let root = std::env::temp_dir().join(format!(
@@ -15500,6 +15577,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_empty_directory_shadowing_overlapping_replace_invalidates_cache() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-empty-shadow-{}-{}",
             std::process::id(),
@@ -15560,6 +15638,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_moved_non_portable_local_cache_reextracts_and_operation_span_blocks_store() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-move-local-cache-{}-{}",
             std::process::id(),
@@ -16068,6 +16147,7 @@ func (s Server) create(c *gin.Context) {
     #[test]
     #[cfg(unix)]
     fn go_gin_unix_backslash_input_and_provenance_stay_distinct() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-unix-bslash-{}-{}",
             std::process::id(),
@@ -16209,6 +16289,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_line_directive_stays_bound_locally_and_never_shares_across_checkouts() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-line-directive-{}-{}",
             std::process::id(),

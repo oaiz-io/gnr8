@@ -46,9 +46,10 @@ must move the minor version.
   used replacement, without falsely triggering on standalone `.c`/`.h` files, comments, or
   non-cgo template `.go` fixtures; `source.load.*` failures or empty closures; symlinked `vendor`
   trees; active `GOWORK`; external `GOFLAGS` such as `-overlay`/`-modfile`/`-toolexec`/`-C`;
-  active `GOPACKAGESDRIVER`; non-default cgo/C-compiler environment flags such as `CGO_CFLAGS` /
-  `CGO_CPPFLAGS` / `PKG_CONFIG` / `CPATH` when `CGO_ENABLED != 0`; skipped-directory imports; and
-  unbounded/unnormalized patterns),
+  active `GOPACKAGESDRIVER`; suppressed or mismatched `GOMOD` selection (such as `TMPDIR` equal to
+  the module root or `GO111MODULE=off`); non-default cgo/C-compiler commands and flags such as
+  `CC`/`CXX`/`AR`/`GCCGO`/`CGO_CFLAGS`/`CGO_CPPFLAGS`/`PKG_CONFIG`/`CPATH` when `CGO_ENABLED != 0`;
+  skipped-directory imports; and unbounded/unnormalized patterns),
   brackets pre/post extraction digests before writing to cache or `Store`, verifies every loaded
   non-`GOROOT` / non-`GOMODCACHE` package directory against walked directories, hashes dangling
   symlinks outside `vendor` and handles unwalked directory symlinks (such as `node_modules` / pnpm

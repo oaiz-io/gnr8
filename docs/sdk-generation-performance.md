@@ -157,8 +157,9 @@ Changes in this iteration:
    package reaches the extracted schemas. There is **no cache at all** when the module root sits
    above the project root, when a Go workspace (`go.work` / `GOWORK`), external `GOFLAGS`
    (`-overlay`/`-modfile`/`-toolexec`/`-C`), active `GOPACKAGESDRIVER`, concurrent `GOENV` edits,
-   non-default cgo/C-compiler flags (`CGO_CFLAGS`/`CGO_CPPFLAGS`/`PKG_CONFIG`/`CPATH` when
-   `CGO_ENABLED != 0`), or cgo/SWIG in any non-`GOROOT` loaded package (main module, local
+   suppressed/mismatched `GOMOD` selection (such as `TMPDIR` equal to the module root), non-default
+   cgo/C-compiler commands or flags (`CC`/`CXX`/`AR`/`GCCGO`/`CGO_CFLAGS`/`CGO_CPPFLAGS`/`PKG_CONFIG`/`CPATH`
+   when `CGO_ENABLED != 0`), or cgo/SWIG in any non-`GOROOT` loaded package (main module, local
    replacement, or `GOMODCACHE` dependency) puts unbounded inputs in scope, when `go/packages`
    reports a `source.load.*` failure, or when the module tree cannot be enumerated exactly (an
    unreadable directory, a special file) — an input surface gnr8 cannot prove is one it will not
