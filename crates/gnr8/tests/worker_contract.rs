@@ -201,6 +201,7 @@ fn gnr8_sharing_through(root: &Path, args: &[&str], cargo: Option<&Path>, store:
 }
 
 /// Assert cargo ran again since `before`, and answer the new count.
+#[cfg(unix)]
 fn assert_built_since(log: &Path, before: usize, why: &str) -> usize {
     let now = cargo_invocations(log);
     assert!(now > before, "{why} ({before} -> {now})");
@@ -208,6 +209,7 @@ fn assert_built_since(log: &Path, before: usize, why: &str) -> usize {
 }
 
 /// Assert a run succeeded and reported the origin it should have obtained its worker from.
+#[cfg(unix)]
 fn assert_worker(output: &Output, origin: &str, why: &str) {
     let text = combined(output);
     assert!(output.status.success(), "{why}: {text}");
@@ -831,6 +833,7 @@ fn a_build_a_cargo_config_redirects_is_never_published() {
 /// to invoke cargo accepts the stamp it wrote — that equivalence is the whole claim. And the run that
 /// refuses to run anything from `.gnr8/` never reaches the store at all: entry or no entry, nothing
 /// is written into the checkout.
+#[cfg(unix)]
 fn assert_the_policies_that_govern_a_build_govern_a_restore(
     checkout: &Path,
     cargo: &Path,
@@ -860,6 +863,7 @@ const OPENAPI_PIPELINE: &str = "            .source(OpenApi::new().input(\"opena
 
 /// Copy the tracked half of a checkout — the project's source and the whole `.gnr8/` crate except
 /// gnr8's own build and cache directories — the way a second git worktree of one repository holds it.
+#[cfg(unix)]
 fn copy_checkout(from: &Path, to: &Path) {
     std::fs::create_dir_all(to.join(".gnr8/src")).unwrap();
     std::fs::copy(from.join("openapi.yaml"), to.join("openapi.yaml")).unwrap();
@@ -871,6 +875,7 @@ fn copy_checkout(from: &Path, to: &Path) {
 /// Leave a checkout with its `.gnr8/` sources and its warm build directory, but no worker.
 ///
 /// That is the state every fresh checkout is in, reached without paying for a cold compile.
+#[cfg(unix)]
 fn forget_worker(root: &Path, package: &str) {
     let _ = std::fs::remove_file(worker_binary(root, package));
     let _ = std::fs::remove_file(root.join(".gnr8/cache/worker.json"));
@@ -878,6 +883,7 @@ fn forget_worker(root: &Path, package: &str) {
 
 /// Every regular file under `dir`, so a test can find what the store published without knowing how
 /// the store files it.
+#[cfg(unix)]
 fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1037,11 +1043,10 @@ fn changes_uses_exit_one_only_for_a_gating_break() {
     std::fs::write(root.join("openapi.yaml"), TAGGED_OPENAPI_SOURCE).unwrap();
     // Seed generated artifacts through the engine directly so platforms whose atomic-rename
     // commit primitive is unsupported (e.g. FreeBSD) still reach the `changes` assertions below.
-    let seed_run = gnr8_engine::worker::run_pipeline_with_options(
+    let seed_run = gnr8_engine::worker::run_pipeline(
         &root,
         gnr8_engine::worker::WorkerPolicy::default(),
         None,
-        gnr8_engine::pipeline::RunOptions::default(),
     )
     .expect("seed fixture artifacts");
     for artifact in &seed_run.outcome.artifacts {
