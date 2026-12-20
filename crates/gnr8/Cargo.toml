@@ -33,6 +33,11 @@ anyhow = { workspace = true }   # anyhow ONLY here, never in the SDK or the engi
 notify-debouncer-full = { workspace = true } # debounced FS watcher for `gnr8 watch` (binary boundary, D-09)
 ctrlc = { workspace = true } # graceful Ctrl-C → AtomicBool stop flag for the watch loop (binary boundary)
 
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+# Atomic no-replace rename (`RENAME_NOREPLACE` / `RENAME_EXCL`) publishes new report files and
+# rollback backups without `link(2)` or an empty placeholder window, matching `gnr8-engine`.
+rustix = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 atomicwrites = { workspace = true }
 

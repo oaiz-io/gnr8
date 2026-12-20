@@ -615,10 +615,35 @@ impl Drop for StagedReport<'_> {
 struct PublishedBackup {
     final_path: PathBuf,
     backup_path: Option<PathBuf>,
+    published_identity: Option<(u64, u64)>,
+}
+
+fn regular_file_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.file_type()
+            .is_file()
+            .then_some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 impl PublishedBackup {
     fn rollback(mut self) {
+        // Only undo `final_path` when it still holds the exact file we published; if another
+        // writer concurrently replaced it, never overwrite or delete their newer file.
+        #[cfg(unix)]
+        if let Some(expected) = self.published_identity {
+            if regular_file_identity(&self.final_path) != Some(expected) {
+                return;
+            }
+        }
         if let Some(backup) = self.backup_path.take() {
             let _ = std::fs::rename(&backup, &self.final_path);
         } else {
@@ -716,26 +741,37 @@ fn create_staged_temp_file(
     )
 }
 
-fn create_backup_file(existing: &Path, label: &str, forbidden: &[PathBuf]) -> Result<PathBuf> {
+fn rename_noreplace_path(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            from,
+            rustix::fs::CWD,
+            to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(std::io::Error::from)
+    }
+    #[cfg(windows)]
+    {
+        atomicwrites::move_atomic(from, to)
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+    {
+        std::fs::hard_link(from, to)?;
+        let _ = std::fs::remove_file(from);
+        Ok(())
+    }
+}
+
+fn move_existing_to_backup(existing: &Path, label: &str, forbidden: &[PathBuf]) -> Result<PathBuf> {
     let parent = existing.parent().ok_or_else(|| {
         anyhow::anyhow!(
             "{label} path {} has no parent directory",
             existing.display()
         )
     })?;
-    let meta = std::fs::metadata(existing).with_context(|| {
-        format!(
-            "failed to inspect {label} target {} for rollback backup",
-            existing.display()
-        )
-    })?;
-    let contents = std::fs::read(existing).with_context(|| {
-        format!(
-            "failed to read {label} target {} for rollback backup",
-            existing.display()
-        )
-    })?;
-    let perms = meta.permissions();
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = REPORT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -743,38 +779,11 @@ fn create_backup_file(existing: &Path, label: &str, forbidden: &[PathBuf]) -> Re
         if path_collides_with_forbidden(&candidate, forbidden) {
             continue;
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            options.mode(perms.mode() & 0o777);
-        }
-        match options.open(&candidate) {
-            Ok(mut file) => {
-                if let Err(err) = std::fs::set_permissions(&candidate, perms.clone()) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(err).with_context(|| {
-                        format!(
-                            "failed to preserve rollback backup permissions for {label} at {}",
-                            candidate.display()
-                        )
-                    });
-                }
-                let write_res = file.write_all(&contents).and_then(|()| file.flush());
-                drop(file);
-                if let Err(err) = write_res {
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(err).with_context(|| {
-                        format!(
-                            "failed to write rollback backup for {label} at {}",
-                            candidate.display()
-                        )
-                    });
-                }
-                return Ok(candidate);
-            }
+        // Moving the original file directly into the backup slot is O(1), requires no read
+        // permission (preserving `0200` write-only destinations), allocates no memory, needs no
+        // `link(2)`, and keeps the exact original inode and mtime intact on rollback.
+        match rename_noreplace_path(existing, &candidate) {
+            Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => {
                 return Err(err).with_context(|| {
@@ -1057,22 +1066,13 @@ fn write_report_files(reports: &[(&Path, &str, &str)], cwd: &Path) -> Result<()>
     publish_staged_reports_with(&mut staged, &forbidden, publish_staged_file)
 }
 
-fn publish_staged_file(from: &Path, to: &Path, existed: bool) -> std::io::Result<()> {
-    if existed {
+fn publish_staged_file(from: &Path, to: &Path, replace_existing: bool) -> std::io::Result<()> {
+    if replace_existing {
         std::fs::rename(from, to)
     } else {
-        // Atomically reserve the destination with `O_CREAT | O_EXCL` so a concurrently created
-        // file (such as `0444` or a dangling symlink) is never overwritten, without requiring
-        // filesystem hard-link support.
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(to)?;
-        if let Err(err) = std::fs::rename(from, to) {
-            let _ = std::fs::remove_file(to);
-            return Err(err);
-        }
-        Ok(())
+        // Atomic no-replace rename (`RENAME_NOREPLACE` / `RENAME_EXCL` / `MoveFileExW`) publishes
+        // in one syscall with no empty placeholder window and no `link(2)` dependency.
+        rename_noreplace_path(from, to)
     }
 }
 
@@ -1165,8 +1165,9 @@ where
                 return Err(err);
             }
         }
+        let published_identity = regular_file_identity(tmp_path);
         let backup_path = if needs_rollback_guard && *existed {
-            match create_backup_file(&entry.final_path, entry.label, forbidden) {
+            match move_existing_to_backup(&entry.final_path, entry.label, forbidden) {
                 Ok(bak) => Some(bak),
                 Err(err) => {
                     for prior in published.drain(..).rev() {
@@ -1178,14 +1179,20 @@ where
         } else {
             None
         };
-        if let Err(err) = publish_fn(&*tmp_path, &entry.final_path, *existed) {
+        // When the original file was moved into `backup_path`, `entry.final_path` is now absent,
+        // so publish into it with no-replace semantics (`replace_existing = false`).
+        let replace_existing = *existed && backup_path.is_none();
+        if let Err(err) = publish_fn(&*tmp_path, &entry.final_path, replace_existing) {
             if let Some(bak) = backup_path {
-                let _ = std::fs::remove_file(bak);
+                // Restore the original only if nobody else occupied `final_path` in the interim.
+                if rename_noreplace_path(&bak, &entry.final_path).is_err() {
+                    let _ = std::fs::remove_file(bak);
+                }
             }
             for prior in published.drain(..).rev() {
                 prior.rollback();
             }
-            let detail = if !*existed && err.kind() == std::io::ErrorKind::AlreadyExists {
+            let detail = if !replace_existing && err.kind() == std::io::ErrorKind::AlreadyExists {
                 " (destination appeared concurrently before publication)"
             } else {
                 ""
@@ -1203,6 +1210,7 @@ where
             published.push(PublishedBackup {
                 final_path: entry.final_path.clone(),
                 backup_path,
+                published_identity,
             });
         }
     }
@@ -4042,15 +4050,18 @@ ModuleNotFoundError: No module named 'pydantic'"
         );
 
         // 2b. PublishedBackup rollback restores atomically-replaced files and removes newly
-        //     published ones.
+        //     published ones, while refusing to clobber a concurrent replacement.
         {
-            let bak = super::create_backup_file(&existing_md, "--markdown-output", &[]).unwrap();
+            let bak =
+                super::move_existing_to_backup(&existing_md, "--markdown-output", &[]).unwrap();
             let replacement = root.join("replacement.tmp");
             std::fs::write(&replacement, "overwritten").unwrap();
+            let replacement_id = super::regular_file_identity(&replacement);
             std::fs::rename(&replacement, &existing_md).unwrap();
             let guard = super::PublishedBackup {
                 final_path: existing_md.clone(),
                 backup_path: Some(bak.clone()),
+                published_identity: replacement_id,
             };
             guard.rollback();
             assert_eq!(
@@ -4061,9 +4072,11 @@ ModuleNotFoundError: No module named 'pydantic'"
 
             let fresh = root.join("newly-published.md");
             std::fs::write(&fresh, "transient").unwrap();
+            let fresh_id = super::regular_file_identity(&fresh);
             let fresh_guard = super::PublishedBackup {
                 final_path: fresh.clone(),
                 backup_path: None,
+                published_identity: fresh_id,
             };
             fresh_guard.rollback();
             assert!(!fresh.exists());
@@ -4628,6 +4641,96 @@ ModuleNotFoundError: No module named 'pydantic'"
                     std::fs::set_permissions(&second, std::fs::Permissions::from_mode(0o600))
                         .unwrap();
                 }
+
+                // Rollback must verify ownership of the published inode and never overwrite or
+                // delete a newer concurrent `0444` file that replaced the first report before a
+                // failing second publish triggered rollback.
+                for first_existed in [true, false] {
+                    let rb_conc = root.join(format!("rollback-concurrent-{first_existed}"));
+                    std::fs::create_dir_all(&rb_conc).unwrap();
+                    let r1 = rb_conc.join("first.md");
+                    let r2 = rb_conc.join("second.json");
+                    if first_existed {
+                        std::fs::write(&r1, "old-r1").unwrap();
+                    }
+                    let d1 = super::resolve_report_destination(&r1, "--markdown-output", &rb_conc)
+                        .unwrap();
+                    let d2 =
+                        super::resolve_report_destination(&r2, "--json-output", &rb_conc).unwrap();
+                    let forb = vec![d1.path().to_path_buf(), d2.path().to_path_buf()];
+                    let mut st = vec![
+                        super::stage_one_report(
+                            r1.as_path(),
+                            "--markdown-output",
+                            "new-r1",
+                            d1,
+                            &forb,
+                        )
+                        .unwrap(),
+                        super::stage_one_report(r2.as_path(), "--json-output", "{}", d2, &forb)
+                            .unwrap(),
+                    ];
+                    let mut n = 0usize;
+                    let rb_err = super::publish_staged_reports_with(
+                        &mut st,
+                        &forb,
+                        |from, to, replace_existing| {
+                            n += 1;
+                            if n == 1 {
+                                super::publish_staged_file(from, to, replace_existing)
+                            } else {
+                                // Concurrent writer replaces `r1` with a `0444` file before `r2`
+                                // fails and triggers rollback.
+                                let newer = rb_conc.join("newer-ro.md");
+                                std::fs::write(&newer, "concurrent-newer-0444").unwrap();
+                                std::fs::set_permissions(
+                                    &newer,
+                                    std::fs::Permissions::from_mode(0o444),
+                                )
+                                .unwrap();
+                                std::fs::rename(&newer, &r1).unwrap();
+                                Err(std::io::Error::other("injected second failure"))
+                            }
+                        },
+                    )
+                    .expect_err("second publish failure must error");
+                    drop(st);
+                    assert_eq!(
+                        std::fs::read_to_string(&r1).unwrap(),
+                        "concurrent-newer-0444",
+                        "rollback must never clobber or delete a concurrent replacement ({rb_err:#})"
+                    );
+                    std::fs::set_permissions(&r1, std::fs::Permissions::from_mode(0o600)).unwrap();
+                    assert_eq!(
+                        std::fs::read_dir(&rb_conc).unwrap().count(),
+                        1,
+                        "rollback must clean up backup/temp files even when skipping overwritten target"
+                    );
+                }
+
+                // Write-only (`0200`) existing first destination with a second output must succeed
+                // without needing read permission for the rollback backup.
+                let wo_dir = root.join("write-only-pair");
+                std::fs::create_dir_all(&wo_dir).unwrap();
+                let wo_md = wo_dir.join("wo.md");
+                let wo_js = wo_dir.join("wo.json");
+                std::fs::write(&wo_md, "old-wo").unwrap();
+                std::fs::set_permissions(&wo_md, std::fs::Permissions::from_mode(0o200)).unwrap();
+                super::write_report_files(
+                    &[
+                        (wo_md.as_path(), "--markdown-output", "new-wo-md"),
+                        (wo_js.as_path(), "--json-output", "new-wo-js"),
+                    ],
+                    &wo_dir,
+                )
+                .expect("write-only 0200 existing first destination must publish cleanly");
+                assert_eq!(
+                    std::fs::metadata(&wo_md).unwrap().permissions().mode() & 0o777,
+                    0o200
+                );
+                std::fs::set_permissions(&wo_md, std::fs::Permissions::from_mode(0o600)).unwrap();
+                assert_eq!(std::fs::read_to_string(&wo_md).unwrap(), "new-wo-md");
+                assert_eq!(std::fs::read_to_string(&wo_js).unwrap(), "new-wo-js");
             }
         }
 
