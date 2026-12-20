@@ -400,17 +400,10 @@ func loadedHasCgoOf(goroot string, results ...*load.Result) bool {
 		}
 	}
 	isUnderGoroot := func(pkg *packages.Package) bool {
-		if cleanGoroot == "" {
+		if cleanGoroot == "" || pkg.Dir == "" {
 			return false
 		}
-		dir := pkg.Dir
-		if dir == "" && len(pkg.GoFiles) > 0 {
-			dir = filepath.Dir(pkg.GoFiles[0])
-		}
-		if dir == "" {
-			return false
-		}
-		clean := filepath.Clean(dir)
+		clean := filepath.Clean(pkg.Dir)
 		if isPathUnderDir(clean, cleanGoroot) {
 			return true
 		}

@@ -1220,7 +1220,8 @@ fn strip_windows_verbatim_prefix(path: &str) -> std::borrow::Cow<'_, str> {
 
 fn looks_like_windows_path(path: &str) -> bool {
     let bytes = path.as_bytes();
-    path.contains('\\') || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    path.starts_with(r"\\")
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
 /// Normalize the analyzed module root to a trailing-separator-free string for prefix stripping.
@@ -1412,6 +1413,18 @@ mod tests {
             assert_eq!(
                 relativize(r"\\server\share\svc\pkg\api.go", &unc_root),
                 "pkg/api.go"
+            );
+
+            // A POSIX absolute root containing a literal backslash must NOT be treated as a
+            // Windows path or stripped against a sibling nested directory.
+            let posix_backslash_root = normalize_root(r"/tmp/root/a\sub");
+            assert_eq!(
+                relativize("/tmp/root/a/sub/types.go", &posix_backslash_root),
+                "/tmp/root/a/sub/types.go"
+            );
+            assert_eq!(
+                relativize(r"/tmp/root/a\sub/local.go", &posix_backslash_root),
+                "local.go"
             );
         }
     }

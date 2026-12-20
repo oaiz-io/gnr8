@@ -825,7 +825,7 @@ fn parse_replace_spec(tokens: &[String], scope: &Path) -> ParsedReplaceSpec {
     }
     let path = Path::new(target);
     let dir = if path.is_absolute() {
-        path.to_path_buf()
+        normalize_lexical_go_path(path)
     } else {
         resolved_lexically(scope, path)
     };
@@ -1364,21 +1364,21 @@ fn skip_go_ws_comments(text: &str, pos: &mut usize) -> Option<bool> {
 }
 
 fn read_go_ident<'a>(text: &'a str, pos: &mut usize) -> Option<&'a str> {
-    let rest = text.get(*pos..)?;
-    let mut chars = rest.char_indices();
-    let (_, first) = chars.next()?;
-    if !(first.is_alphabetic() || first == '_') {
+    let bytes = text.as_bytes().get(*pos..)?;
+    let first = *bytes.first()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
         return None;
     }
-    let mut end = first.len_utf8();
-    for (idx, ch) in chars {
-        if ch.is_alphanumeric() || ch == '_' {
-            end = idx + ch.len_utf8();
-        } else {
-            break;
-        }
+    let mut end = 1;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
     }
-    let ident = &rest[..end];
+    // Reject immediately following non-ASCII identifier-like bytes (e.g. `package p²`) instead of
+    // splitting a malformed token into an ASCII prefix plus trailing garbage.
+    if end < bytes.len() && !bytes[end].is_ascii() {
+        return None;
+    }
+    let ident = &text[*pos..*pos + end];
     *pos += end;
     Some(ident)
 }
@@ -1559,7 +1559,6 @@ fn is_valid_go_import_path(path: &str) -> bool {
                         | '{'
                         | '|'
                         | '}'
-                        | '~'
                         | '\u{FFFD}'
                 )
         })
@@ -1605,14 +1604,17 @@ fn read_go_import_spec(text: &str, pos: &mut usize) -> Option<(bool, bool)> {
     Some((import_path == "C", import_path == "embed"))
 }
 
-fn skip_go_ws_and_semicolons(text: &str, pos: &mut usize) -> Option<bool> {
-    let mut saw_sep = skip_go_ws_comments(text, pos)?;
-    while text.as_bytes().get(*pos) == Some(&b';') {
-        saw_sep = true;
-        *pos += 1;
-        saw_sep |= skip_go_ws_comments(text, pos)?;
+fn consume_go_stmt_sep(text: &str, pos: &mut usize) -> Option<bool> {
+    let saw_nl = skip_go_ws_comments(text, pos)?;
+    if saw_nl {
+        return Some(true);
     }
-    Some(saw_sep)
+    if text.as_bytes().get(*pos) == Some(&b';') {
+        *pos += 1;
+        skip_go_ws_comments(text, pos)?;
+        return Some(true);
+    }
+    Some(false)
 }
 
 fn read_go_import_decl(text: &str, pos: &mut usize) -> Option<(bool, bool)> {
@@ -1622,22 +1624,25 @@ fn read_go_import_decl(text: &str, pos: &mut usize) -> Option<(bool, bool)> {
         return read_go_import_spec(text, pos);
     }
     *pos += 1;
-    let mut first_in_group = true;
     let mut imports_cgo = false;
     let mut imports_embed = false;
     loop {
-        let group_sep = skip_go_ws_and_semicolons(text, pos)?;
+        skip_go_ws_comments(text, pos)?;
         if text.as_bytes().get(*pos) == Some(&b')') {
             *pos += 1;
             return Some((imports_cgo, imports_embed));
         }
-        if !first_in_group && !group_sep {
-            return None;
-        }
         let (cgo, embed) = read_go_import_spec(text, pos)?;
         imports_cgo |= cgo;
         imports_embed |= embed;
-        first_in_group = false;
+        let saw_sep = consume_go_stmt_sep(text, pos)?;
+        if text.as_bytes().get(*pos) == Some(&b')') {
+            *pos += 1;
+            return Some((imports_cgo, imports_embed));
+        }
+        if !saw_sep {
+            return None;
+        }
     }
 }
 
@@ -1645,8 +1650,9 @@ fn read_go_import_decl(text: &str, pos: &mut usize) -> Option<(bool, bool)> {
 /// (`func`/`type`/`var`/`const`), tracking whether any decoded `import` path is `"C"` or `"embed"`.
 ///
 /// Returns [`GoHeaderClass::Malformed`] on invalid UTF-8, NUL bytes, unterminated comments or
-/// strings, missing or malformed `package`/`import` clauses (including Go keywords, invalid escape
-/// sequences, or invalid/empty import paths), missing statement separators, or unexpected tokens.
+/// strings, missing or malformed `package`/`import` clauses (including Go keywords, non-ASCII or
+/// invalid identifier characters, invalid escape sequences, extra/leading semicolons, or
+/// invalid/empty import paths), missing statement separators, or unexpected tokens.
 fn classify_go_file_header(bytes: &[u8]) -> GoHeaderClass<'_> {
     if bytes.contains(&0) {
         return GoHeaderClass::Malformed;
@@ -1678,7 +1684,7 @@ fn classify_go_file_header(bytes: &[u8]) -> GoHeaderClass<'_> {
     let mut imports_cgo = false;
     let mut imports_embed = false;
     loop {
-        let Some(saw_sep) = skip_go_ws_and_semicolons(text, &mut pos) else {
+        let Some(saw_sep) = consume_go_stmt_sep(text, &mut pos) else {
             return GoHeaderClass::Malformed;
         };
         if pos >= text.len() {
@@ -2105,17 +2111,25 @@ fn go_gin_scope_surface(input: &Path, cx: &Cx) -> Option<GoScopeSurface> {
         // Every local replacement directory must exist and be readable to prove the surface.
         std::fs::read_dir(&rep.dir).ok()?;
         let canon_dir = std::fs::canonicalize(&rep.dir).ok()?;
-        // `goextract` runs inside the canonicalized target directory, so a relative `replace` path
-        // must resolve to the same physical directory from both lexical `scope` and `canon_scope`.
-        // If an ancestor symlink causes them to diverge, decline caching rather than watch the
-        // wrong directory.
-        let phys_rep_dir = if Path::new(&rep.raw_target).is_absolute() {
-            PathBuf::from(&rep.raw_target)
+        // Go both `stat`s the raw `replace` target (OS physical path) AND cleans it lexically via
+        // `filepath.Clean` before loading packages (relative targets against `canon_scope`). When
+        // a symlinked intermediate directory combined with `..` (e.g. `via/../sub`) causes lexical
+        // and physical resolution to diverge, decline caching rather than watch the wrong tree.
+        let raw_target_path = Path::new(&rep.raw_target);
+        if raw_target_path.is_absolute() {
+            if std::fs::canonicalize(raw_target_path).ok()? != canon_dir {
+                return None;
+            }
         } else {
-            resolved_lexically(&main_walk.canon_scope, Path::new(&rep.raw_target))
-        };
-        if std::fs::canonicalize(&phys_rep_dir).ok()? != canon_dir {
-            return None;
+            let lex_canon_dir = resolved_lexically(&main_walk.canon_scope, raw_target_path);
+            let phys_scope_dir = scope.join(raw_target_path);
+            let phys_canon_dir = main_walk.canon_scope.join(raw_target_path);
+            if std::fs::canonicalize(&lex_canon_dir).ok()? != canon_dir
+                || std::fs::canonicalize(&phys_scope_dir).ok()? != canon_dir
+                || std::fs::canonicalize(&phys_canon_dir).ok()? != canon_dir
+            {
+                return None;
+            }
         }
         let rel_dir = project_relative_key_path(&cx.project_root, &rep.dir);
         let canon_rel_dir = project_relative_key_path(&canon_project_root, &canon_dir);
@@ -2253,7 +2267,7 @@ fn go_gin_base_cache_key(
     surface: &GoScopeSurface,
 ) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gnr8-go-gin-source-cache-v11\n");
+    hasher.update(b"gnr8-go-gin-source-cache-v12\n");
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
     hasher.update(b"\n");
     hasher.update(b"extractor\n");
@@ -2263,10 +2277,16 @@ fn go_gin_base_cache_key(
     hasher.update(extractor.module_toolchain().as_bytes());
     hasher.update(b"\n");
     hasher.update(b"scope\n");
-    hasher.update(project_relative_key_path(&cx.project_root, &surface.scope).as_bytes());
+    update_len_prefixed_bytes(
+        &mut hasher,
+        project_relative_key_path(&cx.project_root, &surface.scope).as_bytes(),
+    );
     hasher.update(b"\n");
     hasher.update(b"input\n");
-    hasher.update(project_relative_key_path(&cx.project_root, input).as_bytes());
+    update_len_prefixed_bytes(
+        &mut hasher,
+        project_relative_key_path(&cx.project_root, input).as_bytes(),
+    );
     hasher.update(b"\n");
     hasher.update(b"routes\n");
     for pattern in route_package_patterns {
@@ -2386,11 +2406,7 @@ fn unwalked_symlink_import_paths(
 ) -> Option<Vec<String>> {
     let norm_root = normalize_lexical_go_path(root);
     let norm_link = normalize_lexical_go_path(link_path);
-    let rel_to_root = norm_link
-        .strip_prefix(&norm_root)
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/");
+    let rel_to_root = relative_path_key(norm_link.strip_prefix(&norm_root).ok()?);
     if rel_to_root.is_empty() {
         return None;
     }
@@ -2485,7 +2501,7 @@ fn pattern_may_traverse_unwalked_symlink(
         let Ok(rel_to_base_path) = norm_link.strip_prefix(&norm_base) else {
             return false;
         };
-        let rel_to_base = rel_to_base_path.to_string_lossy().replace('\\', "/");
+        let rel_to_base = relative_path_key(rel_to_base_path);
         let fixed = rel_pat
             .split("...")
             .next()
@@ -2856,11 +2872,36 @@ fn verify_replacement_digests(
     true
 }
 
+/// Join a relative path's native components with `'/'`.
+///
+/// On Windows, `Path::components()` splits on `'\\'` so portable trees produce the same
+/// forward-slash keys as Unix. On Unix, `'\\'` is preserved verbatim inside each
+/// `Component::Normal` segment so `a/sub` (`"a/sub"`) and literal `a\sub` (`"a\\sub"`) never
+/// collide.
+fn relative_path_key(rel: &Path) -> String {
+    let mut parts: Vec<std::borrow::Cow<'_, str>> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => parts.push(seg.to_string_lossy()),
+            other => parts.push(other.as_os_str().to_string_lossy()),
+        }
+    }
+    parts.join("/")
+}
+
 fn project_relative_key_path(project_root: &Path, path: &Path) -> String {
-    path.strip_prefix(project_root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    if let Ok(rel) = path.strip_prefix(project_root) {
+        return relative_path_key(rel);
+    }
+    #[cfg(windows)]
+    {
+        path.to_string_lossy().replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_string_lossy().into_owned()
+    }
 }
 
 enum CacheDecodeOutcome {
@@ -15921,5 +15962,238 @@ func (s Server) create(c *gin.Context) {
         }
 
         let _ = std::fs::remove_dir_all(&cx.project_root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_absolute_symlink_parent_replace_declines_caching_and_tracks_edits() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-abs-sym-rep-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let a_sub = root.join("a/sub");
+        let b_real = root.join("b/real");
+        let b_sub = root.join("b/sub");
+        let app = root.join("app");
+        for dir in [&a_sub, &b_real, &b_sub, &app] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        symlink(&b_real, root.join("a/via")).expect("symlink a/via -> b/real");
+        std::fs::write(
+            a_sub.join("go.mod"),
+            "module example.org/app/dep\n\ngo 1.22\n",
+        )
+        .expect("write a/sub/go.mod");
+        std::fs::write(
+            a_sub.join("dep.go"),
+            "package dep\n\ntype DepV1 struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write a/sub/dep.go");
+        std::fs::write(
+            b_sub.join("go.mod"),
+            "module example.org/app/dep\n\ngo 1.22\n",
+        )
+        .expect("write b/sub/go.mod");
+        std::fs::write(b_sub.join("dep.go"), "package dep\n").expect("write b/sub/dep.go");
+
+        let abs_divergent = root.join("a/via/../sub");
+        std::fs::write(
+            app.join("go.mod"),
+            format!(
+                "module example.org/app\n\ngo 1.22\n\nrequire example.org/app/dep v0.0.0\n\nreplace example.org/app/dep => {}\n",
+                abs_divergent.display()
+            ),
+        )
+        .expect("write app/go.mod");
+        std::fs::write(
+            app.join("app.go"),
+            "package app\n\nimport \"example.org/app/dep\"\n\ntype Use struct { D dep.DepV1 `json:\"d\"` }\n",
+        )
+        .expect("write app/app.go");
+
+        let cx = Cx::new(root.clone());
+        assert!(
+            go_gin_scope_surface(&app, &cx).is_none(),
+            "absolute replace whose lexical and physical targets diverge must decline caching"
+        );
+        let src = GoGin::new()
+            .inputs(["app"])
+            .packages(["./...", "example.org/app/dep"]);
+        let first = src.load(&cx, None).expect("first load");
+        assert!(
+            first.schemas.iter().any(|s| s.name == "DepV1"),
+            "expected DepV1 schema, got {:?} (diagnostics: {:?})",
+            first.schemas,
+            first.diagnostics
+        );
+        assert!(
+            go_gin_cache_entries(&cx).is_empty(),
+            "divergent absolute replace must not populate local Go source cache"
+        );
+
+        std::fs::write(
+            a_sub.join("dep.go"),
+            "package dep\n\ntype DepV1 struct{ ID string `json:\"id\"`; Extra string `json:\"extra\"` }\n",
+        )
+        .expect("edit a/sub/dep.go");
+        let second = src.load(&cx, None).expect("second load");
+        let dep_schema = second
+            .schemas
+            .iter()
+            .find(|s| s.name == "DepV1")
+            .expect("DepV1");
+        let crate::graph::Type::Object(fields) = &dep_schema.body else {
+            panic!("expected object schema");
+        };
+        assert!(
+            fields.iter().any(|f| f.json_name == "extra"),
+            "editing the lexically loaded absolute replacement must never serve a stale graph"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_unix_backslash_input_and_provenance_stay_distinct() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-unix-bslash-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let nested = root.join("a/sub");
+        let literal = root.join(r"a\sub");
+        let store_dir = root.join("store");
+        std::fs::create_dir_all(&nested).expect("mkdir a/sub");
+        std::fs::create_dir_all(&literal).expect("mkdir literal a\\sub");
+        std::fs::write(
+            nested.join("go.mod"),
+            "module example.org/app/dep\n\ngo 1.22\n",
+        )
+        .expect("write a/sub/go.mod");
+        std::fs::write(
+            nested.join("types.go"),
+            "package dep\n\ntype SiblingDTO struct{ ID string `json:\"id\"` }\n",
+        )
+        .expect("write a/sub/types.go");
+        std::fs::write(
+            literal.join("go.mod"),
+            concat!(
+                "module example.org/app\n\ngo 1.22\n\n",
+                "require example.org/app/dep v0.0.0\n\n",
+                "replace example.org/app/dep => ../a/sub\n",
+            ),
+        )
+        .expect("write literal go.mod");
+        std::fs::write(
+            literal.join("app.go"),
+            "package app\n\nimport \"example.org/app/dep\"\n\ntype Use struct { S dep.SiblingDTO `json:\"s\"` }\n",
+        )
+        .expect("write literal app.go");
+
+        let cx = Cx::new(root.clone());
+        let store = crate::store::Store::at(&store_dir);
+
+        // 1. Input keys for `a/sub` and literal `a\sub` must never collide.
+        let key_nested = go_gin_cache_key(&nested, &[], &[], &extractor("h1"), &cx)
+            .expect("key for nested a/sub");
+        let key_literal = go_gin_cache_key(&literal, &[], &[], &extractor("h1"), &cx)
+            .expect("key for literal a\\sub");
+        assert_ne!(
+            key_nested, key_literal,
+            "Unix inputs `a/sub` and literal `a\\sub` must produce distinct cache keys"
+        );
+
+        // 2. Provenance of dependency in `a/sub` must remain absolute (non-portable) when loading
+        //    the module rooted at literal `a\sub`, so it stays out of Store and gets local binding.
+        let graph = GoGin::new()
+            .inputs([r"a\sub"])
+            .packages(["./...", "example.org/app/dep"])
+            .load(&cx, Some(&store))
+            .expect("load literal a\\sub");
+        let sibling = graph
+            .schemas
+            .iter()
+            .find(|s| s.name == "SiblingDTO")
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected SiblingDTO schema, got {:?} (diagnostics: {:?})",
+                    graph.schemas, graph.diagnostics
+                )
+            });
+        assert!(
+            sibling.provenance.file.starts_with('/'),
+            "dependency under sibling a/sub must remain absolute for root a\\sub: {:?}",
+            sibling.provenance.file
+        );
+        assert!(
+            !crate::graph::is_module_relative(&sibling.provenance.file),
+            "sibling dependency provenance must not be misclassified as module-relative"
+        );
+        let entries = go_gin_cache_entries(&cx);
+        assert_eq!(entries.len(), 1);
+        let raw = std::fs::read(&entries[0]).expect("read local cache entry");
+        let entry: GoGinSourceCacheEntry = serde_json::from_slice(&raw).expect("decode entry");
+        assert!(
+            entry.local_binding.is_some(),
+            "non-portable provenance entry must record LocalProvenanceBinding"
+        );
+        assert!(
+            store
+                .read(crate::store::Namespace::GoGinSource, &entry.key)
+                .is_none(),
+            "non-portable provenance entry must not be published to shared Store"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn go_gin_header_classifier_accepts_tilde_imports_and_rejects_malformed_semis_and_idents() {
+        // `~` is a valid Go import path character (e.g. `git.sr.ht/~owner/pkg`).
+        let tilde_v1 =
+            b"package app\n\nimport \"git.sr.ht/~owner/pkg\"\n\nfunc TestA() { _ = 1 }\n";
+        let tilde_v2 =
+            b"package app\n\nimport \"git.sr.ht/~owner/pkg\"\n\nfunc TestA() { _ = 2 }\n";
+        assert_eq!(
+            go_test_file_header_prefix(tilde_v1),
+            go_test_file_header_prefix(tilde_v2),
+            "valid tilde import path must preserve *_test.go header narrowing"
+        );
+        assert!(go_test_file_header_prefix(tilde_v1).is_some());
+
+        // Valid empty group and single trailing semicolon in import group stay accepted.
+        assert!(go_test_file_header_prefix(b"package app\nimport ()\nfunc TestA() {}\n").is_some());
+        assert!(
+            go_test_file_header_prefix(b"package app\nimport ( \"fmt\"; )\nfunc TestA() {}\n")
+                .is_some()
+        );
+        assert!(
+            go_test_file_header_prefix(b"package app; import \"fmt\"; func TestA() {}\n").is_some()
+        );
+
+        // Malformed extra/leading semicolons and invalid identifier characters must fail closed.
+        for bad in [
+            "package app\nimport ( ; \"fmt\" )\nfunc TestA() {}\n",
+            "package app\nimport ( ; )\nfunc TestA() {}\n",
+            "package app\nimport ( \"fmt\" ;; \"os\" )\nfunc TestA() {}\n",
+            "package app\nimport ( \"fmt\"\n; \"os\" )\nfunc TestA() {}\n",
+            "package app;; import \"fmt\"\nfunc TestA() {}\n",
+            "package app\n; import \"fmt\"\nfunc TestA() {}\n",
+            "package p\u{00B2}\nfunc TestA() {}\n",
+            "package \u{2160}\nfunc TestA() {}\n",
+        ] {
+            assert!(
+                go_test_file_header_prefix(bad.as_bytes()).is_none(),
+                "malformed Go header must fail closed: {bad:?}"
+            );
+        }
     }
 }

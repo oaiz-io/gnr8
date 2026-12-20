@@ -17,6 +17,7 @@ import (
 	"github.com/gnr8/goextract/internal/handlers"
 	"github.com/gnr8/goextract/internal/load"
 	"github.com/gnr8/goextract/internal/routes"
+	"golang.org/x/tools/go/packages"
 )
 
 func TestParseScopesRequiresNamedFlags(t *testing.T) {
@@ -832,44 +833,106 @@ func TestLoadedHasCgoDistinguishesStdlibFromDependencyCgo(t *testing.T) {
 	}
 
 	// Build a pure-Go app importing a cgo dependency module; LoadedHasCgo must be true.
-	root := t.TempDir()
-	depDir := filepath.Join(root, "dep")
-	appDir := filepath.Join(root, "app")
-	if err := os.MkdirAll(depDir, 0o755); err != nil {
-		t.Fatal(err)
+	// Establish CGO_ENABLED=1 explicitly so running `CGO_ENABLED=0 go test ./...` still exercises
+	// cgo detection whenever a host C compiler is available, and skip only if none is installed.
+	t.Run("cgo-dependency", func(t *testing.T) {
+		ccCmd := exec.Command("go", "env", "CC")
+		ccCmd.Env = append(os.Environ(), "CGO_ENABLED=1")
+		ccOut, err := ccCmd.Output()
+		if err != nil {
+			t.Skipf("unable to query go env CC: %v", err)
+		}
+		ccFields := strings.Fields(string(ccOut))
+		if len(ccFields) == 0 {
+			t.Skip("go env CC is empty; skipping cgo dependency test")
+		}
+		if _, err := exec.LookPath(ccFields[0]); err != nil {
+			t.Skipf("C compiler %q not available on PATH: %v", ccFields[0], err)
+		}
+		t.Setenv("CGO_ENABLED", "1")
+
+		root := t.TempDir()
+		depDir := filepath.Join(root, "dep")
+		appDir := filepath.Join(root, "app")
+		if err := os.MkdirAll(depDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(appDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(depDir, "go.mod"), []byte("module example.org/cgodep\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(depDir, "dep.go"), []byte("package cgodep\n\n/*\n#define DEP_VAL 1\n*/\nimport \"C\"\n\nconst Val = int(C.DEP_VAL)\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte("module example.org/app\n\ngo 1.22\n\nrequire example.org/cgodep v0.0.0\n\nreplace example.org/cgodep => ../dep\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(appDir, "app.go"), []byte("package app\n\nimport \"example.org/cgodep\"\n\nvar _ = cgodep.Val\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cgoTmp, err := os.CreateTemp(t.TempDir(), "dep-cgo-*.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cgoTmp.Close()
+		if err := run(appDir, packageScopes{includeLoadedModules: true, compact: true, goroot: goroot}, cgoTmp); err != nil {
+			t.Fatalf("run app with cgo dep: %v", err)
+		}
+		cgoRaw, err := os.ReadFile(cgoTmp.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cgoDoc facts.GoFacts
+		if err := json.Unmarshal(cgoRaw, &cgoDoc); err != nil {
+			t.Fatalf("unmarshal cgo doc: %v", err)
+		}
+		if !cgoDoc.LoadedHasCgo {
+			t.Fatalf("app importing a cgo dependency must report LoadedHasCgo=true")
+		}
+	})
+}
+
+func TestLoadedHasCgoOfUnit(t *testing.T) {
+	goroot := filepath.Join(t.TempDir(), "goroot")
+	stdlibNet := &packages.Package{
+		PkgPath:         "net",
+		Dir:             filepath.Join(goroot, "src", "net"),
+		GoFiles:         []string{filepath.Join(goroot, "src", "net", "net.go")},
+		CompiledGoFiles: []string{"/gocache/cgo-net.go"},
+		Imports:         map[string]*packages.Package{"runtime/cgo": {PkgPath: "runtime/cgo", Dir: filepath.Join(goroot, "src", "runtime", "cgo")}},
 	}
-	if err := os.MkdirAll(appDir, 0o755); err != nil {
-		t.Fatal(err)
+	pureApp := &packages.Package{
+		PkgPath:         "example.org/app",
+		Dir:             "/work/app",
+		GoFiles:         []string{"/work/app/app.go"},
+		CompiledGoFiles: []string{"/work/app/app.go"},
+		Imports:         map[string]*packages.Package{"net": stdlibNet},
 	}
-	if err := os.WriteFile(filepath.Join(depDir, "go.mod"), []byte("module example.org/cgodep\n\ngo 1.22\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if loadedHasCgoOf(goroot, &load.Result{Packages: []*packages.Package{pureApp}}) {
+		t.Fatalf("pure-Go package importing GOROOT cgo stdlib must return false")
 	}
-	if err := os.WriteFile(filepath.Join(depDir, "dep.go"), []byte("package cgodep\n\n/*\n#define DEP_VAL 1\n*/\nimport \"C\"\n\nconst Val = int(C.DEP_VAL)\n"), 0o644); err != nil {
-		t.Fatal(err)
+
+	// Missing pkg.Dir must never fall back to GoFiles[0] to claim GOROOT exemption.
+	unknownDir := &packages.Package{
+		PkgPath:         "net",
+		Dir:             "",
+		GoFiles:         []string{filepath.Join(goroot, "src", "net", "net.go")},
+		CompiledGoFiles: []string{"/gocache/cgo-net.go"},
 	}
-	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte("module example.org/app\n\ngo 1.22\n\nrequire example.org/cgodep v0.0.0\n\nreplace example.org/cgodep => ../dep\n"), 0o644); err != nil {
-		t.Fatal(err)
+	if !loadedHasCgoOf(goroot, &load.Result{Packages: []*packages.Package{unknownDir}}) {
+		t.Fatalf("empty pkg.Dir must be treated conservatively as non-GOROOT")
 	}
-	if err := os.WriteFile(filepath.Join(appDir, "app.go"), []byte("package app\n\nimport \"example.org/cgodep\"\n\nvar _ = cgodep.Val\n"), 0o644); err != nil {
-		t.Fatal(err)
+
+	swigDep := &packages.Package{
+		PkgPath:         "example.org/swigdep",
+		Dir:             "/modcache/example.org/swigdep@v1.0.0",
+		GoFiles:         []string{"/modcache/example.org/swigdep@v1.0.0/s.go"},
+		CompiledGoFiles: []string{"/modcache/example.org/swigdep@v1.0.0/s.go"},
+		OtherFiles:      []string{"/modcache/example.org/swigdep@v1.0.0/s.swigcxx"},
 	}
-	cgoTmp, err := os.CreateTemp(t.TempDir(), "dep-cgo-*.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer cgoTmp.Close()
-	if err := run(appDir, packageScopes{includeLoadedModules: true, compact: true, goroot: goroot}, cgoTmp); err != nil {
-		t.Fatalf("run app with cgo dep: %v", err)
-	}
-	cgoRaw, err := os.ReadFile(cgoTmp.Name())
-	if err != nil {
-		t.Fatal(err)
-	}
-	var cgoDoc facts.GoFacts
-	if err := json.Unmarshal(cgoRaw, &cgoDoc); err != nil {
-		t.Fatalf("unmarshal cgo doc: %v", err)
-	}
-	if !cgoDoc.LoadedHasCgo {
-		t.Fatalf("app importing a cgo dependency must report LoadedHasCgo=true")
+	if !loadedHasCgoOf(goroot, &load.Result{Packages: []*packages.Package{swigDep}}) {
+		t.Fatalf("non-GOROOT dependency with .swigcxx must return true")
 	}
 }

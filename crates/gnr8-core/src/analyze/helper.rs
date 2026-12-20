@@ -342,11 +342,18 @@ impl Drop for TempGoEnvPin {
 }
 
 fn write_private_temp_goenv(bytes: &[u8]) -> Option<PathBuf> {
+    write_private_temp_goenv_in(&std::env::temp_dir(), bytes)
+}
+
+fn write_private_temp_goenv_in(raw_tmp: &std::path::Path, bytes: &[u8]) -> Option<PathBuf> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp = std::env::temp_dir();
+    let tmp = resolve_temp_dir(raw_tmp).ok()?;
+    if !tmp.is_absolute() {
+        return None;
+    }
     let pid = std::process::id();
     for _ in 0..16 {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -4189,14 +4196,21 @@ mod tests {
             drop(pin);
 
             // End-to-end bracket check through `run_goextract_with_identity`:
-            // unchanged GOENV passes; editing GOENV or unbounded GOENV invalidates the bracket.
+            // build the toolchain identity under `tracked.env` so ambient GOENV settings cannot
+            // cause a mismatch, then verify intact vs mutated vs unbounded snapshots.
             let mut identity =
                 super::super::goextract_identity(target_str, None).expect("identity");
             let tracked_env = root.join("tracked.env");
             std::fs::write(&tracked_env, b"# snapshot v1\n").expect("write tracked.env");
-            identity.toolchain.goenv = tracked_env.to_string_lossy().into_owned();
-            identity.toolchain.goenv_snapshot =
-                super::super::snapshot_goenv_file(&identity.toolchain.goenv, target_str);
+            let tracked_str = tracked_env.to_string_lossy().into_owned();
+            let tracked_snap = super::super::snapshot_goenv_file(&tracked_str, target_str);
+            let tracked_pin = super::super::TempGoEnvPin::from_snapshot(&tracked_snap);
+            identity.toolchain =
+                super::super::go_toolchain_with_pin("go", target_str, Some(&tracked_pin))
+                    .expect("toolchain under tracked.env");
+            identity.toolchain.goenv = tracked_str;
+            identity.toolchain.goenv_snapshot = tracked_snap;
+            drop(tracked_pin);
 
             let ok_run = super::super::run_goextract_with_identity(&identity, target_str, &[], &[])
                 .expect("extract with intact goenv");
@@ -4223,6 +4237,54 @@ mod tests {
                 "unbounded GOENV snapshot must decline caching"
             );
 
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn write_private_temp_goenv_resolves_relative_tmpdir_to_absolute_path() {
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-goenv-reltmp-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            let rel_tmp_dir = root.join("rel-tmp");
+            std::fs::create_dir_all(&rel_tmp_dir).expect("mkdir rel-tmp");
+            let cwd = std::env::current_dir().expect("cwd");
+            let rel_tmp = {
+                let cwd_comps: Vec<_> = cwd.components().collect();
+                let dst_comps: Vec<_> = rel_tmp_dir.components().collect();
+                if cwd_comps.first() == dst_comps.first() {
+                    let common = cwd_comps
+                        .iter()
+                        .zip(dst_comps.iter())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    let mut rel = std::path::PathBuf::new();
+                    for _ in common..cwd_comps.len() {
+                        rel.push("..");
+                    }
+                    for comp in &dst_comps[common..] {
+                        rel.push(comp.as_os_str());
+                    }
+                    assert!(
+                        !rel.is_absolute(),
+                        "constructed relative temp path must be relative: {rel:?}"
+                    );
+                    rel
+                } else {
+                    rel_tmp_dir.clone()
+                }
+            };
+            let abs_pin_path =
+                super::super::write_private_temp_goenv_in(&rel_tmp, b"GOFLAGS=-tags=reltmp\n")
+                    .expect("write temp goenv under relative dir");
+            assert!(
+                abs_pin_path.is_absolute(),
+                "temp GOENV pin path must be absolute even for relative TMPDIR: {abs_pin_path:?}"
+            );
+            let _ = std::fs::remove_file(&abs_pin_path);
             let _ = std::fs::remove_dir_all(&root);
         }
     }
