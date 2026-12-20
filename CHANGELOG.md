@@ -29,15 +29,19 @@ must move the minor version.
 - **Narrowed Go source-cache hashing and TOCTOU-bracketed local replacement validation.** `GoGin`
   source caching now hashes only the `go/build`-visible header of valid `*_test.go` files
   (build constraints, `package`, and `import` declarations, failing closed to full-file hashing on
-  malformed headers, `"embed"`/`"C"` imports, or scopes with production cgo sources), records the
-  resolved module closure via `goextract --include-loaded-modules --goroot <dir> --gomodcache <dir>`
-  so edits to unimported external `replace` directories remain cache hits while used, overlapping,
-  or stdlib-shadowing replacements invalidate accurately, tracks `vendor/` directory presence while
-  declining symlinked `vendor` trees and unbounded/unnormalized patterns, brackets pre/post
-  extraction digests before writing to cache or `Store`, verifies every loaded non-`GOROOT` /
-  non-`GOMODCACHE` package directory against walked directories, handles unwalked directory symlinks
+  malformed headers, `"embed"`/`"C"` imports, or scopes with production cgo/SWIG sources — without
+  falsely triggering on standalone `.c`/`.h` files), records the resolved module closure via
+  `goextract --include-loaded-modules --goroot <dir> --gomodcache <dir>` so edits to unimported
+  external `replace` directories remain cache hits while used, overlapping, cgo-scope, or
+  stdlib-shadowing replacements invalidate accurately, tracks `vendor/` and explicit relative
+  pattern directory presence while declining symlinked `vendor` trees, active `GOWORK`, external
+  `GOFLAGS` (`-overlay`/`-modfile`/`-toolexec`), skipped-directory imports, and
+  unbounded/unnormalized patterns, brackets pre/post extraction digests before writing to cache or
+  `Store`, verifies every loaded non-`GOROOT` / non-`GOMODCACHE` package directory against walked
+  directories, hashes dangling symlinks outside `vendor` and handles unwalked directory symlinks
   (such as `node_modules` / pnpm trees) without descending while preserving cross-checkout `Store`
-  sharing for relative symlinks, and uses bounded no-follow atomic I/O for local cache entries.
+  sharing for portable graphs and relative symlinks (keeping non-portable absolute provenance in
+  the project-local cache only), and uses bounded no-follow atomic I/O for local cache entries.
 - **Persisted integrity-checked `goextract` helper binaries and normalized `GOFLAGS` cache identity.**
   `goextract` helper binaries are persisted under `helpers/goextract/` in `GNR8_CACHE_STORE` under
   content-addressed filenames (`goextract-<hash>`), serialized with a per-key build lock and

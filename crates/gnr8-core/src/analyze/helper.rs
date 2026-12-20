@@ -132,6 +132,13 @@ impl ExtractorIdentity {
         &self.toolchain.gowork
     }
 
+    /// Whether the analyzed module's effective `GOFLAGS` configures an external input/remapping
+    /// flag (`-overlay`, `-modfile`, `-toolexec`, `-C`) or malformed quoting whose surface cannot
+    /// be bounded by the module tree.
+    pub(crate) fn has_uncacheable_goflags(&self) -> bool {
+        self.toolchain.has_uncacheable_goflags
+    }
+
     /// Build an identity from literal values, without a toolchain or a compiled binary.
     ///
     /// The cache key is a pure function of these two strings and the analyzed tree, so a test
@@ -139,14 +146,15 @@ impl ExtractorIdentity {
     /// proves it on a machine with no `go` at all.
     #[cfg(test)]
     pub(crate) fn for_test(binary_hash: &str, module_toolchain: &str) -> Self {
-        Self::for_test_with_gowork(binary_hash, module_toolchain, "")
+        Self::for_test_with_env(binary_hash, module_toolchain, "", false)
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test_with_gowork(
+    pub(crate) fn for_test_with_env(
         binary_hash: &str,
         module_toolchain: &str,
         gowork: &str,
+        has_uncacheable_goflags: bool,
     ) -> Self {
         Self {
             toolchain: GoToolchain {
@@ -165,6 +173,7 @@ impl ExtractorIdentity {
                 goroot: String::new(),
                 gomodcache: String::new(),
                 gowork: gowork.to_string(),
+                has_uncacheable_goflags,
             },
             binary: PathBuf::new(),
             binary_len: 0,
@@ -377,6 +386,10 @@ struct GoToolchain {
     /// governs the target; otherwise a workspace path, including one configured via `go env -w`).
     /// Excluded from cache identity keys.
     gowork: String,
+    /// Whether the target's effective `GOFLAGS` (from env or `go env -w`) configures external
+    /// remapping/override flags (`-overlay`, `-modfile`, `-toolexec`, `-C`) or malformed quoting.
+    /// Excluded from cache identity keys (active flags decline Go source caching).
+    has_uncacheable_goflags: bool,
 }
 
 /// All Go architecture feature build-tag settings (`go help buildconstraint`).
@@ -662,6 +675,26 @@ fn normalize_goflags_for_identity(raw: &str) -> String {
     join_go_quoted(&kept).unwrap_or_else(|| raw.to_string())
 }
 
+/// Whether a `GOFLAGS` value configures external input/remapping flags (`-overlay`, `-modfile`,
+/// `-toolexec`, `-C`) or malformed quoting that makes the module's input surface unprovable.
+fn goflags_declines_source_cache(raw: &str) -> bool {
+    let trimmed = raw.trim_matches(|ch: char| ch.is_ascii() && is_go_space_byte(ch as u8));
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(tokens) = split_go_quoted(trimmed) else {
+        return true;
+    };
+    tokens.iter().any(|token| {
+        let stripped = token
+            .strip_prefix("--")
+            .or_else(|| token.strip_prefix('-'))
+            .unwrap_or("");
+        let name = stripped.split_once('=').map_or(stripped, |(k, _)| k);
+        matches!(name, "overlay" | "modfile" | "toolexec" | "C")
+    })
+}
+
 /// The [`GoToolchain`] a [`GO_ENV_SETTINGS`] `go env -json` reading describes.
 ///
 /// Pure so the real-world readings — including an unset `GOTOOLCHAIN` — are testable on a machine
@@ -728,6 +761,7 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let has_uncacheable_goflags = goflags_declines_source_cache(value("GOFLAGS"));
     Ok(GoToolchain {
         version,
         selection,
@@ -739,6 +773,7 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         goroot,
         gomodcache,
         gowork,
+        has_uncacheable_goflags,
     })
 }
 
@@ -3730,6 +3765,90 @@ mod tests {
                 );
             }
             let _ = (&guard, &temp_base);
+        }
+
+        #[test]
+        fn build_goextract_invocation_passes_goroot_gomodcache_and_loaded_modules() {
+            let cmd = super::super::build_goextract_invocation(
+                std::path::Path::new("/bin/goextract"),
+                "/work/svc",
+                "/usr/local/go",
+                "/cache/gomod",
+                &["./routes/...".to_string()],
+                &["./schemas/...".to_string()],
+            );
+            let args: Vec<String> = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(
+                args,
+                vec![
+                    "/work/svc",
+                    "--compact",
+                    "--include-loaded-modules",
+                    "--goroot",
+                    "/usr/local/go",
+                    "--gomodcache",
+                    "/cache/gomod",
+                    "--route-package",
+                    "./routes/...",
+                    "--schema-package",
+                    "./schemas/...",
+                ]
+            );
+        }
+
+        #[test]
+        fn goflags_declines_source_cache_detects_external_flags_and_malformed_quotes() {
+            use super::super::goflags_declines_source_cache;
+
+            assert!(!goflags_declines_source_cache(""));
+            assert!(!goflags_declines_source_cache("-mod=readonly -p=4"));
+            assert!(!goflags_declines_source_cache("-tags=overlay"));
+            assert!(goflags_declines_source_cache("-overlay=/tmp/o.json"));
+            assert!(goflags_declines_source_cache("--overlay=/tmp/o.json"));
+            assert!(goflags_declines_source_cache(
+                "-p=4 '-overlay=/tmp/with space/o.json'"
+            ));
+            assert!(goflags_declines_source_cache("-overlay /tmp/o.json"));
+            assert!(goflags_declines_source_cache("-modfile=../alt.mod"));
+            assert!(goflags_declines_source_cache("--modfile ../alt.mod"));
+            assert!(goflags_declines_source_cache("-toolexec=/bin/wrap"));
+            assert!(goflags_declines_source_cache("'-overlay=/unterminated"));
+
+            // Also confirm `go_toolchain_from_env` wires `GOFLAGS` into `has_uncacheable_goflags`.
+            let overlay_json = r#"{
+                "GOVERSION": "go1.26.2",
+                "GOOS": "linux",
+                "GOARCH": "amd64",
+                "GOHOSTOS": "linux",
+                "GOHOSTARCH": "amd64",
+                "GOTOOLCHAIN": "auto",
+                "GOFLAGS": "-overlay=/tmp/overlay.json",
+                "GOEXPERIMENT": "",
+                "GOFIPS140": "",
+                "GO111MODULE": "on",
+                "CGO_ENABLED": "1",
+                "GO386": "sse2",
+                "GOAMD64": "v1",
+                "GOARM": "7",
+                "GOARM64": "v8.0",
+                "GOMIPS": "hardfloat",
+                "GOMIPS64": "hardfloat",
+                "GOPPC64": "power8",
+                "GORISCV64": "rva20u64",
+                "GOWASM": "",
+                "GOROOT": "/usr/local/go",
+                "GOMODCACHE": "/home/user/go/pkg/mod",
+                "GOWORK": ""
+            }"#;
+            let tc_overlay = go_toolchain_from_env(overlay_json).expect("parse overlay env");
+            assert!(tc_overlay.has_uncacheable_goflags);
+
+            let clean_json = overlay_json.replace("-overlay=/tmp/overlay.json", "-mod=readonly");
+            let tc_clean = go_toolchain_from_env(&clean_json).expect("parse clean env");
+            assert!(!tc_clean.has_uncacheable_goflags);
         }
     }
 }
