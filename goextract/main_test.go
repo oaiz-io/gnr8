@@ -28,6 +28,8 @@ func TestParseScopesRequiresNamedFlags(t *testing.T) {
 		"--include-loaded-modules",
 		"--goroot",
 		"/usr/local/go",
+		"--gomodcache",
+		"/tmp/gomodcache",
 	})
 	if err != nil {
 		t.Fatalf("parse named scopes: %v", err)
@@ -47,9 +49,15 @@ func TestParseScopesRequiresNamedFlags(t *testing.T) {
 	if scopes.goroot != "/usr/local/go" {
 		t.Fatalf("goroot: %q", scopes.goroot)
 	}
+	if scopes.gomodcache != "/tmp/gomodcache" {
+		t.Fatalf("gomodcache: %q", scopes.gomodcache)
+	}
 
 	if _, err := parseScopes([]string{"--goroot"}); err == nil {
 		t.Fatal("--goroot without directory must be rejected")
+	}
+	if _, err := parseScopes([]string{"--gomodcache"}); err == nil {
+		t.Fatal("--gomodcache without directory must be rejected")
 	}
 	if _, err := parseScopes([]string{"./internal/http/..."}); err == nil {
 		t.Fatal("positional package scope must be rejected")

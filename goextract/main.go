@@ -5,7 +5,7 @@
 //
 // Usage:
 //
-//	goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>] [--compact] [--include-loaded-modules] [--goroot <dir>]
+//	goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>] [--compact] [--include-loaded-modules] [--goroot <dir>] [--gomodcache <dir>]
 //
 // 02-01 extracts DTO struct/enum schemas + float64/free-form-map diagnostics.
 // Routes/handlers (02-02) and the Rust ApiGraph/inspect (02-03) build on this.
@@ -32,7 +32,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>] [--compact] [--include-loaded-modules] [--goroot <dir>]")
+		fmt.Fprintln(os.Stderr, "usage: goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>] [--compact] [--include-loaded-modules] [--goroot <dir>] [--gomodcache <dir>]")
 		os.Exit(1)
 	}
 	targetDir := os.Args[1]
@@ -54,6 +54,7 @@ type packageScopes struct {
 	compact              bool
 	includeLoadedModules bool
 	goroot               string
+	gomodcache           string
 }
 
 func parseScopes(args []string) (packageScopes, error) {
@@ -82,6 +83,12 @@ func parseScopes(args []string) (packageScopes, error) {
 				return scopes, fmt.Errorf("--goroot requires a directory")
 			}
 			scopes.goroot = args[i]
+		case "--gomodcache":
+			i++
+			if i >= len(args) {
+				return scopes, fmt.Errorf("--gomodcache requires a directory")
+			}
+			scopes.gomodcache = args[i]
 		default:
 			return scopes, fmt.Errorf("unknown argument %q", args[i])
 		}
@@ -158,7 +165,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		loadedPackagePaths []string
 	)
 	if scopes.includeLoadedModules {
-		loadedPackageDirs = loadedPackageDirsOf(targetDir, scopes.goroot, routeRes, schemaRes)
+		loadedPackageDirs = loadedPackageDirsOf(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
 		loadedPackagePaths = loadedPackagePathsOf(routeRes, schemaRes)
 		if len(routeRes.Errors) == 0 && len(schemaRes.Errors) == 0 {
 			loadedModules = loadedModulesOf(routeRes, schemaRes)
@@ -245,69 +252,64 @@ func isPathUnderDir(path, root string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
-// loadedPackageDirsOf returns the distinct local source directories of every loaded package
-// belonging to the main module, a local filesystem replacement, the target tree itself, or a
-// non-module source package (such as `command-line-arguments` file patterns or GOPATH packages).
-// Standard-library packages under `goroot` and versioned remote module cache packages are excluded.
-func loadedPackageDirsOf(targetDir, goroot string, results ...*load.Result) []string {
-	cleanGoroot := ""
-	evalGoroot := ""
-	if goroot != "" {
-		cleanGoroot = filepath.Clean(goroot)
-		if resolved, err := filepath.EvalSymlinks(cleanGoroot); err == nil {
-			evalGoroot = filepath.Clean(resolved)
+// loadedPackageDirsOf returns the distinct source directories of every loaded package outside
+// `goroot` and immutable versioned remote module-cache directories under `gomodcache`.
+//
+// Reporting every non-GOROOT, non-GOMODCACHE directory (including main-module, local-replace,
+// vendored, and non-module `command-line-arguments` packages regardless of whether `targetDir` is a
+// subdirectory of the module root) guarantees the host verifies every local or vendored source dir
+// against its walked directories.
+func loadedPackageDirsOf(goroot, gomodcache string, results ...*load.Result) []string {
+	cleanAndEval := func(dir string) (string, string) {
+		if dir == "" {
+			return "", ""
 		}
+		clean := filepath.Clean(dir)
+		eval := ""
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+			eval = filepath.Clean(resolved)
+		}
+		return clean, eval
 	}
-	cleanTargetDir := ""
-	evalTargetDir := ""
-	if targetDir != "" {
-		cleanTargetDir = filepath.Clean(targetDir)
-		if abs, err := filepath.Abs(cleanTargetDir); err == nil {
-			cleanTargetDir = filepath.Clean(abs)
-		}
-		if resolved, err := filepath.EvalSymlinks(cleanTargetDir); err == nil {
-			evalTargetDir = filepath.Clean(resolved)
-		}
-	}
-	isUnderGoroot := func(clean string) bool {
-		if cleanGoroot == "" {
+	cleanGoroot, evalGoroot := cleanAndEval(goroot)
+	cleanGomodcache, evalGomodcache := cleanAndEval(gomodcache)
+
+	isUnder := func(clean, base, evalBase string) bool {
+		if base == "" {
 			return false
 		}
-		if isPathUnderDir(clean, cleanGoroot) {
+		if isPathUnderDir(clean, base) {
 			return true
 		}
-		if evalGoroot != "" && isPathUnderDir(clean, evalGoroot) {
-			return true
-		}
-		return false
+		return evalBase != "" && isPathUnderDir(clean, evalBase)
 	}
+	isRemoteCachedModule := func(pkg *packages.Package) bool {
+		if cleanGomodcache == "" || pkg.Module == nil {
+			return false
+		}
+		if pkg.Module.Main {
+			return false
+		}
+		if pkg.Module.Replace != nil && pkg.Module.Replace.Version == "" {
+			return false
+		}
+		return pkg.Module.Version != ""
+	}
+
 	seen := map[string]bool{}
 	visited := map[*packages.Package]bool{}
-	recordDir := func(dir string) {
+	recordDir := func(pkg *packages.Package, dir string) {
 		if dir == "" {
 			return
 		}
 		clean := filepath.Clean(dir)
-		if isUnderGoroot(clean) {
+		if isUnder(clean, cleanGoroot, evalGoroot) {
+			return
+		}
+		if isRemoteCachedModule(pkg) && isUnder(clean, cleanGomodcache, evalGomodcache) {
 			return
 		}
 		seen[clean] = true
-	}
-	isLocalPackage := func(pkg *packages.Package) bool {
-		if pkg.Module == nil {
-			return true
-		}
-		if pkg.Module.Main {
-			return true
-		}
-		if pkg.Module.Replace != nil && pkg.Module.Replace.Version == "" {
-			return true
-		}
-		if pkg.Dir != "" && (isPathUnderDir(pkg.Dir, cleanTargetDir) ||
-			(evalTargetDir != "" && isPathUnderDir(pkg.Dir, evalTargetDir))) {
-			return true
-		}
-		return false
 	}
 	var visit func(*packages.Package)
 	visit = func(pkg *packages.Package) {
@@ -315,14 +317,12 @@ func loadedPackageDirsOf(targetDir, goroot string, results ...*load.Result) []st
 			return
 		}
 		visited[pkg] = true
-		if isLocalPackage(pkg) {
-			recordDir(pkg.Dir)
-			for _, f := range pkg.GoFiles {
-				recordDir(filepath.Dir(f))
-			}
-			for _, f := range pkg.OtherFiles {
-				recordDir(filepath.Dir(f))
-			}
+		recordDir(pkg, pkg.Dir)
+		for _, f := range pkg.GoFiles {
+			recordDir(pkg, filepath.Dir(f))
+		}
+		for _, f := range pkg.OtherFiles {
+			recordDir(pkg, filepath.Dir(f))
 		}
 		for _, imp := range pkg.Imports {
 			visit(imp)

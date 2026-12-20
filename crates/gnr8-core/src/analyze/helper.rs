@@ -139,6 +139,15 @@ impl ExtractorIdentity {
     /// proves it on a machine with no `go` at all.
     #[cfg(test)]
     pub(crate) fn for_test(binary_hash: &str, module_toolchain: &str) -> Self {
+        Self::for_test_with_gowork(binary_hash, module_toolchain, "")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_gowork(
+        binary_hash: &str,
+        module_toolchain: &str,
+        gowork: &str,
+    ) -> Self {
         Self {
             toolchain: GoToolchain {
                 version: module_toolchain
@@ -154,7 +163,8 @@ impl ExtractorIdentity {
                 helper_identity: module_toolchain.to_string(),
                 helper_download_env: Vec::new(),
                 goroot: String::new(),
-                gowork: String::new(),
+                gomodcache: String::new(),
+                gowork: gowork.to_string(),
             },
             binary: PathBuf::new(),
             binary_len: 0,
@@ -208,6 +218,7 @@ fn build_goextract_invocation(
     binary: &std::path::Path,
     target_dir: &str,
     goroot: &str,
+    gomodcache: &str,
     route_patterns: &[String],
     schema_patterns: &[String],
 ) -> Command {
@@ -217,6 +228,9 @@ fn build_goextract_invocation(
     cmd.arg("--include-loaded-modules");
     if !goroot.is_empty() {
         cmd.args(["--goroot", goroot]);
+    }
+    if !gomodcache.is_empty() {
+        cmd.args(["--gomodcache", gomodcache]);
     }
     for pattern in route_patterns {
         cmd.args(["--route-package", pattern]);
@@ -245,6 +259,7 @@ pub(crate) fn run_goextract_with_identity(
         &identity.binary,
         target_dir,
         &identity.toolchain.goroot,
+        &identity.toolchain.gomodcache,
         route_patterns,
         schema_patterns,
     )) {
@@ -269,6 +284,7 @@ pub(crate) fn run_goextract_with_identity(
                 &staged,
                 target_dir,
                 &identity.toolchain.goroot,
+                &identity.toolchain.gomodcache,
                 route_patterns,
                 schema_patterns,
             ))?
@@ -353,6 +369,10 @@ struct GoToolchain {
     /// packages are excluded from `loaded_package_dirs` without calling deprecated
     /// `runtime.GOROOT()`). Excluded from cache identity keys.
     goroot: String,
+    /// The target toolchain's `GOMODCACHE` (passed to `goextract --gomodcache` so versioned
+    /// immutable remote module-cache directories are excluded from `loaded_package_dirs` while
+    /// vendored and local directories are always reported). Excluded from cache identity keys.
+    gomodcache: String,
     /// The target toolchain's effective `GOWORK` reading (empty or `"off"` when no Go workspace
     /// governs the target; otherwise a workspace path, including one configured via `go env -w`).
     /// Excluded from cache identity keys.
@@ -698,6 +718,11 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let gomodcache = env_map
+        .get("GOMODCACHE")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let gowork = env_map
         .get("GOWORK")
         .and_then(serde_json::Value::as_str)
@@ -712,6 +737,7 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         helper_identity,
         helper_download_env,
         goroot,
+        gomodcache,
         gowork,
     })
 }
@@ -2927,6 +2953,10 @@ mod tests {
             assert!(
                 !tc_with_proxy.goroot.is_empty(),
                 "probed Go toolchain must capture GOROOT for stdlib exclusion"
+            );
+            assert!(
+                !tc_with_proxy.gomodcache.is_empty(),
+                "probed Go toolchain must capture GOMODCACHE for remote module cache exclusion"
             );
 
             // Applying helper build env under GOENV=off must preserve the user's GOPROXY,
