@@ -284,6 +284,7 @@ pub(crate) fn build_graph_for_lang(
 
 /// The graph extracted by `goextract` together with the resolved module closure when loading
 /// succeeded without package-loader errors.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct LoadedGoGraph {
     pub(crate) graph: crate::graph::ApiGraph,
     pub(crate) loaded_modules: Vec<String>,
@@ -292,11 +293,10 @@ pub(crate) struct LoadedGoGraph {
     pub(crate) loaded_gomodcache_rel_dirs: Vec<String>,
     pub(crate) loaded_gomodcache_meta_rel_paths: Vec<String>,
     pub(crate) loaded_gomodcache_shadow_rel_paths: Vec<String>,
-    pub(crate) loaded_goroot_embed_rel_files: Vec<String>,
-    pub(crate) loaded_gomodcache_embed_rel_files: Vec<String>,
     pub(crate) loaded_external_deps_digest: String,
     pub(crate) loaded_package_paths: Vec<String>,
     pub(crate) loaded_has_cgo: bool,
+    pub(crate) loaded_has_embed: bool,
     pub(crate) loaded_has_adjusted_positions: bool,
     pub(crate) env_bracket_valid: bool,
 }
@@ -332,11 +332,10 @@ pub(crate) fn build_go_graph_with_package_scopes(
         loaded_gomodcache_rel_dirs: extracted.loaded_gomodcache_rel_dirs,
         loaded_gomodcache_meta_rel_paths: extracted.loaded_gomodcache_meta_rel_paths,
         loaded_gomodcache_shadow_rel_paths: extracted.loaded_gomodcache_shadow_rel_paths,
-        loaded_goroot_embed_rel_files: extracted.loaded_goroot_embed_rel_files,
-        loaded_gomodcache_embed_rel_files: extracted.loaded_gomodcache_embed_rel_files,
         loaded_external_deps_digest: extracted.loaded_external_deps_digest,
         loaded_package_paths: extracted.loaded_package_paths,
         loaded_has_cgo: extracted.loaded_has_cgo,
+        loaded_has_embed: extracted.loaded_has_embed,
         loaded_has_adjusted_positions: extracted.loaded_has_adjusted_positions,
         env_bracket_valid: extracted.env_bracket_valid,
     })

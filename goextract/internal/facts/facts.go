@@ -39,11 +39,10 @@ type GoFacts struct {
 	LoadedGomodcacheRelDirs        []string         `json:"loaded_gomodcache_rel_dirs,omitempty"`
 	LoadedGomodcacheMetaRelPaths   []string         `json:"loaded_gomodcache_meta_rel_paths,omitempty"`
 	LoadedGomodcacheShadowRelPaths []string         `json:"loaded_gomodcache_shadow_rel_paths,omitempty"`
-	LoadedGorootEmbedRelFiles      []string         `json:"loaded_goroot_embed_rel_files,omitempty"`
-	LoadedGomodcacheEmbedRelFiles  []string         `json:"loaded_gomodcache_embed_rel_files,omitempty"`
 	LoadedExternalDepsDigest       string           `json:"loaded_external_deps_digest,omitempty"`
 	LoadedPackagePaths             []string         `json:"loaded_package_paths,omitempty"`
 	LoadedHasCgo                   bool             `json:"loaded_has_cgo,omitempty"`
+	LoadedHasEmbed                 bool             `json:"loaded_has_embed,omitempty"`
 	LoadedHasAdjustedPositions     bool             `json:"loaded_has_adjusted_positions,omitempty"`
 	Routes                         []RouteFact      `json:"routes"`
 	Schemas                        []SchemaFact     `json:"schemas"`
@@ -393,8 +392,6 @@ func sortDoc(doc *GoFacts) {
 	doc.LoadedGomodcacheRelDirs = sortDedupStrings(doc.LoadedGomodcacheRelDirs)
 	doc.LoadedGomodcacheMetaRelPaths = sortDedupStrings(doc.LoadedGomodcacheMetaRelPaths)
 	doc.LoadedGomodcacheShadowRelPaths = sortDedupStrings(doc.LoadedGomodcacheShadowRelPaths)
-	doc.LoadedGorootEmbedRelFiles = sortDedupStrings(doc.LoadedGorootEmbedRelFiles)
-	doc.LoadedGomodcacheEmbedRelFiles = sortDedupStrings(doc.LoadedGomodcacheEmbedRelFiles)
 	doc.LoadedPackagePaths = sortDedupStrings(doc.LoadedPackagePaths)
 	sort.Slice(doc.Schemas, func(i, j int) bool {
 		return doc.Schemas[i].ID < doc.Schemas[j].ID

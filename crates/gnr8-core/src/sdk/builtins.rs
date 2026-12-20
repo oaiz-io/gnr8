@@ -505,6 +505,9 @@ fn commit_go_gin_cache(
     route_package_patterns: &[String],
     schema_package_patterns: &[String],
 ) {
+    if loaded.loaded_has_embed || loaded.loaded_external_deps_digest.is_empty() {
+        return;
+    }
     let Some((resolved_closure, used_replacements)) = verify_go_gin_cache_bracket(
         resolved,
         cx,
@@ -521,9 +524,6 @@ fn commit_go_gin_cache(
     ) else {
         return;
     };
-    if loaded.loaded_external_deps_digest.is_empty() {
-        return;
-    }
     let Some(external_root_deps) = compute_external_root_deps_digest(
         extractor.goroot(),
         &loaded.loaded_goroot_rel_dirs,
@@ -532,8 +532,6 @@ fn commit_go_gin_cache(
         &loaded.loaded_gomodcache_meta_rel_paths,
         &loaded.loaded_package_paths,
         &loaded.loaded_gomodcache_shadow_rel_paths,
-        &loaded.loaded_goroot_embed_rel_files,
-        &loaded.loaded_gomodcache_embed_rel_files,
     ) else {
         return;
     };
@@ -564,7 +562,7 @@ fn single_input_cache_root(
 }
 
 /// The envelope schema version for a stored Go source-analysis graph.
-const GO_GIN_SOURCE_CACHE_VERSION: u32 = 7;
+const GO_GIN_SOURCE_CACHE_VERSION: u32 = 8;
 
 /// Relative path segments beneath `project_root` for project-local Go source cache entries.
 const GO_GIN_LOCAL_CACHE_SEGMENTS: [&str; 4] = [
@@ -630,32 +628,24 @@ struct ExternalRootDepsDigest {
     gomodcache_meta_rel_paths: Vec<String>,
     goroot_shadow_paths: Vec<String>,
     gomodcache_shadow_rel_paths: Vec<String>,
-    #[serde(default)]
-    goroot_embed_rel_files: Vec<String>,
-    #[serde(default)]
-    gomodcache_embed_rel_files: Vec<String>,
     digest: String,
 }
 
 impl ExternalRootDepsDigest {
     fn empty() -> Self {
         let mut h = Sha256::new();
-        h.update(b"gnr8-go-ext-deps-v5\0");
+        h.update(b"gnr8-go-ext-deps-v6\0");
         h.update(b"goroot-dirs\0");
         h.update(b"gomodcache-dirs\0");
         h.update(b"gomodcache-meta\0");
         h.update(b"goroot-shadow\0");
         h.update(b"gomodcache-shadow\0");
-        h.update(b"goroot-embeds\0");
-        h.update(b"gomodcache-embeds\0");
         Self {
             goroot_rel_dirs: Vec::new(),
             gomodcache_rel_dirs: Vec::new(),
             gomodcache_meta_rel_paths: Vec::new(),
             goroot_shadow_paths: Vec::new(),
             gomodcache_shadow_rel_paths: Vec::new(),
-            goroot_embed_rel_files: Vec::new(),
-            gomodcache_embed_rel_files: Vec::new(),
             digest: h.finalize_hex(),
         }
     }
@@ -1056,18 +1046,6 @@ fn parse_local_replacements(scope: &Path) -> Option<Vec<LocalReplacement>> {
     parse_local_replacements_in_file(&scope.join("go.mod"), scope)
 }
 
-pub(crate) fn parse_local_replacements_from_file(
-    go_mod_path: &Path,
-    scope: &Path,
-) -> Option<Vec<(String, PathBuf)>> {
-    Some(
-        parse_local_replacements_in_file(go_mod_path, scope)?
-            .into_iter()
-            .map(|r| (r.module_path, r.dir))
-            .collect(),
-    )
-}
-
 pub(crate) fn escape_go_mod_cache_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -1153,48 +1131,79 @@ pub(crate) fn parse_go_mod_remote_requires(go_mod_path: &Path) -> Option<Vec<(St
     Some(out)
 }
 
-pub(crate) struct GoWorkDirectives {
-    pub(crate) use_dirs: Vec<PathBuf>,
-    pub(crate) local_reps: Vec<(String, PathBuf)>,
-    pub(crate) remote_reps: Vec<(String, String)>,
+fn parse_go_version_pair(raw: &str) -> Option<(u32, u32)> {
+    let mut parts = raw.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
 }
 
-/// Parse `use` member directories and local `replace` directives from a `go.work` file using the
-/// same quote- and BOM-aware tokenizer as `go.mod`.
-pub(crate) fn parse_go_work_directives(gowork_path: &Path) -> Option<GoWorkDirectives> {
-    let base_dir = gowork_path.parent()?;
+fn record_structured_replace(
+    toks: &[String],
+    base_dir: &Path,
+    exact_replaces: &mut HashMap<(String, String), GoModReplaceDest>,
+    any_replaces: &mut HashMap<String, GoModReplaceDest>,
+) {
+    let Some(arrow) = toks.iter().position(|t| t == "=>") else {
+        return;
+    };
+    if arrow < 1 || arrow + 1 >= toks.len() {
+        return;
+    }
+    let old_mod = toks[0].clone();
+    let old_ver = (arrow >= 2).then(|| toks[1].clone());
+    let rhs = &toks[arrow + 1..];
+    let dest = if rhs.len() == 1 || is_local_module_path(&rhs[0]) {
+        let target = Path::new(&rhs[0]);
+        let resolved = if target.is_absolute() {
+            crate::analyze::helper::lexical_clean_path(target)
+        } else {
+            crate::analyze::helper::lexical_clean_path(&base_dir.join(target))
+        };
+        GoModReplaceDest::Local(resolved)
+    } else if rhs.len() >= 2 && rhs[1].starts_with('v') {
+        GoModReplaceDest::Remote(rhs[0].clone(), rhs[1].clone())
+    } else {
+        return;
+    };
+    if let Some(ver) = old_ver {
+        exact_replaces.insert((old_mod, ver), dest);
+    } else {
+        any_replaces.insert(old_mod, dest);
+    }
+}
+
+pub(crate) struct GoWorkDirectives {
+    pub(crate) go_version: Option<(u32, u32)>,
+    pub(crate) use_dirs: Vec<PathBuf>,
+    pub(crate) exact_replaces: HashMap<(String, String), GoModReplaceDest>,
+    pub(crate) any_replaces: HashMap<String, GoModReplaceDest>,
+}
+
+/// Parse `go`, `use`, and structured `replace` directives from a `go.work` file using `base_dir`
+/// as the logical workspace directory (supporting overlaid `go.work` files).
+pub(crate) fn parse_go_work_directives(
+    gowork_path: &Path,
+    base_dir: &Path,
+) -> Option<GoWorkDirectives> {
     let NonblockingFileRead::Bytes(bytes) = read_regular_file_nonblocking(gowork_path) else {
         return None;
     };
     let raw = String::from_utf8(bytes).ok()?;
     let text = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+    let mut go_version = None;
     let mut use_dirs = Vec::new();
-    let mut local_reps = Vec::new();
-    let mut remote_reps = Vec::new();
+    let mut exact_replaces = HashMap::new();
+    let mut any_replaces = HashMap::new();
     let mut in_use = false;
     let mut in_rep = false;
     let resolve_use = |raw_dir: &str| {
         let p = Path::new(raw_dir);
         if p.is_absolute() {
-            normalize_lexical_go_path(p)
+            crate::analyze::helper::lexical_clean_path(p)
         } else {
-            resolved_lexically(base_dir, p)
+            crate::analyze::helper::lexical_clean_path(&base_dir.join(p))
         }
-    };
-    let mut push_replace = |toks: &[String]| match parse_replace_spec(toks, base_dir) {
-        ParsedReplaceSpec::Local(rep) => local_reps.push((rep.module_path, rep.dir)),
-        ParsedReplaceSpec::Remote => {
-            if let Some(arrow) = toks.iter().position(|t| t == "=>") {
-                let rhs = &toks[arrow + 1..];
-                if rhs.len() == 2 {
-                    remote_reps.push((rhs[0].clone(), rhs[1].clone()));
-                    if let Some(lhs_mod) = toks.first() {
-                        remote_reps.push((lhs_mod.clone(), format!("{}@{}", rhs[0], rhs[1])));
-                    }
-                }
-            }
-        }
-        ParsedReplaceSpec::Malformed => {}
     };
     for line in text.lines() {
         let tokens = tokenize_go_mod_line(line)?;
@@ -1213,11 +1222,18 @@ pub(crate) fn parse_go_work_directives(gowork_path: &Path) -> Option<GoWorkDirec
             if tokens[0] == ")" {
                 in_rep = false;
             } else {
-                push_replace(&tokens);
+                record_structured_replace(
+                    &tokens,
+                    base_dir,
+                    &mut exact_replaces,
+                    &mut any_replaces,
+                );
             }
             continue;
         }
-        if tokens[0] == "use" {
+        if tokens[0] == "go" && tokens.len() >= 2 {
+            go_version = parse_go_version_pair(&tokens[1]);
+        } else if tokens[0] == "use" {
             if tokens.len() == 2 && tokens[1] == "(" {
                 in_use = true;
             } else if tokens.len() >= 4
@@ -1235,37 +1251,28 @@ pub(crate) fn parse_go_work_directives(gowork_path: &Path) -> Option<GoWorkDirec
                 && tokens[1] == "("
                 && tokens.last().map(String::as_str) == Some(")")
             {
-                push_replace(&tokens[2..tokens.len() - 1]);
-            } else {
-                push_replace(&tokens[1..]);
+                record_structured_replace(
+                    &tokens[2..tokens.len() - 1],
+                    base_dir,
+                    &mut exact_replaces,
+                    &mut any_replaces,
+                );
+            } else if tokens.len() >= 3 {
+                record_structured_replace(
+                    &tokens[1..],
+                    base_dir,
+                    &mut exact_replaces,
+                    &mut any_replaces,
+                );
             }
         }
     }
     Some(GoWorkDirectives {
+        go_version,
         use_dirs,
-        local_reps,
-        remote_reps,
+        exact_replaces,
+        any_replaces,
     })
-}
-
-/// Parse the `go <major>.<minor>` version directive from a `go.mod` file, or `None` if omitted
-/// or unreadable.
-pub(crate) fn parse_go_mod_go_version(go_mod_path: &Path) -> Option<(u32, u32)> {
-    let NonblockingFileRead::Bytes(bytes) = read_regular_file_nonblocking(go_mod_path) else {
-        return None;
-    };
-    let raw = String::from_utf8(bytes).ok()?;
-    let text = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-    for line in text.lines() {
-        let tokens = tokenize_go_mod_line(line)?;
-        if tokens.first().map(String::as_str) == Some("go") && tokens.len() >= 2 {
-            let mut parts = tokens[1].split('.');
-            let major = parts.next()?.parse::<u32>().ok()?;
-            let minor = parts.next()?.parse::<u32>().ok()?;
-            return Some((major, minor));
-        }
-    }
-    None
 }
 
 #[derive(Debug, Clone)]
@@ -1276,13 +1283,16 @@ pub(crate) enum GoModReplaceDest {
 
 #[derive(Debug, Default)]
 pub(crate) struct GoModEagerGraphInfo {
+    pub(crate) module_path: Option<String>,
+    pub(crate) go_version: Option<(u32, u32)>,
     pub(crate) requires: Vec<(String, String)>,
     pub(crate) exact_replaces: HashMap<(String, String), GoModReplaceDest>,
     pub(crate) any_replaces: HashMap<String, GoModReplaceDest>,
 }
 
-/// Parse `require` and exact/wildcard `replace` directives from a `go.mod` file in one pass,
-/// preserving Go's `exact > wildcard` replacement precedence for both local and remote targets.
+/// Parse `module`, `go`, `require`, and exact/wildcard `replace` directives from a `go.mod` file
+/// in one pass, preserving Go's `exact > wildcard` replacement precedence and lexically cleaning
+/// local replacement paths against `base_dir`.
 pub(crate) fn parse_go_mod_eager_graph_info(
     go_mod_path: &Path,
     base_dir: &Path,
@@ -1293,40 +1303,20 @@ pub(crate) fn parse_go_mod_eager_graph_info(
     let raw = String::from_utf8(bytes).ok()?;
     let text = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
     let mut out = GoModEagerGraphInfo::default();
+    let mut in_module_block = false;
     let mut in_require_block = false;
     let mut in_replace_block = false;
-    let mut record_replace = |toks: &[String]| {
-        let Some(arrow) = toks.iter().position(|t| t == "=>") else {
-            return;
-        };
-        if arrow < 1 || arrow + 1 >= toks.len() {
-            return;
-        }
-        let old_mod = toks[0].clone();
-        let old_ver = (arrow >= 2).then(|| toks[1].clone());
-        let rhs = &toks[arrow + 1..];
-        let dest = if rhs.len() == 1 || is_local_module_path(&rhs[0]) {
-            let target = Path::new(&rhs[0]);
-            let resolved = if target.is_absolute() {
-                target.to_path_buf()
-            } else {
-                base_dir.join(target)
-            };
-            GoModReplaceDest::Local(resolved)
-        } else if rhs.len() >= 2 && rhs[1].starts_with('v') {
-            GoModReplaceDest::Remote(rhs[0].clone(), rhs[1].clone())
-        } else {
-            return;
-        };
-        if let Some(ver) = old_ver {
-            out.exact_replaces.insert((old_mod, ver), dest);
-        } else {
-            out.any_replaces.insert(old_mod, dest);
-        }
-    };
     for line in text.lines() {
         let tokens = tokenize_go_mod_line(line)?;
         if tokens.is_empty() {
+            continue;
+        }
+        if in_module_block {
+            if tokens[0] == ")" {
+                in_module_block = false;
+            } else if out.module_path.is_none() && tokens[0] != "(" {
+                out.module_path = Some(tokens[0].clone());
+            }
             continue;
         }
         if in_require_block {
@@ -1341,11 +1331,29 @@ pub(crate) fn parse_go_mod_eager_graph_info(
             if tokens[0] == ")" {
                 in_replace_block = false;
             } else {
-                record_replace(&tokens);
+                record_structured_replace(
+                    &tokens,
+                    base_dir,
+                    &mut out.exact_replaces,
+                    &mut out.any_replaces,
+                );
             }
             continue;
         }
-        if tokens[0] == "require" {
+        if tokens[0] == "module" {
+            if tokens.len() == 2 && tokens[1] == "(" {
+                in_module_block = true;
+            } else if tokens.len() >= 4
+                && tokens[1] == "("
+                && tokens.last().map(String::as_str) == Some(")")
+            {
+                out.module_path = Some(tokens[2].clone());
+            } else if tokens.len() >= 2 && tokens[1] != ")" {
+                out.module_path = Some(tokens[1].clone());
+            }
+        } else if tokens[0] == "go" && tokens.len() >= 2 {
+            out.go_version = parse_go_version_pair(&tokens[1]);
+        } else if tokens[0] == "require" {
             if tokens.len() == 2 && tokens[1] == "(" {
                 in_require_block = true;
             } else if tokens.len() >= 5
@@ -1364,9 +1372,19 @@ pub(crate) fn parse_go_mod_eager_graph_info(
                 && tokens[1] == "("
                 && tokens.last().map(String::as_str) == Some(")")
             {
-                record_replace(&tokens[2..tokens.len() - 1]);
+                record_structured_replace(
+                    &tokens[2..tokens.len() - 1],
+                    base_dir,
+                    &mut out.exact_replaces,
+                    &mut out.any_replaces,
+                );
             } else if tokens.len() >= 3 {
-                record_replace(&tokens[1..]);
+                record_structured_replace(
+                    &tokens[1..],
+                    base_dir,
+                    &mut out.exact_replaces,
+                    &mut out.any_replaces,
+                );
             }
         }
     }
@@ -2155,12 +2173,28 @@ fn read_go_import_decl(
     }
 }
 
+fn valid_non_nul_utf8_prefix(bytes: &[u8]) -> &[u8] {
+    let before_nul = match bytes.iter().position(|&b| b == 0) {
+        Some(idx) => &bytes[..idx],
+        None => bytes,
+    };
+    match std::str::from_utf8(before_nul) {
+        Ok(_) => before_nul,
+        Err(err) => &before_nul[..err.valid_up_to()],
+    }
+}
+
 /// Extract all decoded Go import paths from a Go source file's leading `package` + `import`
 /// header, sharing the exact UTF-8 BOM, comment, raw-string, and Go string-escape rules used by
 /// `classify_go_file_header` while accepting valid Unicode Go package and alias identifiers.
+///
+/// Slices to the valid non-NUL UTF-8 prefix before scanning so a NUL byte or invalid UTF-8 in
+/// the file body (after the leading `import` clauses) cannot discard valid imports that Go's
+/// `ImportsOnly` scanner still resolves.
 pub(crate) fn extract_go_header_imports(bytes: &[u8]) -> Vec<String> {
     let mut out = Vec::new();
-    let _ = classify_go_file_header_with(bytes, Some(&mut out), true);
+    let prefix = valid_non_nul_utf8_prefix(bytes);
+    let _ = classify_go_file_header_with(prefix, Some(&mut out), true);
     out
 }
 
@@ -4305,38 +4339,6 @@ fn hash_gomodcache_shadows_into(
     Some(())
 }
 
-fn hash_external_embeds_into(
-    hasher: &mut Sha256,
-    tag: &[u8],
-    root: &Path,
-    embed_rel_files: &[String],
-) -> Option<()> {
-    hasher.update(tag);
-    if embed_rel_files.is_empty() {
-        return Some(());
-    }
-    if root.as_os_str().is_empty() {
-        return None;
-    }
-    for rel in embed_rel_files {
-        let segs = valid_rel_segments_str(rel)?;
-        let mut full = root.to_path_buf();
-        for seg in segs {
-            full.push(seg);
-        }
-        let Some(GoModCacheMetaFileState::Regular(hex)) = inspect_gomodcache_meta_file(&full)
-        else {
-            return None;
-        };
-        hasher.update(b"embed\0");
-        hasher.update(rel.as_bytes());
-        hasher.update(b"\0");
-        hasher.update(hex.as_bytes());
-        hasher.update(b"\n");
-    }
-    Some(())
-}
-
 /// Compute the canonical SHA-256 external-dependency digest matching `goextract`'s
 /// `computeExternalDepsDigest` byte-for-byte.
 #[allow(clippy::too_many_arguments)]
@@ -4348,11 +4350,9 @@ fn compute_external_root_deps_digest(
     gomodcache_meta_rel_paths: &[String],
     goroot_shadow_paths: &[String],
     gomodcache_shadow_rel_paths: &[String],
-    goroot_embed_rel_files: &[String],
-    gomodcache_embed_rel_files: &[String],
 ) -> Option<ExternalRootDepsDigest> {
     let mut hasher = Sha256::new();
-    hasher.update(b"gnr8-go-ext-deps-v5\0");
+    hasher.update(b"gnr8-go-ext-deps-v6\0");
     hash_external_root_dirs_into(
         &mut hasher,
         b"goroot-dirs\0",
@@ -4382,26 +4382,12 @@ fn compute_external_root_deps_digest(
         gomodcache_rel_dirs,
         gomodcache_shadow_rel_paths,
     )?;
-    hash_external_embeds_into(
-        &mut hasher,
-        b"goroot-embeds\0",
-        Path::new(goroot),
-        goroot_embed_rel_files,
-    )?;
-    hash_external_embeds_into(
-        &mut hasher,
-        b"gomodcache-embeds\0",
-        Path::new(gomodcache),
-        gomodcache_embed_rel_files,
-    )?;
     Some(ExternalRootDepsDigest {
         goroot_rel_dirs: goroot_rel_dirs.to_vec(),
         gomodcache_rel_dirs: gomodcache_rel_dirs.to_vec(),
         gomodcache_meta_rel_paths: gomodcache_meta_rel_paths.to_vec(),
         goroot_shadow_paths: goroot_shadow_paths.to_vec(),
         gomodcache_shadow_rel_paths: gomodcache_shadow_rel_paths.to_vec(),
-        goroot_embed_rel_files: goroot_embed_rel_files.to_vec(),
-        gomodcache_embed_rel_files: gomodcache_embed_rel_files.to_vec(),
         digest: hasher.finalize_hex(),
     })
 }
@@ -4415,8 +4401,6 @@ fn verify_external_root_deps(
         && recorded.gomodcache_meta_rel_paths.is_empty()
         && recorded.goroot_shadow_paths.is_empty()
         && recorded.gomodcache_shadow_rel_paths.is_empty()
-        && recorded.goroot_embed_rel_files.is_empty()
-        && recorded.gomodcache_embed_rel_files.is_empty()
     {
         return recorded.digest == ExternalRootDepsDigest::empty().digest;
     }
@@ -4431,8 +4415,6 @@ fn verify_external_root_deps(
         &recorded.gomodcache_meta_rel_paths,
         &recorded.goroot_shadow_paths,
         &recorded.gomodcache_shadow_rel_paths,
-        &recorded.goroot_embed_rel_files,
-        &recorded.gomodcache_embed_rel_files,
     )
     .is_some_and(|computed| computed.digest == recorded.digest)
 }
@@ -19904,8 +19886,6 @@ func (s Server) create(c *gin.Context) {
             &loaded.loaded_gomodcache_meta_rel_paths,
             &loaded.loaded_package_paths,
             &loaded.loaded_gomodcache_shadow_rel_paths,
-            &loaded.loaded_goroot_embed_rel_files,
-            &loaded.loaded_gomodcache_embed_rel_files,
         )
         .expect("matching digest");
         assert_eq!(matching.digest, loaded.loaded_external_deps_digest);
@@ -21619,15 +21599,25 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     #[cfg(unix)]
-    fn go_gin_external_embed_file_deletion_with_restored_mtime_bypasses_caches() {
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_embed_declines_caching_in_main_replacement_vendor_and_external_including_symlinks() {
         let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let is_err = |res: Result<ApiGraph, crate::CoreError>| match res {
+            Err(_) => true,
+            Ok(g) => g.diagnostics.iter().any(|d| d.code == "source.load.failed"),
+        };
+
+        // 1. External GOMODCACHE dep: deleted embed (with restored mtime), same-content symlink
+        //    replacement, and symlink added matching `*.txt` glob all bypass local and Store caches.
         let (root, app, modcache, dep_dir, store_dir) =
             make_offline_gomodcache_dep_fixture("gnr8-go-ext-embed");
         let data_file = dep_dir.join("data.txt");
+        let external_target = root.join("symlink-target.txt");
         std::fs::write(&data_file, "hello\n").expect("data.txt");
+        std::fs::write(&external_target, "hello\n").expect("symlink target");
         std::fs::write(
             dep_dir.join("dep.go"),
-            "package extdep\n\nimport _ \"embed\"\n\n//go:embed data.txt\nvar Embedded string\n\ntype ExtVal string\n",
+            "package extdep\n\nimport _ \"embed\"\n\n//go:embed *.txt\nvar Embedded string\n\ntype ExtVal string\n",
         )
         .expect("dep.go with embed");
 
@@ -21646,21 +21636,46 @@ func (s Server) create(c *gin.Context) {
                 ("GOSUMDB".to_string(), std::ffi::OsString::from("off")),
             ]
         };
-        let (local_file, local_bytes) = {
+        {
             let _env = crate::analyze::helper::test_override_go_env(vars("gc-warm"));
             let warmed = src.load(&cx, Some(&store)).expect("warm embed");
             assert_eq!(warmed.diagnostics.len(), 0);
-            let f = go_gin_cache_entries(&cx)[0].clone();
-            let b = std::fs::read(&f).expect("read local");
-            (f, b)
-        };
+            assert_eq!(
+                go_gin_cache_entries(&cx).len(),
+                0,
+                "package closure with go:embed must decline local caching"
+            );
+        }
 
-        // Delete the matched embedded file and restore the directory's mtime.
+        // 1a. Add a symlink matching `*.txt` -> Go rejects symlink embeds.
+        let extra_link = dep_dir.join("extra.txt");
+        std::os::unix::fs::symlink(&external_target, &extra_link).expect("symlink extra.txt");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vars("gc-glob-symlink"));
+            assert!(
+                is_err(src.load(&cx, Some(&store))),
+                "adding symlink matching *.txt glob must report load failure"
+            );
+        }
+        std::fs::remove_file(&extra_link).expect("rm extra link");
+
+        // 1b. Replace data.txt with a same-content symlink -> Go rejects symlink embeds.
+        std::fs::remove_file(&data_file).expect("rm data.txt");
+        std::os::unix::fs::symlink(&external_target, &data_file).expect("symlink data.txt");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vars("gc-replace-symlink"));
+            assert!(
+                is_err(src.load(&cx, Some(&store))),
+                "replacing embedded file with same-content symlink must report load failure"
+            );
+        }
+
+        // 1c. Delete embedded file and restore dir mtime -> must report load failure.
         let orig_mtime = std::fs::metadata(&dep_dir)
             .expect("stat dep_dir")
             .modified()
             .expect("mtime");
-        std::fs::remove_file(&data_file).expect("rm data.txt");
+        std::fs::remove_file(&data_file).expect("rm data.txt symlink");
         let dur = orig_mtime
             .duration_since(UNIX_EPOCH)
             .expect("mtime after epoch");
@@ -21678,23 +21693,579 @@ func (s Server) create(c *gin.Context) {
             rustix::fs::AtFlags::empty(),
         )
         .expect("restore dep_dir mtime");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vars("gc-deleted-embed"));
+            assert!(
+                is_err(src.load(&cx, Some(&store))),
+                "deleting external embed file must bypass caches and report load failure"
+            );
+        }
 
+        // 2. Main module with //go:embed data.txt -> declines caching; deletion fails load.
+        let main_emb = root.join("main-emb");
+        std::fs::create_dir_all(&main_emb).expect("mkdir main-emb");
+        std::fs::write(
+            main_emb.join("go.mod"),
+            "module example.org/mainemb\n\ngo 1.22\n",
+        )
+        .expect("main-emb go.mod");
+        std::fs::write(main_emb.join("data.txt"), "main\n").expect("main data.txt");
+        std::fs::write(
+            main_emb.join("api.go"),
+            "package mainemb\n\nimport _ \"embed\"\n\n//go:embed data.txt\nvar Embedded string\n",
+        )
+        .expect("main api.go");
+        let main_cx = Cx::new(main_emb.clone());
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vars("gc-main-emb"));
+            let ok = src.load(&main_cx, Some(&store)).expect("main emb load");
+            assert_eq!(ok.diagnostics.len(), 0);
+            assert_eq!(go_gin_cache_entries(&main_cx).len(), 0);
+            std::fs::remove_file(main_emb.join("data.txt")).expect("rm main data.txt");
+            assert!(is_err(src.load(&main_cx, Some(&store))));
+        }
+
+        // 3. Used local replacement with //go:embed data.txt -> declines caching; deletion fails.
+        let (rep_app, rep_dir) = (root.join("rep-app"), root.join("rep-emb"));
+        std::fs::create_dir_all(&rep_app).expect("mkdir rep-app");
+        std::fs::create_dir_all(&rep_dir).expect("mkdir rep-emb");
+        std::fs::write(
+            rep_dir.join("go.mod"),
+            "module example.org/repemb\n\ngo 1.22\n",
+        )
+        .expect("rep go.mod");
+        std::fs::write(rep_dir.join("data.txt"), "rep\n").expect("rep data.txt");
+        std::fs::write(
+            rep_dir.join("rep.go"),
+            "package repemb\n\nimport _ \"embed\"\n\n//go:embed data.txt\nvar Embedded string\n\ntype V string\n",
+        )
+        .expect("rep.go");
+        std::fs::write(
+            rep_app.join("go.mod"),
+            "module example.org/repapp\n\ngo 1.22\n\nrequire example.org/repemb v0.0.0\n\nreplace example.org/repemb => ../rep-emb\n",
+        )
+        .expect("rep-app go.mod");
+        std::fs::write(
+            rep_app.join("api.go"),
+            "package repapp\n\nimport \"example.org/repemb\"\n\ntype Item struct{ V repemb.V `json:\"v\"` }\n",
+        )
+        .expect("rep-app api.go");
+        let rep_cx = Cx::new(rep_app.clone());
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vars("gc-rep-emb"));
+            let ok = src.load(&rep_cx, Some(&store)).expect("rep emb load");
+            assert_eq!(ok.diagnostics.len(), 0);
+            assert_eq!(go_gin_cache_entries(&rep_cx).len(), 0);
+            std::fs::remove_file(rep_dir.join("data.txt")).expect("rm rep data.txt");
+            assert!(is_err(src.load(&rep_cx, Some(&store))));
+        }
+
+        // 4. Vendored dependency with //go:embed data.txt -> declines caching; deletion fails.
+        let vend_app = root.join("vend-app");
+        let vend_dep = vend_app.join("vendor/example.org/vemb");
+        std::fs::create_dir_all(&vend_dep).expect("mkdir vend-dep");
+        std::fs::write(
+            vend_app.join("go.mod"),
+            "module example.org/vendapp\n\ngo 1.22\n\nrequire example.org/vemb v1.0.0\n",
+        )
+        .expect("vend-app go.mod");
+        std::fs::write(
+            vend_app.join("vendor/modules.txt"),
+            "# example.org/vemb v1.0.0\n## explicit; go 1.22\nexample.org/vemb\n",
+        )
+        .expect("vendor modules.txt");
+        std::fs::write(vend_dep.join("data.txt"), "vend\n").expect("vend data.txt");
+        std::fs::write(
+            vend_dep.join("v.go"),
+            "package vemb\n\nimport _ \"embed\"\n\n//go:embed data.txt\nvar Embedded string\n\ntype V string\n",
+        )
+        .expect("v.go");
+        std::fs::write(
+            vend_app.join("api.go"),
+            "package vendapp\n\nimport \"example.org/vemb\"\n\ntype Item struct{ V vemb.V `json:\"v\"` }\n",
+        )
+        .expect("vend api.go");
+        let vend_cx = Cx::new(vend_app.clone());
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vars("gc-vend-emb"));
+            let ok = src.load(&vend_cx, Some(&store)).expect("vend emb load");
+            assert_eq!(ok.diagnostics.len(), 0);
+            assert_eq!(go_gin_cache_entries(&vend_cx).len(), 0);
+            std::fs::remove_file(vend_dep.join("data.txt")).expect("rm vend data.txt");
+            assert!(is_err(src.load(&vend_cx, Some(&store))));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_r25_mismatched_vendor_marker_rejects_fifo_and_invalidates_corrupt_mod() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-r25-vendor-marker-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let (app_fifo, app_cache, modcache, store_dir) = (
+            root.join("app-fifo"),
+            root.join("app-cache"),
+            root.join("modcache"),
+            root.join("store"),
+        );
+        let dl_fifo = modcache.join("cache/download/example.org/fifomod/@v");
+        let dl_alt = modcache.join("cache/download/example.org/alt/@v");
+        for d in [
+            &app_fifo.join("vendor"),
+            &app_cache.join("vendor"),
+            &dl_fifo,
+            &dl_alt,
+            &store_dir,
+        ] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canon");
+        let (app_fifo, app_cache, modcache, store_dir) = (
+            root.join("app-fifo"),
+            root.join("app-cache"),
+            root.join("modcache"),
+            root.join("store"),
+        );
+        let dl_fifo = modcache.join("cache/download/example.org/fifomod/@v");
+        let dl_alt = modcache.join("cache/download/example.org/alt/@v");
+        let (bin_dir, marker) = write_sentinel_go_bin(&root);
+
+        // 1. Single-module `go 1.16` with `## workspace` vendor marker is NOT vendor mode -> must
+        //    reject FIFO eager remote `.mod` before spawning Go.
+        mkfifo_at(&dl_fifo.join("v1.0.0.mod"));
+        std::fs::write(
+            app_fifo.join("go.mod"),
+            "module example.org/appfifo\n\ngo 1.16\n\nrequire example.org/fifomod v1.0.0\n",
+        )
+        .expect("app-fifo go.mod");
+        std::fs::write(app_fifo.join("vendor/modules.txt"), "## workspace\n")
+            .expect("mismatched modules.txt");
+        std::fs::write(app_fifo.join("a.go"), "package appfifo\n").expect("a.go");
+        assert_fifo_config_err_no_go_spawn(
+            app_fifo,
+            &[],
+            vec![
+                ("PATH".to_string(), bin_dir.into_os_string()),
+                ("GOMODCACHE".to_string(), modcache.clone().into_os_string()),
+            ],
+            &marker,
+            "mismatched ## workspace vendor marker eager .mod FIFO",
+        );
+
+        // 2. Single-module `go 1.16` with `## workspace` marker: corrupting eager remote `.mod`
+        //    must invalidate BOTH local and Store caches.
+        let alt_mod = dl_alt.join("v1.2.0.mod");
+        std::fs::write(&alt_mod, "module example.org/alt\n\ngo 1.16\n").expect("alt mod");
+        std::fs::write(
+            app_cache.join("go.mod"),
+            "module example.org/appcache\n\ngo 1.16\n\nrequire example.org/alt v1.2.0\n",
+        )
+        .expect("app-cache go.mod");
+        std::fs::write(
+            app_cache.join("go.sum"),
+            "example.org/alt v1.2.0/go.mod h1:wlU4yhsBHbXOtEev7gZ0uJrh1dXEkEGatbB1vw/iQGc=\n",
+        )
+        .expect("app-cache go.sum");
+        std::fs::write(app_cache.join("vendor/modules.txt"), "## workspace\n")
+            .expect("mismatched modules.txt");
+        std::fs::write(
+            app_cache.join("api.go"),
+            "package appcache\n\ntype Item struct{}\n",
+        )
+        .expect("api.go");
+
+        let store = crate::store::Store::at(store_dir);
+        let cx = Cx::new(app_cache.clone());
+        let src = GoGin::new().inputs(["."]);
+        let _ =
+            crate::analyze::helper::goextract_identity(&app_cache.to_string_lossy(), Some(&store))
+                .expect("prebuild helper");
+        let vars = |gc: &str| {
+            vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOMODCACHE".to_string(), modcache.clone().into_os_string()),
+                ("GOCACHE".to_string(), root.join(gc).into_os_string()),
+                ("GOPROXY".to_string(), std::ffi::OsString::from("off")),
+                ("GOSUMDB".to_string(), std::ffi::OsString::from("off")),
+            ]
+        };
+        let (local_file, local_bytes) = {
+            let _env = crate::analyze::helper::test_override_go_env(vars("gc-warm"));
+            let warmed = src.load(&cx, Some(&store)).expect("warm mismatched vendor");
+            assert_eq!(warmed.diagnostics.len(), 0);
+            let f = go_gin_cache_entries(&cx)[0].clone();
+            let b = std::fs::read(&f).expect("read local");
+            (f, b)
+        };
+        std::fs::write(&alt_mod, "module example.org/alt\n\ngo 1.16\n// mutated\n")
+            .expect("corrupt alt mod");
         let is_err = |res: Result<ApiGraph, crate::CoreError>| match res {
             Err(_) => true,
             Ok(g) => g.diagnostics.iter().any(|d| d.code == "source.load.failed"),
         };
-        let _env = crate::analyze::helper::test_override_go_env(vars("gc-deleted-embed"));
+        let _env = crate::analyze::helper::test_override_go_env(vars("gc-corrupt"));
         std::fs::create_dir_all(local_file.parent().expect("parent")).expect("mkdir");
         std::fs::write(&local_file, &local_bytes).expect("restore local");
-        assert!(
-            is_err(src.load(&cx, Some(&store))),
-            "deleting matched external embed file must bypass local cache"
+        assert!(is_err(src.load(&cx, Some(&store))), "local cache must miss");
+        let _ = std::fs::remove_dir_all(app_cache.join(".gnr8"));
+        assert!(is_err(src.load(&cx, Some(&store))), "Store cache must miss");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn go_gin_r25_go122_imported_remote_dep_without_replaces_rejects_all_four_fifos() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-r25-remote-fifos-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let (app, modcache) = (root.join("app"), root.join("modcache"));
+        let dep_dir = modcache.join("example.org/extdep@v1.0.0");
+        let dl_dir = modcache.join("cache/download/example.org/extdep/@v");
+        for d in [&app, &dep_dir, &dl_dir] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canon");
+        let (app, modcache) = (root.join("app"), root.join("modcache"));
+        let dep_dir = modcache.join("example.org/extdep@v1.0.0");
+        let dl_dir = modcache.join("cache/download/example.org/extdep/@v");
+        let (bin_dir, marker) = write_sentinel_go_bin(&root);
+
+        std::fs::write(
+            app.join("go.mod"),
+            "module example.org/app\n\ngo 1.22\n\nrequire example.org/extdep v1.0.0\n",
+        )
+        .expect("app go.mod");
+        std::fs::write(
+            app.join("a.go"),
+            "package app\n\nimport _ \"example.org/extdep\"\n",
+        )
+        .expect("a.go");
+
+        let reset_clean = || {
+            let _ = std::fs::remove_file(dep_dir.join("extra.go"));
+            let _ = std::fs::remove_file(dep_dir.join("go.mod"));
+            let _ = std::fs::remove_file(dl_dir.join("v1.0.0.mod"));
+            let _ = std::fs::remove_file(dl_dir.join("v1.0.0.ziphash"));
+            std::fs::write(dep_dir.join("dep.go"), "package extdep\n").expect("dep.go");
+            std::fs::write(
+                dep_dir.join("go.mod"),
+                "module example.org/extdep\n\ngo 1.22\n",
+            )
+            .expect("unpacked go.mod");
+            std::fs::write(
+                dl_dir.join("v1.0.0.mod"),
+                "module example.org/extdep\n\ngo 1.22\n",
+            )
+            .expect("dl mod");
+            std::fs::write(dl_dir.join("v1.0.0.ziphash"), "h1:test=\n").expect("ziphash");
+        };
+
+        let cases: [(&str, PathBuf); 4] = [
+            ("imported remote extra.go FIFO", dep_dir.join("extra.go")),
+            (
+                "imported remote unpacked go.mod FIFO",
+                dep_dir.join("go.mod"),
+            ),
+            (
+                "imported remote download .mod FIFO",
+                dl_dir.join("v1.0.0.mod"),
+            ),
+            (
+                "imported remote download .ziphash FIFO",
+                dl_dir.join("v1.0.0.ziphash"),
+            ),
+        ];
+        for (label, fifo_path) in cases {
+            reset_clean();
+            let _ = std::fs::remove_file(&fifo_path);
+            mkfifo_at(&fifo_path);
+            assert_fifo_config_err_no_go_spawn(
+                app.clone(),
+                &[],
+                vec![
+                    ("PATH".to_string(), bin_dir.clone().into_os_string()),
+                    ("GOMODCACHE".to_string(), modcache.clone().into_os_string()),
+                ],
+                &marker,
+                label,
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_r25_preflight_eager_lexical_symlink_overlay_go116_and_body_nul() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-r25-preflight-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir root");
+        let root = std::fs::canonicalize(&root).expect("canon");
+        let (bin_dir, marker) = write_sentinel_go_bin(&root);
+
+        // 1. Eager `go 1.16` replacement `../missing/../dep` with FIFO `dep/go.mod`.
+        let (app1, dep1) = (root.join("app1"), root.join("dep1"));
+        std::fs::create_dir_all(&app1).expect("mkdir app1");
+        std::fs::create_dir_all(&dep1).expect("mkdir dep1");
+        mkfifo_at(&dep1.join("go.mod"));
+        std::fs::write(
+            app1.join("go.mod"),
+            "module example.org/app1\n\ngo 1.16\n\nrequire example.org/dep1 v0.0.0\n\nreplace example.org/dep1 => ../missing/../dep1\n",
+        )
+        .expect("app1 mod");
+        std::fs::write(app1.join("a.go"), "package app1\n").expect("a1");
+        assert_fifo_config_err_no_go_spawn(
+            app1,
+            &[],
+            vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
+            &marker,
+            "eager ../missing/../dep FIFO",
         );
-        let _ = std::fs::remove_dir_all(app.join(".gnr8"));
-        assert!(
-            is_err(src.load(&cx, Some(&store))),
-            "deleting matched external embed file must bypass Store cache"
+
+        // 2. Overlay reached through symlink `via/../overlay.json`.
+        let (app2, real_other) = (root.join("app2"), root.join("real-other/nested"));
+        std::fs::create_dir_all(&app2).expect("mkdir app2");
+        std::fs::create_dir_all(&real_other).expect("mkdir real-other");
+        std::os::unix::fs::symlink(&real_other, app2.join("via")).expect("symlink via");
+        std::fs::write(app2.join("go.mod"), "module example.org/app2\n\ngo 1.22\n")
+            .expect("app2 mod");
+        std::fs::write(app2.join("a.go"), "package app2\n").expect("a2");
+        let fifo_ov = root.join("ov-fifo.go");
+        mkfifo_at(&fifo_ov);
+        std::fs::write(
+            root.join("real-other/overlay.json"),
+            format!(r#"{{"Replace":{{"a.go":"{}"}}}}"#, fifo_ov.display()),
+        )
+        .expect("real overlay.json");
+        assert_fifo_config_err_no_go_spawn(
+            app2,
+            &[],
+            vec![
+                ("PATH".to_string(), bin_dir.clone().into_os_string()),
+                (
+                    "GOFLAGS".to_string(),
+                    std::ffi::OsString::from("-overlay=via/../overlay.json"),
+                ),
+            ],
+            &marker,
+            "symlink via/../overlay.json FIFO",
         );
+
+        // 3. Overlay changing active module from `go 1.22` to `go 1.16` with eager remote FIFO `.mod`.
+        let (app3, modcache3) = (root.join("app3"), root.join("mc3"));
+        let dl3 = modcache3.join("cache/download/example.org/eagerrem/@v");
+        std::fs::create_dir_all(&app3).expect("mkdir app3");
+        std::fs::create_dir_all(&dl3).expect("mkdir dl3");
+        mkfifo_at(&dl3.join("v1.0.0.mod"));
+        std::fs::write(
+            app3.join("go.mod"),
+            "module example.org/app3\n\ngo 1.22\n\nrequire example.org/eagerrem v1.0.0\n",
+        )
+        .expect("app3 mod");
+        std::fs::write(app3.join("a.go"), "package app3\n").expect("a3");
+        let go116_mod = root.join("go116.mod");
+        std::fs::write(
+            &go116_mod,
+            "module example.org/app3\n\ngo 1.16\n\nrequire example.org/eagerrem v1.0.0\n",
+        )
+        .expect("go116.mod");
+        let ov3 = root.join("ov3.json");
+        std::fs::write(
+            &ov3,
+            format!(r#"{{"Replace":{{"go.mod":"{}"}}}}"#, go116_mod.display()),
+        )
+        .expect("ov3.json");
+        assert_fifo_config_err_no_go_spawn(
+            app3,
+            &[],
+            vec![
+                ("PATH".to_string(), bin_dir.clone().into_os_string()),
+                ("GOMODCACHE".to_string(), modcache3.into_os_string()),
+                (
+                    "GOFLAGS".to_string(),
+                    std::ffi::OsString::from(format!("-overlay={}", ov3.display())),
+                ),
+            ],
+            &marker,
+            "overlay 1.22->1.16 eager remote .mod FIFO",
+        );
+
+        // 4. NUL byte and invalid UTF-8 in Go file body after valid import must still follow
+        //    imported replacement's symlinked subpackage FIFO.
+        let (app4, rep4, sym4) = (root.join("app4"), root.join("rep4"), root.join("sym4"));
+        for d in [&app4, &rep4, &sym4] {
+            std::fs::create_dir_all(d).expect("mkdir 4");
+        }
+        std::fs::write(
+            app4.join("go.mod"),
+            "module example.org/app4\n\ngo 1.22\n\nrequire example.org/rep4 v0.0.0\n\nreplace example.org/rep4 => ../rep4\n",
+        )
+        .expect("app4 mod");
+        std::fs::write(rep4.join("go.mod"), "module example.org/rep4\n\ngo 1.22\n")
+            .expect("rep4 mod");
+        mkfifo_at(&sym4.join("extra.go"));
+        std::os::unix::fs::symlink(&sym4, rep4.join("sub")).expect("symlink sub");
+        for (label, body) in [
+            (
+                "body NUL after valid import",
+                b"package app4\n\nimport _ \"example.org/rep4/sub\"\n\nfunc F() { \x00 }\n"
+                    .as_slice(),
+            ),
+            (
+                "body invalid UTF-8 after valid import",
+                b"package app4\n\nimport _ \"example.org/rep4/sub\"\n\nfunc F() { \xff }\n"
+                    .as_slice(),
+            ),
+        ] {
+            std::fs::write(app4.join("a.go"), body).expect("write a.go");
+            assert_fifo_config_err_no_go_spawn(
+                app4.clone(),
+                &[],
+                vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
+                &marker,
+                label,
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_r25_preflight_ignores_fifo_in_inactive_replacements_matching_go_list() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-r25-inactive-rep-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let (app, active_rep, inactive_wild, ws_app, ws_active, ws_inactive, store_dir) = (
+            root.join("app"),
+            root.join("active-rep"),
+            root.join("inactive-wild"),
+            root.join("ws/app"),
+            root.join("ws/active-ws"),
+            root.join("ws/inactive-member"),
+            root.join("store"),
+        );
+        for d in [
+            &app,
+            &active_rep,
+            &inactive_wild,
+            &ws_app,
+            &ws_active,
+            &ws_inactive,
+            &store_dir,
+        ] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canon");
+        let (app, active_rep, inactive_wild, ws_root, ws_app, ws_active, ws_inactive, store_dir) = (
+            root.join("app"),
+            root.join("active-rep"),
+            root.join("inactive-wild"),
+            root.join("ws"),
+            root.join("ws/app"),
+            root.join("ws/active-ws"),
+            root.join("ws/inactive-member"),
+            root.join("store"),
+        );
+        let store = crate::store::Store::at(store_dir);
+        let _ = crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&store))
+            .expect("prebuild helper");
+
+        // 1. Exact replace overrides wildcard replace -> FIFO in inactive wildcard must be ignored.
+        mkfifo_at(&inactive_wild.join("go.mod"));
+        mkfifo_at(&inactive_wild.join("bad.go"));
+        std::fs::write(
+            active_rep.join("go.mod"),
+            "module example.org/dep\n\ngo 1.22\n",
+        )
+        .expect("active mod");
+        std::fs::write(active_rep.join("dep.go"), "package dep\n\ntype V string\n")
+            .expect("active dep.go");
+        std::fs::write(
+            app.join("go.mod"),
+            "module example.org/app\n\ngo 1.22\n\nrequire example.org/dep v1.0.0\n\nreplace (\n\texample.org/dep => ../inactive-wild\n\texample.org/dep v1.0.0 => ../active-rep\n)\n",
+        )
+        .expect("app mod");
+        std::fs::write(
+            app.join("api.go"),
+            "package app\n\nimport \"example.org/dep\"\n\ntype Item struct{ V dep.V `json:\"v\"` }\n",
+        )
+        .expect("api.go");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOWORK".to_string(), std::ffi::OsString::from("off")),
+            ]);
+            let graph = GoGin::new()
+                .inputs(["."])
+                .load(&Cx::new(app), Some(&store))
+                .expect("exact replace must ignore inactive wildcard FIFO");
+            assert_eq!(graph.diagnostics.len(), 0);
+        }
+
+        // 2. Workspace `go.work` exact replace overrides member replace -> FIFO in inactive member
+        //    replacement must be ignored.
+        mkfifo_at(&ws_inactive.join("go.mod"));
+        std::fs::write(
+            ws_active.join("go.mod"),
+            "module example.org/dep\n\ngo 1.22\n",
+        )
+        .expect("ws active mod");
+        std::fs::write(ws_active.join("dep.go"), "package dep\n\ntype V string\n")
+            .expect("ws dep.go");
+        std::fs::write(
+            ws_app.join("go.mod"),
+            "module example.org/wsapp\n\ngo 1.22\n\nrequire example.org/dep v1.0.0\n\nreplace example.org/dep v1.0.0 => ../inactive-member\n",
+        )
+        .expect("ws app mod");
+        std::fs::write(
+            ws_app.join("api.go"),
+            "package wsapp\n\nimport \"example.org/dep\"\n\ntype Item struct{ V dep.V `json:\"v\"` }\n",
+        )
+        .expect("ws api.go");
+        let gowork = ws_root.join("go.work");
+        std::fs::write(
+            &gowork,
+            "go 1.22\n\nuse ./app\n\nreplace example.org/dep v1.0.0 => ./active-ws\n",
+        )
+        .expect("go.work");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOWORK".to_string(), gowork.into_os_string()),
+            ]);
+            let graph = GoGin::new()
+                .inputs(["."])
+                .load(&Cx::new(ws_app), Some(&store))
+                .expect("go.work replace must ignore inactive member FIFO");
+            assert_eq!(graph.diagnostics.len(), 0);
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

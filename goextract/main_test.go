@@ -1026,7 +1026,7 @@ func TestLoadedExternalRootRelDirsOfTracksGorootAndGomodcache(t *testing.T) {
 		Imports: map[string]*packages.Package{"fmt": fmtPkg, "example.org/dep/sub": depPkg},
 	}
 
-	gotGoroot, gotModcache, gotMeta, _, _ := loadedExternalRootRelDirsOf(goroot, modcache, &load.Result{Packages: []*packages.Package{mainPkg}})
+	gotGoroot, gotModcache, gotMeta := loadedExternalRootRelDirsOf(goroot, modcache, &load.Result{Packages: []*packages.Package{mainPkg}})
 	if len(gotGoroot) != 1 || gotGoroot[0] != "src/fmt" {
 		t.Fatalf("goroot rel dirs = %v, want [src/fmt]", gotGoroot)
 	}
@@ -1092,7 +1092,6 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
 		[]string{"example.org/parent@v1.0.0/child"},
-		nil, nil,
 		integrity,
 	)
 	if d1 == "" {
@@ -1109,7 +1108,6 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
 		[]string{"example.org/parent@v1.0.0/child"},
-		nil, nil,
 		integrity,
 	); got != "" {
 		t.Fatalf("parsedFileHashes mismatch must return empty digest, got %q", got)
@@ -1125,7 +1123,6 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
 		[]string{"example.org/parent@v1.0.0/child"},
-		nil, nil,
 		integrity,
 	); got != "" {
 		t.Fatalf("deleting parsed dependency must return empty digest, got %q", got)
@@ -1145,7 +1142,6 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
 		[]string{"example.org/parent@v1.0.0/child"},
-		nil, nil,
 		integrity,
 	); got != "" {
 		t.Fatalf("adding unlisted .go file during load must return empty digest, got %q", got)
@@ -1165,7 +1161,6 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
 		[]string{"example.org/parent@v1.0.0/child"},
-		nil, nil,
 		integrity,
 	); got != "" {
 		t.Fatalf("mutating .mod during load must return empty digest, got %q", got)
@@ -1185,7 +1180,6 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
 		[]string{"example.org/parent@v1.0.0/child"},
-		nil, nil,
 		integrity,
 	); got != "" {
 		t.Fatalf("present .partial must return empty digest, got %q", got)
@@ -1205,7 +1199,6 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
 		[]string{"example.org/parent@v1.0.0/child"},
-		nil, nil,
 		integrity,
 	)
 	if dEmpty == "" || dEmpty == d1 {
@@ -1220,7 +1213,6 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
 		[]string{"example.org/parent@v1.0.0/child"},
-		nil, nil,
 		integrity,
 	)
 	if dFilled == "" || dFilled == dEmpty {
@@ -1241,7 +1233,6 @@ func TestComputeExternalDepsDigestDetectsParsedHashMismatchMetaAndShadowing(t *t
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
 		[]string{"fmt", "localshadow"},
 		[]string{"example.org/parent@v1.0.0/child"},
-		nil, nil,
 		integrity,
 	)
 	if dOverlap == "" || dOverlap == dFilled {
@@ -1313,7 +1304,7 @@ func TestComputeExternalDepsDigestRejectsTimestampPreservedIgnoredAndTestEdits(t
 		goroot, nil,
 		modcache, []string{"example.org/dep@v1.0.0"},
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
-		nil, nil, nil, nil, integrity,
+		nil, nil, integrity,
 	)
 	if base == "" {
 		t.Fatal("expected non-empty baseline digest for valid package with ignored and test files")
@@ -1330,7 +1321,7 @@ func TestComputeExternalDepsDigestRejectsTimestampPreservedIgnoredAndTestEdits(t
 		goroot, nil,
 		modcache, []string{"example.org/dep@v1.0.0"},
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
-		nil, nil, nil, nil, integrity,
+		nil, nil, integrity,
 	); got != "" {
 		t.Fatalf("timestamp-preserved ignored->active edit must decline caching, got %q", got)
 	}
@@ -1352,13 +1343,13 @@ func TestComputeExternalDepsDigestRejectsTimestampPreservedIgnoredAndTestEdits(t
 		goroot, nil,
 		modcache, []string{"example.org/dep@v1.0.0"},
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
-		nil, nil, nil, nil, integrity,
+		nil, nil, integrity,
 	); got != "" {
 		t.Fatalf("timestamp-preserved test package mismatch must decline caching, got %q", got)
 	}
 }
 
-func TestComputeExternalDepsDigestDetectsDeletedEmbedAndDeletedUnpackedGoMod(t *testing.T) {
+func TestComputeExternalDepsDigestDetectsDeletedUnpackedGoModAndLoadedHasEmbed(t *testing.T) {
 	root := t.TempDir()
 	goroot := filepath.Join(root, "goroot")
 	modcache := filepath.Join(root, "modcache")
@@ -1369,16 +1360,13 @@ func TestComputeExternalDepsDigestDetectsDeletedEmbedAndDeletedUnpackedGoMod(t *
 			t.Fatal(err)
 		}
 	}
-	depSrc := []byte("package dep\n\nimport _ \"embed\"\n\n//go:embed data.txt\nvar Data string\n")
-	embedBytes := []byte("hello\n")
+	depSrc := []byte("package dep\n\ntype V string\n")
 	unpackedModBytes := []byte("module example.org/dep\n\ngo 1.22\n")
 	depFile := filepath.Join(depDir, "dep.go")
-	embedFile := filepath.Join(depDir, "data.txt")
 	unpackedMod := filepath.Join(depDir, "go.mod")
 	oldTime := time.Now().Add(-10 * time.Second).Truncate(time.Second)
 	for path, data := range map[string][]byte{
 		depFile:                            depSrc,
-		embedFile:                          embedBytes,
 		unpackedMod:                        unpackedModBytes,
 		filepath.Join(dlDir, "v1.0.0.mod"): unpackedModBytes,
 	} {
@@ -1397,18 +1385,26 @@ func TestComputeExternalDepsDigestDetectsDeletedEmbedAndDeletedUnpackedGoMod(t *
 	}
 
 	fakePkg := &packages.Package{
-		ID:         "example.org/dep",
-		Name:       "dep",
-		PkgPath:    "example.org/dep",
-		Dir:        depDir,
-		GoFiles:    []string{depFile},
-		EmbedFiles: []string{embedFile},
-		Module:     &packages.Module{Path: "example.org/dep", Version: "v1.0.0", Dir: depDir},
+		ID:      "example.org/dep",
+		Name:    "dep",
+		PkgPath: "example.org/dep",
+		Dir:     depDir,
+		GoFiles: []string{depFile},
+		Module:  &packages.Module{Path: "example.org/dep", Version: "v1.0.0", Dir: depDir},
 	}
-	_, _, _, _, gotModEmbeds := loadedExternalRootRelDirsOf(goroot, modcache, &load.Result{Packages: []*packages.Package{fakePkg}})
-	if len(gotModEmbeds) != 1 || gotModEmbeds[0] != "example.org/dep@v1.0.0/data.txt" {
-		t.Fatalf("expected embed rel file, got %v", gotModEmbeds)
+	if loadedHasEmbedOf(&load.Result{Packages: []*packages.Package{fakePkg}}) {
+		t.Fatalf("package without embed patterns or files must report loadedHasEmbedOf=false")
 	}
+	embedPkg := &packages.Package{
+		ID:            "example.org/emb",
+		Name:          "emb",
+		PkgPath:       "example.org/emb",
+		EmbedPatterns: []string{"*.txt"},
+	}
+	if !loadedHasEmbedOf(&load.Result{Packages: []*packages.Package{{Imports: map[string]*packages.Package{"example.org/emb": embedPkg}}}}) {
+		t.Fatalf("transitive dependency with EmbedPatterns must report loadedHasEmbedOf=true")
+	}
+
 	integrity := &extDepsLoadIntegrity{
 		preLoadTime:      time.Now(),
 		parsedFileHashes: map[string][32]byte{filepath.Clean(depFile): sha256.Sum256(depSrc)},
@@ -1424,38 +1420,13 @@ func TestComputeExternalDepsDigestDetectsDeletedEmbedAndDeletedUnpackedGoMod(t *
 		goroot, nil,
 		modcache, []string{"example.org/dep@v1.0.0"},
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
-		nil, nil, nil, gotModEmbeds, integrity,
+		nil, nil, integrity,
 	)
 	if base == "" {
-		t.Fatal("expected non-empty baseline digest with embed file and unpacked go.mod")
+		t.Fatal("expected non-empty baseline digest with unpacked go.mod")
 	}
 
-	// Subcase 1: delete matched embed file and restore dir mtime -> must decline caching.
-	if err := os.Remove(embedFile); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(depDir, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
-	if got := computeExternalDepsDigest(
-		goroot, nil,
-		modcache, []string{"example.org/dep@v1.0.0"},
-		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
-		nil, nil, nil, gotModEmbeds, integrity,
-	); got != "" {
-		t.Fatalf("deleted embed file with restored dir mtime must decline caching, got %q", got)
-	}
-	if err := os.WriteFile(embedFile, embedBytes, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(embedFile, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(depDir, oldTime, oldTime); err != nil {
-		t.Fatal(err)
-	}
-
-	// Subcase 2: delete previously snapshotted unpacked go.mod and restore dir mtime -> must decline caching.
+	// Deleting previously snapshotted unpacked go.mod with restored dir mtime must decline caching.
 	if err := os.Remove(unpackedMod); err != nil {
 		t.Fatal(err)
 	}
@@ -1466,8 +1437,59 @@ func TestComputeExternalDepsDigestDetectsDeletedEmbedAndDeletedUnpackedGoMod(t *
 		goroot, nil,
 		modcache, []string{"example.org/dep@v1.0.0"},
 		[]string{"cache/download/example.org/dep/@v/v1.0.0"},
-		nil, nil, nil, gotModEmbeds, integrity,
+		nil, nil, integrity,
 	); got != "" {
 		t.Fatalf("deleted unpacked go.mod must decline caching, got %q", got)
+	}
+}
+
+func TestCollectPreLoadModuleGraphVendorWorkspaceMarkerAndReplacePrecedence(t *testing.T) {
+	root := t.TempDir()
+	modcache := filepath.Join(root, "modcache")
+
+	// 1. Mismatched `## workspace` marker in a single-module vendor/modules.txt must NOT enable
+	// automatic vendor mode (matching Go's setDefaultBuildMod).
+	singleApp := filepath.Join(root, "single")
+	if err := os.MkdirAll(filepath.Join(singleApp, "vendor"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(singleApp, "go.mod"), []byte("module example.org/single\n\ngo 1.16\n\nrequire example.org/rem v1.0.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(singleApp, "vendor", "modules.txt"), []byte("## workspace\n# example.org/rem v1.0.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gSingle := collectPreLoadModuleGraph(singleApp, packageScopes{gomodcache: modcache, gowork: "off"})
+	if gSingle.vendorMode {
+		t.Fatalf("single module with `## workspace` modules.txt must NOT set vendorMode=true")
+	}
+	if len(gSingle.remoteModules) != 1 || gSingle.remoteModules[0].effPath != "example.org/rem" {
+		t.Fatalf("expected eager remote module to be snapshotted, got %+v", gSingle.remoteModules)
+	}
+
+	// 2. Workspace exact local replace must win over a member's exact remote replace.
+	wsRoot := filepath.Join(root, "ws")
+	wsApp := filepath.Join(wsRoot, "app")
+	wsLocal := filepath.Join(wsRoot, "local-dep")
+	for _, d := range []string{wsApp, wsLocal} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(wsRoot, "go.work"), []byte("go 1.22\n\nuse ./app\n\nreplace example.org/dep v1.0.0 => ./local-dep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsApp, "go.mod"), []byte("module example.org/wsapp\n\ngo 1.22\n\nrequire example.org/dep v1.0.0\n\nreplace example.org/dep v1.0.0 => example.org/member-remote v1.9.0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsLocal, "go.mod"), []byte("module example.org/dep\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gWs := collectPreLoadModuleGraph(wsApp, packageScopes{gomodcache: modcache, gowork: filepath.Join(wsRoot, "go.work")})
+	if len(gWs.remoteModules) != 0 {
+		t.Fatalf("exact go.work local replace must beat member remote replace, got remoteModules=%+v", gWs.remoteModules)
+	}
+	if len(gWs.localReplacePaths) != 1 || gWs.localReplacePaths[0] != "example.org/dep" {
+		t.Fatalf("expected example.org/dep in localReplacePaths, got %v", gWs.localReplacePaths)
 	}
 }

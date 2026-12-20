@@ -255,12 +255,20 @@ func tokenizeSimpleGoModLine(line string) []string {
 	return tokens
 }
 
+type goReplaceDirective struct {
+	oldMod  string
+	oldVer  string
+	isLocal bool
+	dir     string
+	newMod  string
+	newVer  string
+}
+
 type parsedGoMod struct {
 	modulePath string
 	goVersion  string
 	requires   [][2]string
-	localReps  [][3]string // oldMod, oldVer (or ""), targetDir
-	remoteReps [][4]string // oldMod, oldVer (or ""), newMod, newVer
+	replaces   []goReplaceDirective
 }
 
 func isLocalGoReplacePath(target string) bool {
@@ -307,9 +315,20 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 			if !filepath.IsAbs(dir) && baseDir != "" {
 				dir = filepath.Join(baseDir, dir)
 			}
-			out.localReps = append(out.localReps, [3]string{oldMod, oldVer, filepath.Clean(dir)})
+			out.replaces = append(out.replaces, goReplaceDirective{
+				oldMod:  oldMod,
+				oldVer:  oldVer,
+				isLocal: true,
+				dir:     filepath.Clean(dir),
+			})
 		} else if len(rhs) >= 2 && strings.HasPrefix(rhs[1], "v") {
-			out.remoteReps = append(out.remoteReps, [4]string{oldMod, oldVer, rhs[0], rhs[1]})
+			out.replaces = append(out.replaces, goReplaceDirective{
+				oldMod:  oldMod,
+				oldVer:  oldVer,
+				isLocal: false,
+				newMod:  rhs[0],
+				newVer:  rhs[1],
+			})
 		}
 	}
 	for _, line := range strings.Split(text, "\n") {
@@ -528,16 +547,39 @@ func findGoWorkPath(targetDir, gwFlag string) string {
 	return ""
 }
 
-func parseGoWorkDirectives(goWorkPath string) ([]string, [][3]string, [][4]string) {
+func modulesTextIsForWorkspace(vendorDir string) (bool, bool) {
+	p := filepath.Join(vendorDir, "modules.txt")
+	if _, err := os.Lstat(p); err != nil {
+		if os.IsNotExist(err) {
+			return false, true
+		}
+		return false, false
+	}
+	raw, ok := readRegularFilePrefixBytes(p, 512)
+	if !ok {
+		return false, false
+	}
+	line, _, _ := strings.Cut(string(raw), "\n")
+	if annotations, ok := strings.CutPrefix(line, "## "); ok {
+		for _, entry := range strings.Split(annotations, ";") {
+			if strings.TrimSpace(entry) == "workspace" {
+				return true, true
+			}
+		}
+	}
+	return false, true
+}
+
+func parseGoWorkDirectives(goWorkPath string) (string, []string, []goReplaceDirective) {
 	raw, ok := readRegularFileBytes(goWorkPath)
 	if !ok {
-		return nil, nil, nil
+		return "", nil, nil
 	}
 	gwDir := filepath.Dir(goWorkPath)
 	text := strings.TrimPrefix(string(raw), "\uFEFF")
+	var goVersion string
 	var goMods []string
-	var localReps [][3]string
-	var remoteReps [][4]string
+	var replaces []goReplaceDirective
 	var inUse, inRep bool
 	addUse := func(rel string) {
 		if rel == "" {
@@ -571,9 +613,20 @@ func parseGoWorkDirectives(goWorkPath string) ([]string, [][3]string, [][4]strin
 			if !filepath.IsAbs(d) {
 				d = filepath.Join(gwDir, d)
 			}
-			localReps = append(localReps, [3]string{oldMod, oldVer, filepath.Clean(d)})
+			replaces = append(replaces, goReplaceDirective{
+				oldMod:  oldMod,
+				oldVer:  oldVer,
+				isLocal: true,
+				dir:     filepath.Clean(d),
+			})
 		} else if len(rhs) >= 2 && strings.HasPrefix(rhs[1], "v") {
-			remoteReps = append(remoteReps, [4]string{oldMod, oldVer, rhs[0], rhs[1]})
+			replaces = append(replaces, goReplaceDirective{
+				oldMod:  oldMod,
+				oldVer:  oldVer,
+				isLocal: false,
+				newMod:  rhs[0],
+				newVer:  rhs[1],
+			})
 		}
 	}
 	for _, line := range strings.Split(text, "\n") {
@@ -598,6 +651,10 @@ func parseGoWorkDirectives(goWorkPath string) ([]string, [][3]string, [][4]strin
 			continue
 		}
 		switch toks[0] {
+		case "go":
+			if len(toks) >= 2 {
+				goVersion = toks[1]
+			}
 		case "use":
 			if len(toks) == 2 && toks[1] == "(" {
 				inUse = true
@@ -616,7 +673,7 @@ func parseGoWorkDirectives(goWorkPath string) ([]string, [][3]string, [][4]strin
 			}
 		}
 	}
-	return goMods, localReps, remoteReps
+	return goVersion, goMods, replaces
 }
 
 func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadModuleGraph {
@@ -627,18 +684,12 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 	goflags := effectiveGoFlagsStr(scopes)
 	goWorkPath := findGoWorkPath(targetDir, effectiveGoWorkFlag(scopes))
 
-	var rootGoMod string
-	if mf, ok := extractGoFlagValue(goflags, "modfile"); ok && mf != "" {
-		if filepath.IsAbs(mf) {
-			rootGoMod = filepath.Clean(mf)
-		} else {
-			rootGoMod = filepath.Clean(filepath.Join(targetDir, mf))
-		}
-	} else if dir, err := filepath.Abs(targetDir); err == nil {
+	var modRootDir string
+	if dir, err := filepath.Abs(targetDir); err == nil {
 		for {
 			cand := filepath.Join(dir, "go.mod")
 			if info, err := os.Stat(cand); err == nil && info.Mode().IsRegular() {
-				rootGoMod = cand
+				modRootDir = dir
 				break
 			}
 			parent := filepath.Dir(dir)
@@ -648,21 +699,29 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 			dir = parent
 		}
 	}
+	var rootGoMod string
+	if mf, ok := extractGoFlagValue(goflags, "modfile"); ok && mf != "" {
+		if filepath.IsAbs(mf) {
+			rootGoMod = filepath.Clean(mf)
+		} else {
+			rootGoMod = filepath.Clean(filepath.Join(targetDir, mf))
+		}
+	} else if modRootDir != "" {
+		rootGoMod = filepath.Join(modRootDir, "go.mod")
+	}
 
 	var seedGoMods []string
-	if rootGoMod != "" {
-		seedGoMods = append(seedGoMods, rootGoMod)
-	}
-	var workLocalReps [][3]string
-	var workRemoteReps [][4]string
+	var workGoVersion string
+	var workReplaces []goReplaceDirective
 	if goWorkPath != "" {
 		var workMods []string
-		workMods, workLocalReps, workRemoteReps = parseGoWorkDirectives(goWorkPath)
+		workGoVersion, workMods, workReplaces = parseGoWorkDirectives(goWorkPath)
 		seedGoMods = append(seedGoMods, workMods...)
+	} else if rootGoMod != "" {
+		seedGoMods = append(seedGoMods, rootGoMod)
 	}
 
-	var allLocalReps [][3]string
-	var allRemoteReps [][4]string
+	var memberReplaces []goReplaceDirective
 	var rootGoVersion string
 	var queue [][2]string
 	seenSeed := make(map[string]bool)
@@ -674,8 +733,12 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 		}
 		seenSeed[clean] = true
 		if raw, ok := readRegularFileBytes(clean); ok {
-			parsed := parseGoModFullFromBytes(raw, filepath.Dir(clean))
-			if idx == 0 {
+			baseDir := filepath.Dir(clean)
+			if idx == 0 && goWorkPath == "" && modRootDir != "" {
+				baseDir = modRootDir
+			}
+			parsed := parseGoModFullFromBytes(raw, baseDir)
+			if idx == 0 && goWorkPath == "" {
 				rootGoVersion = parsed.goVersion
 			}
 			if parsed.modulePath != "" && !seenMain[parsed.modulePath] {
@@ -683,27 +746,31 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 				out.mainModules = append(out.mainModules, parsed.modulePath)
 			}
 			queue = append(queue, parsed.requires...)
-			allLocalReps = append(allLocalReps, parsed.localReps...)
-			allRemoteReps = append(allRemoteReps, parsed.remoteReps...)
+			memberReplaces = append(memberReplaces, parsed.replaces...)
 		}
 	}
-	// Apply `go.work` replaces AFTER member `go.mod` replaces so workspace replaces override.
-	allLocalReps = append(allLocalReps, workLocalReps...)
-	allRemoteReps = append(allRemoteReps, workRemoteReps...)
 
-	// Detect vendor mode without spawning `go list -m`.
+	// Match Go's exact `setDefaultBuildMod` automatic vendor detection, including `go >= 1.14`
+	// from `go.work`/`go.mod` and the `## workspace` marker check in `vendor/modules.txt`.
 	if modFlag, ok := extractGoFlagValue(goflags, "mod"); ok {
 		out.vendorMode = modFlag == "vendor"
 	} else {
+		inWorkspace := goWorkPath != ""
 		vendorBase := ""
-		if goWorkPath != "" {
+		vendorGoVersion := ""
+		if inWorkspace {
 			vendorBase = filepath.Dir(goWorkPath)
-		} else if rootGoMod != "" && goVersionAtLeast114(rootGoVersion) {
-			vendorBase = filepath.Dir(rootGoMod)
+			vendorGoVersion = workGoVersion
+		} else if modRootDir != "" {
+			vendorBase = modRootDir
+			vendorGoVersion = rootGoVersion
 		}
-		if vendorBase != "" {
-			if info, err := os.Stat(filepath.Join(vendorBase, "vendor", "modules.txt")); err == nil && info.Mode().IsRegular() {
-				out.vendorMode = true
+		if vendorBase != "" && goVersionAtLeast114(vendorGoVersion) {
+			vendorDir := filepath.Join(vendorBase, "vendor")
+			if fi, err := os.Stat(vendorDir); err == nil && fi.IsDir() {
+				if vendoredWorkspace, ok := modulesTextIsForWorkspace(vendorDir); ok && vendoredWorkspace == inWorkspace {
+					out.vendorMode = true
+				}
 			}
 		}
 	}
@@ -714,60 +781,68 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 		newMod  string
 		newVer  string
 	}
-	repExact := make(map[[2]string]replaceTarget)
-	repAny := make(map[string]replaceTarget)
-	seenLocalRepPath := make(map[string]bool)
-	for _, r := range allLocalReps {
-		if !seenLocalRepPath[r[0]] {
-			seenLocalRepPath[r[0]] = true
-			out.localReplacePaths = append(out.localReplacePaths, r[0])
-		}
-		tgt := replaceTarget{isLocal: true, dir: r[2]}
-		if r[1] != "" {
-			repExact[[2]string{r[0], r[1]}] = tgt
+	workExact := make(map[[2]string]replaceTarget)
+	workAny := make(map[string]replaceTarget)
+	memberExact := make(map[[2]string]replaceTarget)
+	memberAny := make(map[string]replaceTarget)
+	recordReplace := func(exact map[[2]string]replaceTarget, anyMap map[string]replaceTarget, r goReplaceDirective) {
+		tgt := replaceTarget{isLocal: r.isLocal, dir: r.dir, newMod: r.newMod, newVer: r.newVer}
+		if r.oldVer != "" {
+			exact[[2]string{r.oldMod, r.oldVer}] = tgt
 		} else {
-			repAny[r[0]] = tgt
+			anyMap[r.oldMod] = tgt
 		}
 	}
-	for _, r := range allRemoteReps {
-		tgt := replaceTarget{isLocal: false, newMod: r[2], newVer: r[3]}
-		if r[1] != "" {
-			repExact[[2]string{r[0], r[1]}] = tgt
-		} else {
-			repAny[r[0]] = tgt
+	for _, r := range workReplaces {
+		recordReplace(workExact, workAny, r)
+	}
+	for _, r := range memberReplaces {
+		recordReplace(memberExact, memberAny, r)
+	}
+	// Match Go's exact `modload.replacementFrom` precedence:
+	// 1. `go.work` exact `(modPath, modVer)`, then `go.work` wildcard `(modPath, "")`;
+	// 2. member `go.mod` exact `(modPath, modVer)`, then member `go.mod` wildcard `(modPath, "")`.
+	resolveReplace := func(modPath, modVer string) (replaceTarget, bool) {
+		if modVer != "" {
+			if t, ok := workExact[[2]string{modPath, modVer}]; ok {
+				return t, true
+			}
 		}
-		queue = append(queue, [2]string{r[0], r[1]})
+		if t, ok := workAny[modPath]; ok {
+			return t, true
+		}
+		if modVer != "" {
+			if t, ok := memberExact[[2]string{modPath, modVer}]; ok {
+				return t, true
+			}
+		}
+		if t, ok := memberAny[modPath]; ok {
+			return t, true
+		}
+		return replaceTarget{}, false
 	}
 
-	if out.vendorMode || scopes.gomodcache == "" {
+	if out.vendorMode {
 		return out
 	}
 
+	seenLocalRepPath := make(map[string]bool)
 	seenLocalDir := make(map[string]bool)
 	seenRemote := make(map[[3]string]bool)
 	for len(queue) > 0 {
 		mv := queue[len(queue)-1]
 		queue = queue[:len(queue)-1]
 		modPath, modVer := mv[0], mv[1]
-		if modPath == "" {
+		if modPath == "" || seenMain[modPath] {
 			continue
 		}
-		// Match Go's exact `modload` replace precedence: version-specific `(modPath, modVer)`
-		// (whether local or remote) ALWAYS takes precedence over wildcard `(modPath, "")`.
 		effPath, effVer := modPath, modVer
-		var matched *replaceTarget
-		if modVer != "" {
-			if t, ok := repExact[[2]string{modPath, modVer}]; ok {
-				matched = &t
-			}
-		}
-		if matched == nil {
-			if t, ok := repAny[modPath]; ok {
-				matched = &t
-			}
-		}
-		if matched != nil {
+		if matched, ok := resolveReplace(modPath, modVer); ok {
 			if matched.isLocal {
+				if !seenLocalRepPath[modPath] {
+					seenLocalRepPath[modPath] = true
+					out.localReplacePaths = append(out.localReplacePaths, modPath)
+				}
 				if !seenLocalDir[matched.dir] {
 					seenLocalDir[matched.dir] = true
 					if raw, ok := readRegularFileBytes(filepath.Join(matched.dir, "go.mod")); ok {
@@ -779,7 +854,7 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 			}
 			effPath, effVer = matched.newMod, matched.newVer
 		}
-		if effPath == "" || effVer == "" || !strings.HasPrefix(effVer, "v") {
+		if scopes.gomodcache == "" || effPath == "" || effVer == "" || !strings.HasPrefix(effVer, "v") {
 			continue
 		}
 		key := [3]string{modPath, effPath, effVer}
@@ -1101,11 +1176,10 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		loadedGomodcacheRelDirs        []string
 		loadedGomodcacheMetaRelPaths   []string
 		loadedGomodcacheShadowRelPaths []string
-		loadedGorootEmbedRelFiles      []string
-		loadedGomodcacheEmbedRelFiles  []string
 		loadedExternalDepsDigest       string
 		loadedPackagePaths             []string
 		loadedHasCgo                   bool
+		loadedHasEmbed                 bool
 		loadedHasAdjustedPositions     bool
 		extDigestBefore                string
 		integrity                      *extDepsLoadIntegrity
@@ -1160,7 +1234,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 
 	if scopes.includeLoadedModules {
 		loadedPackageDirs = loadedPackageDirsOf(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
-		loadedGorootRelDirs, loadedGomodcacheRelDirs, loadedGomodcacheMetaRelPaths, loadedGorootEmbedRelFiles, loadedGomodcacheEmbedRelFiles = loadedExternalRootRelDirsOf(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
+		loadedGorootRelDirs, loadedGomodcacheRelDirs, loadedGomodcacheMetaRelPaths = loadedExternalRootRelDirsOf(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
 		loadedPackagePaths = loadedPackagePathsOf(routeRes, schemaRes)
 		effectiveVendor := preGraph.vendorMode && len(loadedGomodcacheRelDirs) == 0 && len(loadedGomodcacheMetaRelPaths) == 0
 		if !effectiveVendor {
@@ -1173,12 +1247,13 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 			)
 		}
 		loadedHasCgo = loadedHasCgoOf(scopes.goroot, routeRes, schemaRes)
+		loadedHasEmbed = loadedHasEmbedOf(routeRes, schemaRes)
 		loadedHasAdjustedPositions = loadedHasAdjustedPositionsOf(scopes.goroot, routeRes, schemaRes)
 		if len(routeRes.Errors) == 0 && len(schemaRes.Errors) == 0 {
 			loadedModules = loadedModulesOf(routeRes, schemaRes)
 		}
 		parsedHashes, parsedHashesOK := mergeParsedFileHashes(routeRes, schemaRes)
-		if parsedHashesOK && !hasUncacheableRemoteWildcard(scopes, preGraph) {
+		if parsedHashesOK && !loadedHasEmbed && !hasUncacheableRemoteWildcard(scopes, preGraph) {
 			mustExist, knownByDir := collectListedExternalFiles(scopes.goroot, scopes.gomodcache, routeRes, schemaRes)
 			resultsList := []*load.Result{routeRes}
 			if schemaRes != routeRes {
@@ -1202,8 +1277,6 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 				loadedGomodcacheMetaRelPaths,
 				loadedPackagePaths,
 				loadedGomodcacheShadowRelPaths,
-				loadedGorootEmbedRelFiles,
-				loadedGomodcacheEmbedRelFiles,
 				integrity,
 			)
 			if extDigestBefore != "" {
@@ -1215,8 +1288,6 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 					loadedGomodcacheMetaRelPaths,
 					loadedPackagePaths,
 					loadedGomodcacheShadowRelPaths,
-					loadedGorootEmbedRelFiles,
-					loadedGomodcacheEmbedRelFiles,
 					integrity,
 				)
 				if extDigestAfter == extDigestBefore {
@@ -1241,11 +1312,10 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		LoadedGomodcacheRelDirs:        loadedGomodcacheRelDirs,
 		LoadedGomodcacheMetaRelPaths:   loadedGomodcacheMetaRelPaths,
 		LoadedGomodcacheShadowRelPaths: loadedGomodcacheShadowRelPaths,
-		LoadedGorootEmbedRelFiles:      loadedGorootEmbedRelFiles,
-		LoadedGomodcacheEmbedRelFiles:  loadedGomodcacheEmbedRelFiles,
 		LoadedExternalDepsDigest:       loadedExternalDepsDigest,
 		LoadedPackagePaths:             loadedPackagePaths,
 		LoadedHasCgo:                   loadedHasCgo,
+		LoadedHasEmbed:                 loadedHasEmbed,
 		LoadedHasAdjustedPositions:     loadedHasAdjustedPositions,
 		Routes:                         routeFacts,
 		Schemas:                        schemas,
@@ -1428,7 +1498,7 @@ func escapeGoModCacheString(s string) string {
 // `goroot` and `gomodcache` (for versioned remote cached modules) plus the `cache/download/...`
 // metadata path prefixes (`<base>` for `<base>.mod`, `<base>.ziphash`, `<base>.partial`) that
 // contributed to the loaded transitive closure.
-func loadedExternalRootRelDirsOf(goroot, gomodcache string, results ...*load.Result) ([]string, []string, []string, []string, []string) {
+func loadedExternalRootRelDirsOf(goroot, gomodcache string, results ...*load.Result) ([]string, []string, []string) {
 	cleanAndEval := func(dir string) (string, string) {
 		if dir == "" {
 			return "", ""
@@ -1478,8 +1548,6 @@ func loadedExternalRootRelDirsOf(goroot, gomodcache string, results ...*load.Res
 	seenGoroot := map[string]bool{}
 	seenModcache := map[string]bool{}
 	seenMeta := map[string]bool{}
-	seenGorootEmbeds := map[string]bool{}
-	seenModcacheEmbeds := map[string]bool{}
 	visited := map[*packages.Package]bool{}
 
 	recordDir := func(pkg *packages.Package, dir string) bool {
@@ -1504,28 +1572,6 @@ func loadedExternalRootRelDirsOf(goroot, gomodcache string, results ...*load.Res
 		return false
 	}
 
-	recordEmbed := func(pkg *packages.Package, file string) bool {
-		if file == "" {
-			return false
-		}
-		clean := filepath.Clean(file)
-		if rel, ok := relUnder(clean, cleanGoroot, evalGoroot); ok {
-			if rel != "" && rel != "." {
-				seenGorootEmbeds[rel] = true
-			}
-			return false
-		}
-		if remoteMod := remoteCachedModuleOf(pkg); remoteMod != nil {
-			if rel, ok := relUnder(clean, cleanGomodcache, evalGomodcache); ok {
-				if rel != "" && rel != "." {
-					seenModcacheEmbeds[rel] = true
-				}
-				return true
-			}
-		}
-		return false
-	}
-
 	var visit func(*packages.Package)
 	visit = func(pkg *packages.Package) {
 		if pkg == nil || visited[pkg] {
@@ -1540,11 +1586,6 @@ func loadedExternalRootRelDirsOf(goroot, gomodcache string, results ...*load.Res
 		}
 		for _, f := range pkg.OtherFiles {
 			if recordDir(pkg, filepath.Dir(f)) {
-				usedModcache = true
-			}
-		}
-		for _, f := range pkg.EmbedFiles {
-			if recordEmbed(pkg, f) {
 				usedModcache = true
 			}
 		}
@@ -1582,7 +1623,7 @@ func loadedExternalRootRelDirsOf(goroot, gomodcache string, results ...*load.Res
 		return out
 	}
 
-	return sortedKeys(seenGoroot), sortedKeys(seenModcache), sortedKeys(seenMeta), sortedKeys(seenGorootEmbeds), sortedKeys(seenModcacheEmbeds)
+	return sortedKeys(seenGoroot), sortedKeys(seenModcache), sortedKeys(seenMeta)
 }
 
 func isGoModuleInputFile(name string) bool {
@@ -1774,15 +1815,6 @@ func verifyExternalPackagesWithGoBuild(
 			if !sameStrings(gotIgnored, wantIgnored) {
 				return false
 			}
-
-			for _, ef := range pkg.EmbedFiles {
-				if ef != "" && isUnderExternalRoot(ef) {
-					info, serr := os.Stat(ef)
-					if serr != nil || !info.Mode().IsRegular() || isModifiedAfterPreLoad(info) {
-						return false
-					}
-				}
-			}
 		}
 		for _, imp := range pkg.Imports {
 			if !visit(imp) {
@@ -1817,12 +1849,10 @@ func computeExternalDepsDigest(
 	gomodcacheMetaRelPaths []string,
 	loadedPackagePaths []string,
 	gomodcacheShadowRelPaths []string,
-	gorootEmbedRelFiles []string,
-	gomodcacheEmbedRelFiles []string,
 	integrity *extDepsLoadIntegrity,
 ) string {
 	h := sha256.New()
-	h.Write([]byte("gnr8-go-ext-deps-v5\x00"))
+	h.Write([]byte("gnr8-go-ext-deps-v6\x00"))
 
 	cleanAndEval := func(p string) (string, string) {
 		if p == "" {
@@ -2236,43 +2266,6 @@ func computeExternalDepsDigest(
 		}
 	}
 
-	hashEmbeds := func(tag, root string, relFiles []string) bool {
-		h.Write([]byte(tag))
-		if len(relFiles) == 0 {
-			return true
-		}
-		if root == "" {
-			return false
-		}
-		preTime := time.Time{}
-		if integrity != nil {
-			preTime = integrity.preLoadTime
-		}
-		for _, rel := range relFiles {
-			segs, ok := validRelSegments(rel)
-			if !ok {
-				return false
-			}
-			full := filepath.Join(append([]string{root}, segs...)...)
-			st := inspectMetaFile(full, preTime)
-			if st.kind != metaFileRegular {
-				return false
-			}
-			h.Write([]byte("embed\x00"))
-			h.Write([]byte(rel))
-			h.Write([]byte{0})
-			h.Write([]byte(hex.EncodeToString(st.sum[:])))
-			h.Write([]byte{'\n'})
-		}
-		return true
-	}
-	if !hashEmbeds("goroot-embeds\x00", goroot, gorootEmbedRelFiles) {
-		return ""
-	}
-	if !hashEmbeds("gomodcache-embeds\x00", gomodcache, gomodcacheEmbedRelFiles) {
-		return ""
-	}
-
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -2372,6 +2365,39 @@ func loadedHasCgoOf(goroot string, results ...*load.Result) bool {
 		}
 		visited[pkg] = true
 		if pkgUsesCgoOrSwig(pkg) {
+			found = true
+			return
+		}
+		for _, imp := range pkg.Imports {
+			visit(imp)
+		}
+	}
+	for _, res := range results {
+		if res == nil {
+			continue
+		}
+		for _, pkg := range res.Packages {
+			visit(pkg)
+		}
+	}
+	return found
+}
+
+// loadedHasEmbedOf reports whether any package in the loaded transitive closure (main module,
+// local replacement, vendored package, GOMODCACHE dependency, or GOROOT package) declares
+// go:embed patterns or resolves embedded files. Embedded non-Go assets and glob matches live
+// outside the narrowed Go build-input surface, so the host declines caching whenever any loaded
+// package uses go:embed.
+func loadedHasEmbedOf(results ...*load.Result) bool {
+	visited := map[*packages.Package]bool{}
+	found := false
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if found || pkg == nil || visited[pkg] {
+			return
+		}
+		visited[pkg] = true
+		if len(pkg.EmbedPatterns) > 0 || len(pkg.EmbedFiles) > 0 {
 			found = true
 			return
 		}
