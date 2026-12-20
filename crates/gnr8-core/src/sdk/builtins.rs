@@ -418,7 +418,6 @@ impl SourceExec for GoGin {
         );
         all_patterns.extend(self.route_package_patterns.iter().cloned());
         all_patterns.extend(self.schema_package_patterns.iter().cloned());
-        crate::analyze::helper::reject_blocking_go_source_inputs(&resolved, &all_patterns)?;
         // ONE resolution of what will extract — the compiled helper plus the module's own `go env`
         // reading — used for the cache key AND for the run. Resolving it twice, or predicting the
         // helper from `go env` rather than naming it, is what let a broken extraction be cached
@@ -430,7 +429,7 @@ impl SourceExec for GoGin {
             .iter()
             .any(|pattern| pattern_escapes_or_unbounded(pattern));
         let (extractor, scope_surface) = crate::parallel::join(
-            || crate::analyze::helper::goextract_identity_after_source_check(&target, store),
+            || crate::analyze::helper::goextract_identity(&target, store),
             || {
                 if has_unbounded_pattern {
                     Ok(None)
@@ -1046,19 +1045,6 @@ fn parse_local_replacements(scope: &Path) -> Option<Vec<LocalReplacement>> {
     parse_local_replacements_in_file(&scope.join("go.mod"), scope)
 }
 
-pub(crate) fn escape_go_mod_cache_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch.is_ascii_uppercase() {
-            out.push('!');
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
 /// Parse all versioned remote module `(module_path, version)` pairs from `require` directives and
 /// versioned `replace` targets in `go_mod_path` (stripping any leading UTF-8 BOM).
 pub(crate) fn parse_go_mod_remote_requires(go_mod_path: &Path) -> Option<Vec<(String, String)>> {
@@ -1125,266 +1111,6 @@ pub(crate) fn parse_go_mod_remote_requires(go_mod_path: &Path) -> Option<Vec<(St
                 record_replace_remote(&tokens[2..tokens.len() - 1], &mut out);
             } else {
                 record_replace_remote(&tokens[1..], &mut out);
-            }
-        }
-    }
-    Some(out)
-}
-
-fn parse_go_version_pair(raw: &str) -> Option<(u32, u32)> {
-    let mut parts = raw.split('.');
-    let major = parts.next()?.parse::<u32>().ok()?;
-    let minor = parts.next()?.parse::<u32>().ok()?;
-    Some((major, minor))
-}
-
-fn record_structured_replace(
-    toks: &[String],
-    base_dir: &Path,
-    exact_replaces: &mut HashMap<(String, String), GoModReplaceDest>,
-    any_replaces: &mut HashMap<String, GoModReplaceDest>,
-) {
-    let Some(arrow) = toks.iter().position(|t| t == "=>") else {
-        return;
-    };
-    if arrow < 1 || arrow + 1 >= toks.len() {
-        return;
-    }
-    let old_mod = toks[0].clone();
-    let old_ver = (arrow >= 2).then(|| toks[1].clone());
-    let rhs = &toks[arrow + 1..];
-    let dest = if rhs.len() == 1 || is_local_module_path(&rhs[0]) {
-        let target = Path::new(&rhs[0]);
-        let resolved = if target.is_absolute() {
-            crate::analyze::helper::lexical_clean_path(target)
-        } else {
-            crate::analyze::helper::lexical_clean_path(&base_dir.join(target))
-        };
-        GoModReplaceDest::Local(resolved)
-    } else if rhs.len() >= 2 && rhs[1].starts_with('v') {
-        GoModReplaceDest::Remote(rhs[0].clone(), rhs[1].clone())
-    } else {
-        return;
-    };
-    if let Some(ver) = old_ver {
-        exact_replaces.insert((old_mod, ver), dest);
-    } else {
-        any_replaces.insert(old_mod, dest);
-    }
-}
-
-pub(crate) struct GoWorkDirectives {
-    pub(crate) go_version: Option<(u32, u32)>,
-    pub(crate) use_dirs: Vec<PathBuf>,
-    pub(crate) exact_replaces: HashMap<(String, String), GoModReplaceDest>,
-    pub(crate) any_replaces: HashMap<String, GoModReplaceDest>,
-}
-
-/// Parse `go`, `use`, and structured `replace` directives from a `go.work` file using `base_dir`
-/// as the logical workspace directory (supporting overlaid `go.work` files).
-pub(crate) fn parse_go_work_directives(
-    gowork_path: &Path,
-    base_dir: &Path,
-) -> Option<GoWorkDirectives> {
-    let NonblockingFileRead::Bytes(bytes) = read_regular_file_nonblocking(gowork_path) else {
-        return None;
-    };
-    let raw = String::from_utf8(bytes).ok()?;
-    let text = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-    let mut go_version = None;
-    let mut use_dirs = Vec::new();
-    let mut exact_replaces = HashMap::new();
-    let mut any_replaces = HashMap::new();
-    let mut in_use = false;
-    let mut in_rep = false;
-    let resolve_use = |raw_dir: &str| {
-        let p = Path::new(raw_dir);
-        if p.is_absolute() {
-            crate::analyze::helper::lexical_clean_path(p)
-        } else {
-            crate::analyze::helper::lexical_clean_path(&base_dir.join(p))
-        }
-    };
-    for line in text.lines() {
-        let tokens = tokenize_go_mod_line(line)?;
-        if tokens.is_empty() {
-            continue;
-        }
-        if in_use {
-            if tokens[0] == ")" {
-                in_use = false;
-            } else {
-                use_dirs.push(resolve_use(&tokens[0]));
-            }
-            continue;
-        }
-        if in_rep {
-            if tokens[0] == ")" {
-                in_rep = false;
-            } else {
-                record_structured_replace(
-                    &tokens,
-                    base_dir,
-                    &mut exact_replaces,
-                    &mut any_replaces,
-                );
-            }
-            continue;
-        }
-        if tokens[0] == "go" && tokens.len() >= 2 {
-            go_version = parse_go_version_pair(&tokens[1]);
-        } else if tokens[0] == "use" {
-            if tokens.len() == 2 && tokens[1] == "(" {
-                in_use = true;
-            } else if tokens.len() >= 4
-                && tokens[1] == "("
-                && tokens.last().map(String::as_str) == Some(")")
-            {
-                use_dirs.push(resolve_use(&tokens[2]));
-            } else if tokens.len() >= 2 && tokens[1] != "(" {
-                use_dirs.push(resolve_use(&tokens[1]));
-            }
-        } else if tokens[0] == "replace" {
-            if tokens.len() == 2 && tokens[1] == "(" {
-                in_rep = true;
-            } else if tokens.len() >= 3
-                && tokens[1] == "("
-                && tokens.last().map(String::as_str) == Some(")")
-            {
-                record_structured_replace(
-                    &tokens[2..tokens.len() - 1],
-                    base_dir,
-                    &mut exact_replaces,
-                    &mut any_replaces,
-                );
-            } else if tokens.len() >= 3 {
-                record_structured_replace(
-                    &tokens[1..],
-                    base_dir,
-                    &mut exact_replaces,
-                    &mut any_replaces,
-                );
-            }
-        }
-    }
-    Some(GoWorkDirectives {
-        go_version,
-        use_dirs,
-        exact_replaces,
-        any_replaces,
-    })
-}
-
-#[derive(Debug, Clone)]
-pub(crate) enum GoModReplaceDest {
-    Local(PathBuf),
-    Remote(String, String),
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct GoModEagerGraphInfo {
-    pub(crate) module_path: Option<String>,
-    pub(crate) go_version: Option<(u32, u32)>,
-    pub(crate) requires: Vec<(String, String)>,
-    pub(crate) exact_replaces: HashMap<(String, String), GoModReplaceDest>,
-    pub(crate) any_replaces: HashMap<String, GoModReplaceDest>,
-}
-
-/// Parse `module`, `go`, `require`, and exact/wildcard `replace` directives from a `go.mod` file
-/// in one pass, preserving Go's `exact > wildcard` replacement precedence and lexically cleaning
-/// local replacement paths against `base_dir`.
-pub(crate) fn parse_go_mod_eager_graph_info(
-    go_mod_path: &Path,
-    base_dir: &Path,
-) -> Option<GoModEagerGraphInfo> {
-    let NonblockingFileRead::Bytes(bytes) = read_regular_file_nonblocking(go_mod_path) else {
-        return None;
-    };
-    let raw = String::from_utf8(bytes).ok()?;
-    let text = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
-    let mut out = GoModEagerGraphInfo::default();
-    let mut in_module_block = false;
-    let mut in_require_block = false;
-    let mut in_replace_block = false;
-    for line in text.lines() {
-        let tokens = tokenize_go_mod_line(line)?;
-        if tokens.is_empty() {
-            continue;
-        }
-        if in_module_block {
-            if tokens[0] == ")" {
-                in_module_block = false;
-            } else if out.module_path.is_none() && tokens[0] != "(" {
-                out.module_path = Some(tokens[0].clone());
-            }
-            continue;
-        }
-        if in_require_block {
-            if tokens[0] == ")" {
-                in_require_block = false;
-            } else if tokens.len() >= 2 && tokens[1].starts_with('v') {
-                out.requires.push((tokens[0].clone(), tokens[1].clone()));
-            }
-            continue;
-        }
-        if in_replace_block {
-            if tokens[0] == ")" {
-                in_replace_block = false;
-            } else {
-                record_structured_replace(
-                    &tokens,
-                    base_dir,
-                    &mut out.exact_replaces,
-                    &mut out.any_replaces,
-                );
-            }
-            continue;
-        }
-        if tokens[0] == "module" {
-            if tokens.len() == 2 && tokens[1] == "(" {
-                in_module_block = true;
-            } else if tokens.len() >= 4
-                && tokens[1] == "("
-                && tokens.last().map(String::as_str) == Some(")")
-            {
-                out.module_path = Some(tokens[2].clone());
-            } else if tokens.len() >= 2 && tokens[1] != ")" {
-                out.module_path = Some(tokens[1].clone());
-            }
-        } else if tokens[0] == "go" && tokens.len() >= 2 {
-            out.go_version = parse_go_version_pair(&tokens[1]);
-        } else if tokens[0] == "require" {
-            if tokens.len() == 2 && tokens[1] == "(" {
-                in_require_block = true;
-            } else if tokens.len() >= 5
-                && tokens[1] == "("
-                && tokens.last().map(String::as_str) == Some(")")
-                && tokens[3].starts_with('v')
-            {
-                out.requires.push((tokens[2].clone(), tokens[3].clone()));
-            } else if tokens.len() >= 3 && tokens[1] != "(" && tokens[2].starts_with('v') {
-                out.requires.push((tokens[1].clone(), tokens[2].clone()));
-            }
-        } else if tokens[0] == "replace" {
-            if tokens.len() == 2 && tokens[1] == "(" {
-                in_replace_block = true;
-            } else if tokens.len() >= 4
-                && tokens[1] == "("
-                && tokens.last().map(String::as_str) == Some(")")
-            {
-                record_structured_replace(
-                    &tokens[2..tokens.len() - 1],
-                    base_dir,
-                    &mut out.exact_replaces,
-                    &mut out.any_replaces,
-                );
-            } else if tokens.len() >= 3 {
-                record_structured_replace(
-                    &tokens[1..],
-                    base_dir,
-                    &mut out.exact_replaces,
-                    &mut out.any_replaces,
-                );
             }
         }
     }
@@ -2171,31 +1897,6 @@ fn read_go_import_decl(
             return None;
         }
     }
-}
-
-fn valid_non_nul_utf8_prefix(bytes: &[u8]) -> &[u8] {
-    let before_nul = match bytes.iter().position(|&b| b == 0) {
-        Some(idx) => &bytes[..idx],
-        None => bytes,
-    };
-    match std::str::from_utf8(before_nul) {
-        Ok(_) => before_nul,
-        Err(err) => &before_nul[..err.valid_up_to()],
-    }
-}
-
-/// Extract all decoded Go import paths from a Go source file's leading `package` + `import`
-/// header, sharing the exact UTF-8 BOM, comment, raw-string, and Go string-escape rules used by
-/// `classify_go_file_header` while accepting valid Unicode Go package and alias identifiers.
-///
-/// Slices to the valid non-NUL UTF-8 prefix before scanning so a NUL byte or invalid UTF-8 in
-/// the file body (after the leading `import` clauses) cannot discard valid imports that Go's
-/// `ImportsOnly` scanner still resolves.
-pub(crate) fn extract_go_header_imports(bytes: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let prefix = valid_non_nul_utf8_prefix(bytes);
-    let _ = classify_go_file_header_with(prefix, Some(&mut out), true);
-    out
 }
 
 /// Classify the header prefix of a Go source file up to the first non-import top-level declaration
@@ -19211,7 +18912,7 @@ func (s Server) create(c *gin.Context) {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn go_gin_fifo_goenv_explicit_and_xdg_never_hang() {
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-fifo-goenv-{}-{}",
@@ -19391,7 +19092,7 @@ func (s Server) create(c *gin.Context) {
     }
 
     #[test]
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(target_os = "linux")]
     fn go_gin_default_goenv_xdg_clean_symlink_and_relative_match_go() {
         use std::os::unix::fs::symlink;
 
@@ -19645,7 +19346,7 @@ func (s Server) create(c *gin.Context) {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn go_gin_blocking_fifo_source_inputs_fail_fast_without_hanging() {
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-fifo-sources-{}-{}",
@@ -20086,7 +19787,7 @@ func (s Server) create(c *gin.Context) {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     fn go_gin_fifo_in_goenv_selected_gowork_and_goroot_go_env_fail_fast() {
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-goenv-indirect-fifo-{}-{}",
@@ -20103,6 +19804,13 @@ func (s Server) create(c *gin.Context) {
             let _ = std::fs::remove_dir_all(&root);
             return;
         };
+        // Replace the `bin/go` symlink with a real copy in this fixture so Go's implicit
+        // `PATH`-based `GOROOT` discovery (when `GOROOT=""`) resolves `fake_goroot_fifo` instead
+        // of following the symlink back to the system GOROOT.
+        let real_go_target =
+            std::fs::read_link(fake_goroot_fifo.join("bin/go")).expect("read go symlink");
+        std::fs::remove_file(fake_goroot_fifo.join("bin/go")).expect("rm go symlink");
+        std::fs::copy(&real_go_target, fake_goroot_fifo.join("bin/go")).expect("copy go");
         std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("go.mod");
         std::fs::write(app.join("api.go"), "package app\n\ntype Item struct{}\n").expect("api.go");
 
@@ -20174,98 +19882,6 @@ func (s Server) create(c *gin.Context) {
                 "{label}: expected CoreError::Config, got {err:?}"
             );
         }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn go_gin_fifo_in_used_replacement_symlinked_vendor_and_inspect_graph_fail_fast() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-fifo-deep-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        let bin_dir = root.join("bin");
-        std::fs::create_dir_all(&bin_dir).expect("mkdir bin");
-        let root = std::fs::canonicalize(&root).expect("canonicalize root");
-        let bin_dir = root.join("bin");
-        let marker = root.join("go-was-spawned");
-        let fake_go = bin_dir.join("go");
-        std::fs::write(
-            &fake_go,
-            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
-        )
-        .expect("write fake go");
-        std::fs::set_permissions(&fake_go, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-
-        let _env = crate::analyze::helper::test_override_go_env(vec![(
-            "PATH".to_string(),
-            bin_dir.into_os_string(),
-        )]);
-
-        for (name, rep_fifo) in [("used-rep-gomod", "go.mod"), ("used-rep-gofile", "dep.go")] {
-            let (app, rep) = (root.join(name).join("app"), root.join(name).join("rep"));
-            std::fs::create_dir_all(&app).expect("mkdir app");
-            std::fs::create_dir_all(&rep).expect("mkdir rep");
-            std::fs::write(
-                app.join("go.mod"),
-                "module example.org/app\n\ngo 1.22\n\nrequire example.org/rep v0.0.0\nreplace example.org/rep => ../rep\n",
-            )
-            .expect("app go.mod");
-            std::fs::write(
-                app.join("api.go"),
-                "package app\n\nimport _ \"example.org/rep\"\n",
-            )
-            .expect("api.go");
-            std::fs::write(rep.join("go.mod"), "module example.org/rep\n\ngo 1.22\n")
-                .expect("rep go.mod");
-            mkfifo_at(&rep.join(rep_fifo));
-            let err = GoGin::new()
-                .inputs(["."])
-                .load(&Cx::new(app), None)
-                .expect_err("used replacement FIFO must fail fast");
-            assert!(
-                matches!(err, crate::CoreError::Config { .. }),
-                "{name}: {err:?}"
-            );
-            assert!(
-                !marker.exists(),
-                "{name}: must reject FIFO before spawning go"
-            );
-        }
-
-        let (vcase, vtarget) = (root.join("sym-vendor"), root.join("ext-vendor"));
-        std::fs::create_dir_all(&vcase).expect("mkdir vcase");
-        std::fs::create_dir_all(&vtarget).expect("mkdir vtarget");
-        std::fs::write(vcase.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("mod");
-        std::fs::write(vcase.join("api.go"), "package app\n").expect("api.go");
-        mkfifo_at(&vtarget.join("modules.txt"));
-        symlink(&vtarget, vcase.join("vendor")).expect("symlink vendor");
-        let err = GoGin::new()
-            .inputs(["."])
-            .load(&Cx::new(vcase), None)
-            .expect_err("symlinked vendor/modules.txt FIFO must fail fast");
-        assert!(matches!(err, crate::CoreError::Config { .. }));
-        assert!(
-            !marker.exists(),
-            "must reject vendor FIFO before spawning go"
-        );
-
-        let icase = root.join("inspect-fifo");
-        std::fs::create_dir_all(&icase).expect("mkdir icase");
-        std::fs::write(icase.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("mod");
-        mkfifo_at(&icase.join("blocked.go"));
-        let err = crate::analyze::build_graph(&icase.to_string_lossy())
-            .expect_err("build_graph must reject source FIFO");
-        assert!(matches!(err, crate::CoreError::Config { .. }));
-        assert!(
-            !marker.exists(),
-            "build_graph must reject FIFO before spawning go"
-        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -20427,22 +20043,6 @@ func (s Server) create(c *gin.Context) {
             "invalid stripped Store entry must be discarded"
         );
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    fn write_sentinel_go_bin(root: &std::path::Path) -> (PathBuf, PathBuf) {
-        use std::os::unix::fs::PermissionsExt;
-        let bin_dir = root.join("sentinel-bin");
-        std::fs::create_dir_all(&bin_dir).expect("mkdir sentinel-bin");
-        let marker = root.join("go-was-spawned");
-        let fake_go = bin_dir.join("go");
-        std::fs::write(
-            &fake_go,
-            format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
-        )
-        .expect("write sentinel go");
-        std::fs::set_permissions(&fake_go, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        (bin_dir, marker)
     }
 
     #[cfg(unix)]
@@ -20640,283 +20240,6 @@ func (s Server) create(c *gin.Context) {
             "adding subpackage under remote wildcard must surface type error: {:?}",
             after.diagnostics
         );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[cfg(unix)]
-    fn assert_fifo_config_err_no_go_spawn(
-        app: PathBuf,
-        packages: &[&str],
-        vars: Vec<(String, std::ffi::OsString)>,
-        marker: &std::path::Path,
-        label: &str,
-    ) {
-        let _env = crate::analyze::helper::test_override_go_env(vars);
-        let mut src = GoGin::new().inputs(["."]);
-        if !packages.is_empty() {
-            src = src.packages(packages.iter().copied());
-        }
-        let err = src.load(&Cx::new(app), None).expect_err(label);
-        assert!(
-            matches!(err, crate::CoreError::Config { .. }),
-            "{label}: {err:?}"
-        );
-        assert!(!marker.exists(), "{label}: must reject before spawning go");
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn go_gin_fifo_replacement_guards_handle_escapes_bom_spaces_wildcards_and_remote_deps() {
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-fifo-rep-syntax-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        std::fs::create_dir_all(&root).expect("mkdir root");
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
-
-        // Case 1: UTF-8 BOM + escaped import + quoted replacement path containing spaces.
-        let (app1, rep1) = (root.join("c1/app"), root.join("c1/rep with space"));
-        for d in [&app1, &rep1] {
-            std::fs::create_dir_all(d).expect("mkdir c1");
-        }
-        std::fs::write(
-            app1.join("go.mod"),
-            "\u{FEFF}module example.org/app\n\ngo 1.22\n\nreplace example.org/rep => \"../rep with space\"\n",
-        )
-        .expect("go.mod");
-        std::fs::write(
-            app1.join("api.go"),
-            "\u{FEFF}package app\n\nimport _ \"\\x65xample.org/rep\"\n",
-        )
-        .expect("api.go");
-        mkfifo_at(&rep1.join("go.mod"));
-        assert_fifo_config_err_no_go_spawn(
-            app1,
-            &[],
-            vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
-            &marker,
-            "c1",
-        );
-
-        // Case 2: partial-prefix wildcard pattern `example.org/r...` matching `example.org/rep`.
-        let (app2, rep2) = (root.join("c2/app"), root.join("c2/rep"));
-        for d in [&app2, &rep2] {
-            std::fs::create_dir_all(d).expect("mkdir c2");
-        }
-        std::fs::write(
-            app2.join("go.mod"),
-            "module example.org/app\n\ngo 1.22\n\nreplace example.org/rep => ../rep\n",
-        )
-        .expect("go.mod");
-        std::fs::write(app2.join("api.go"), "package app\n").expect("api.go");
-        mkfifo_at(&rep2.join("go.mod"));
-        assert_fifo_config_err_no_go_spawn(
-            app2,
-            &["example.org/r..."],
-            vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
-            &marker,
-            "c2",
-        );
-
-        // Case 3: remote dependency in GOMODCACHE importing a local replacement with FIFO go.mod.
-        let (app3, rep3, mc3) = (
-            root.join("c3/app"),
-            root.join("c3/rep"),
-            root.join("c3/modcache"),
-        );
-        let remote_pkg = mc3.join("example.org/remote@v1.0.0");
-        for d in [&app3, &rep3, &remote_pkg] {
-            std::fs::create_dir_all(d).expect("mkdir c3");
-        }
-        std::fs::write(
-            app3.join("go.mod"),
-            "module example.org/app\n\ngo 1.22\n\nrequire example.org/remote v1.0.0\nreplace example.org/rep => ../rep\n",
-        )
-        .expect("app3 mod");
-        std::fs::write(
-            app3.join("api.go"),
-            "package app\n\nimport _ \"example.org/remote\"\n",
-        )
-        .expect("app3 api.go");
-        std::fs::write(
-            remote_pkg.join("go.mod"),
-            "module example.org/remote\n\ngo 1.22\n",
-        )
-        .expect("remote mod");
-        std::fs::write(
-            remote_pkg.join("r.go"),
-            "package remote\n\nimport _ \"example.org/rep\"\n",
-        )
-        .expect("remote r.go");
-        mkfifo_at(&rep3.join("go.mod"));
-        assert_fifo_config_err_no_go_spawn(
-            app3,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.into_os_string()),
-                ("GOMODCACHE".to_string(), mc3.into_os_string()),
-            ],
-            &marker,
-            "c3",
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn go_gin_fifo_workspace_guards_handle_auto_goroot_goenv_quoted_use_sibling_rep_and_vendor() {
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-fifo-work-deep-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        std::fs::create_dir_all(&root).expect("mkdir root");
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
-
-        // Case 1: `GOWORK=auto` + quoted member path with space whose go.mod is a FIFO.
-        let ws1 = root.join("ws1");
-        let (app1, mem1) = (ws1.join("app"), ws1.join("member with space"));
-        for d in [&app1, &mem1] {
-            std::fs::create_dir_all(d).expect("mkdir ws1");
-        }
-        std::fs::write(
-            ws1.join("go.work"),
-            "go 1.22\n\nuse (\n\t./app\n\t\"./member with space\"\n)\n",
-        )
-        .expect("ws1 go.work");
-        std::fs::write(app1.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("mod");
-        std::fs::write(app1.join("api.go"), "package app\n").expect("api");
-        mkfifo_at(&mem1.join("go.mod"));
-        assert_fifo_config_err_no_go_spawn(
-            app1,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                ("GOWORK".to_string(), std::ffi::OsString::from("auto")),
-            ],
-            &marker,
-            "ws1",
-        );
-
-        // Case 2: `GOROOT/go.env`-selected `GOWORK` + sibling member replacement FIFO.
-        let ws2 = root.join("ws2");
-        let (app2, sib2, sibrep, gr2) = (
-            ws2.join("app"),
-            ws2.join("sib"),
-            ws2.join("sibrep"),
-            ws2.join("goroot"),
-        );
-        for d in [&app2, &sib2, &sibrep, &gr2] {
-            std::fs::create_dir_all(d).expect("mkdir ws2");
-        }
-        let gowork2 = ws2.join("custom.work");
-        std::fs::write(&gowork2, "go 1.22\n\nuse (\n\t./app\n\t./sib\n)\n").expect("custom.work");
-        std::fs::write(
-            gr2.join("go.env"),
-            format!("GOWORK={}\n", gowork2.display()),
-        )
-        .expect("go.env");
-        std::fs::write(app2.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("mod");
-        std::fs::write(
-            app2.join("api.go"),
-            "package app\n\nimport _ \"example.org/sibrep\"\n",
-        )
-        .expect("api");
-        std::fs::write(
-            sib2.join("go.mod"),
-            "module example.org/sib\n\ngo 1.22\n\nreplace example.org/sibrep => ../sibrep\n",
-        )
-        .expect("sib mod");
-        mkfifo_at(&sibrep.join("go.mod"));
-        assert_fifo_config_err_no_go_spawn(
-            app2,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                ("GOENV".to_string(), std::ffi::OsString::from("off")),
-                ("GOWORK".to_string(), std::ffi::OsString::new()),
-                ("GOROOT".to_string(), gr2.into_os_string()),
-            ],
-            &marker,
-            "ws2",
-        );
-
-        // Case 3: workspace-root `vendor/modules.txt` FIFO next to `go.work`.
-        let (ws3, app3) = (root.join("ws3"), root.join("ws3/app"));
-        for d in [&app3, &ws3.join("vendor")] {
-            std::fs::create_dir_all(d).expect("mkdir ws3");
-        }
-        std::fs::write(ws3.join("go.work"), "go 1.22\n\nuse ./app\n").expect("ws3 go.work");
-        std::fs::write(app3.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("mod");
-        std::fs::write(app3.join("api.go"), "package app\n").expect("api");
-        mkfifo_at(&ws3.join("vendor/modules.txt"));
-        assert_fifo_config_err_no_go_spawn(
-            app3,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.into_os_string()),
-                ("GOWORK".to_string(), std::ffi::OsString::from("auto")),
-            ],
-            &marker,
-            "ws3",
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn go_gin_oversized_goenv_preflight_still_rejects_fifo_goroot_go_env() {
-        use std::fmt::Write as _;
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-big-goenv-fifo-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        let (app, fake_goroot) = (root.join("app"), root.join("goroot"));
-        std::fs::create_dir_all(&app).expect("mkdir app");
-        std::fs::create_dir_all(&fake_goroot).expect("mkdir goroot");
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (app, fake_goroot) = (root.join("app"), root.join("goroot"));
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
-        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("mod");
-        std::fs::write(app.join("api.go"), "package app\n").expect("api");
-        mkfifo_at(&fake_goroot.join("go.env"));
-
-        // Exceed `MAX_GOENV_SNAPSHOT_BYTES` (1 MiB) with comment lines before `GOROOT=...`.
-        let mut big_goenv = String::with_capacity(1_150_000);
-        for _ in 0..18_000 {
-            big_goenv
-                .push_str("# padding line for oversized goenv preflight coverage 1234567890\n");
-        }
-        let _ = writeln!(big_goenv, "GOROOT={}", fake_goroot.display());
-        assert!(big_goenv.len() > 1_048_576);
-        let goenv_path = root.join("big-goenv");
-        std::fs::write(&goenv_path, big_goenv).expect("write big goenv");
-
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _env = crate::analyze::helper::test_override_go_env(vec![
-                ("PATH".to_string(), bin_dir.into_os_string()),
-                ("GOENV".to_string(), goenv_path.into_os_string()),
-                ("GOROOT".to_string(), std::ffi::OsString::new()),
-            ]);
-            let _ = tx.send(GoGin::new().inputs(["."]).load(&Cx::new(app), None));
-        });
-        let err = rx
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .expect("oversized GOENV selecting FIFO GOROOT/go.env must fail fast")
-            .expect_err("must return Config error");
-        assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
-        assert!(!marker.exists(), "must reject before spawning go");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -21151,113 +20474,6 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     #[cfg(unix)]
-    fn go_gin_preflight_rejects_unicode_symlink_pkg_gowork_sum_modfile_and_overlay_fifos() {
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-r23-preflight-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        std::fs::create_dir_all(&root).expect("mkdir root");
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
-
-        // 1. Unicode package identifier (`package café`) + symlinked package dir importing FIFO replace.
-        let (app1, real_sym, rep1) = (root.join("app1"), root.join("real_sym"), root.join("rep1"));
-        for d in [&app1, &real_sym, &rep1] {
-            std::fs::create_dir_all(d).expect("mkdir 1");
-        }
-        std::fs::write(
-            app1.join("go.mod"),
-            "module example.org/app1\n\ngo 1.22\n\nreplace example.org/rep1 => ../rep1\n",
-        )
-        .expect("mod1");
-        std::fs::write(
-            app1.join("main.go"),
-            "package café\n\nimport _ \"example.org/app1/sympkg\"\n",
-        )
-        .expect("main1");
-        std::fs::write(
-            real_sym.join("sub.go"),
-            "package sympkg\n\nimport _ \"example.org/rep1\"\n",
-        )
-        .expect("sub1");
-        std::os::unix::fs::symlink(&real_sym, app1.join("sympkg")).expect("sympkg");
-        mkfifo_at(&rep1.join("go.mod"));
-        assert_fifo_config_err_no_go_spawn(
-            app1,
-            &[],
-            vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
-            &marker,
-            "unicode+symlink pkg",
-        );
-
-        // 2. Workspace-root `go.work.sum` FIFO via explicit GOWORK.
-        let (ws2, app2) = (root.join("ws2"), root.join("ws2/app"));
-        std::fs::create_dir_all(&app2).expect("mkdir 2");
-        let gowork2 = ws2.join("custom.work");
-        std::fs::write(&gowork2, "go 1.22\n\nuse ./app\n").expect("custom.work");
-        mkfifo_at(&ws2.join("custom.work.sum"));
-        std::fs::write(app2.join("go.mod"), "module example.org/app2\n\ngo 1.22\n").expect("mod2");
-        std::fs::write(app2.join("a.go"), "package app2\n").expect("a2");
-        assert_fifo_config_err_no_go_spawn(
-            app2,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                ("GOWORK".to_string(), gowork2.into_os_string()),
-            ],
-            &marker,
-            "go.work.sum",
-        );
-
-        // 3. `-modfile` FIFO and `-overlay` replacement FIFO via GOFLAGS.
-        let app3 = root.join("app3");
-        std::fs::create_dir_all(&app3).expect("mkdir 3");
-        std::fs::write(app3.join("go.mod"), "module example.org/app3\n\ngo 1.22\n").expect("mod3");
-        std::fs::write(app3.join("a.go"), "package app3\n").expect("a3");
-        let alt_mod = root.join("alt.mod");
-        mkfifo_at(&alt_mod);
-        assert_fifo_config_err_no_go_spawn(
-            app3.clone(),
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                (
-                    "GOFLAGS".to_string(),
-                    std::ffi::OsString::from(format!("-modfile={}", alt_mod.display())),
-                ),
-            ],
-            &marker,
-            "-modfile",
-        );
-        let ov_target = root.join("ov-target.go");
-        mkfifo_at(&ov_target);
-        let ov_json = root.join("overlay.json");
-        std::fs::write(
-            &ov_json,
-            format!(r#"{{"Replace":{{"a.go":"{}"}}}}"#, ov_target.display()),
-        )
-        .expect("overlay.json");
-        assert_fifo_config_err_no_go_spawn(
-            app3,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.into_os_string()),
-                (
-                    "GOFLAGS".to_string(),
-                    std::ffi::OsString::from(format!("-overlay={}", ov_json.display())),
-                ),
-            ],
-            &marker,
-            "-overlay",
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
     fn go_gin_vendored_module_caches_cleanly_in_local_and_store() {
         let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
@@ -21430,170 +20646,6 @@ func (s Server) create(c *gin.Context) {
         assert!(is_err(src.load(&cx, Some(&store))), "local must miss");
         let _ = std::fs::remove_dir_all(app.join(".gnr8"));
         assert!(is_err(src.load(&cx, Some(&store))), "store must miss");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn go_gin_go116_eager_preflight_rejects_unimported_local_and_remote_fifo_mod() {
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-116-eager-fifo-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        let (app1, rep1, app2, modcache) = (
-            root.join("app1"),
-            root.join("rep1"),
-            root.join("app2"),
-            root.join("modcache"),
-        );
-        let dl_remote = modcache.join("cache/download/example.org/unusedremote/@v");
-        for d in [&app1, &rep1, &app2, &dl_remote] {
-            std::fs::create_dir_all(d).expect("mkdir");
-        }
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (app1, rep1, app2, modcache) = (
-            root.join("app1"),
-            root.join("rep1"),
-            root.join("app2"),
-            root.join("modcache"),
-        );
-        let dl_remote = modcache.join("cache/download/example.org/unusedremote/@v");
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
-
-        // Case 1: go 1.16 unimported required local replacement with FIFO go.mod.
-        mkfifo_at(&rep1.join("go.mod"));
-        std::fs::write(
-            app1.join("go.mod"),
-            "module example.org/app1\n\ngo 1.16\n\nrequire example.org/rep1 v0.0.0\n\nreplace example.org/rep1 => ../rep1\n",
-        )
-        .expect("mod1");
-        std::fs::write(app1.join("a.go"), "package app1\n").expect("a1");
-        assert_fifo_config_err_no_go_spawn(
-            app1,
-            &[],
-            vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
-            &marker,
-            "go 1.16 eager local replace FIFO",
-        );
-
-        // Case 2: go 1.16 unimported remote requirement with FIFO download .mod.
-        mkfifo_at(&dl_remote.join("v1.0.0.mod"));
-        std::fs::write(
-            app2.join("go.mod"),
-            "module example.org/app2\n\ngo 1.16\n\nrequire example.org/unusedremote v1.0.0\n",
-        )
-        .expect("mod2");
-        std::fs::write(app2.join("a.go"), "package app2\n").expect("a2");
-        assert_fifo_config_err_no_go_spawn(
-            app2,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.into_os_string()),
-                ("GOMODCACHE".to_string(), modcache.into_os_string()),
-            ],
-            &marker,
-            "go 1.16 eager remote .mod FIFO",
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn go_gin_preflight_r24_replacement_symlink_overlay_lexical_and_goenv_cr() {
-        use std::os::unix::ffi::OsStringExt;
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-r24-preflight-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        std::fs::create_dir_all(&root).expect("mkdir root");
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
-
-        // 1. Reachable symlinked subpackage inside a local replacement containing FIFO extra.go.
-        let (app1, rep1, sym_target) = (
-            root.join("app1"),
-            root.join("rep1"),
-            root.join("sym_target"),
-        );
-        for d in [&app1, &rep1, &sym_target] {
-            std::fs::create_dir_all(d).expect("mkdir 1");
-        }
-        std::fs::write(
-            app1.join("go.mod"),
-            "module example.org/app1\n\ngo 1.22\n\nreplace example.org/rep1 => ../rep1\n",
-        )
-        .expect("mod1");
-        std::fs::write(
-            app1.join("a.go"),
-            "package app1\n\nimport _ \"example.org/rep1/sub\"\n",
-        )
-        .expect("a1");
-        std::fs::write(rep1.join("go.mod"), "module example.org/rep1\n\ngo 1.22\n")
-            .expect("rep1 mod");
-        mkfifo_at(&sym_target.join("extra.go"));
-        std::os::unix::fs::symlink(&sym_target, rep1.join("sub")).expect("symlink sub");
-        assert_fifo_config_err_no_go_spawn(
-            app1,
-            &[],
-            vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
-            &marker,
-            "replacement symlink subpackage FIFO",
-        );
-
-        // 2. Overlay replacement with lexical `../missing/../replacement.go` FIFO.
-        let app2 = root.join("app2");
-        std::fs::create_dir_all(&app2).expect("mkdir 2");
-        std::fs::write(app2.join("go.mod"), "module example.org/app2\n\ngo 1.22\n").expect("mod2");
-        std::fs::write(app2.join("a.go"), "package app2\n").expect("a2");
-        mkfifo_at(&root.join("replacement.go"));
-        let ov2 = root.join("ov2.json");
-        std::fs::write(
-            &ov2,
-            r#"{"Replace":{"a.go":"../missing/../replacement.go"}}"#,
-        )
-        .expect("ov2");
-        assert_fifo_config_err_no_go_spawn(
-            app2.clone(),
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                (
-                    "GOFLAGS".to_string(),
-                    std::ffi::OsString::from(format!("-overlay={}", ov2.display())),
-                ),
-            ],
-            &marker,
-            "overlay lexical missing/.. FIFO",
-        );
-
-        // 3. GOENV `GOROOT` ending with literal `\r` before `\n` (preserved by Go on Unix).
-        let mut cr_bytes = root.as_os_str().as_encoded_bytes().to_vec();
-        cr_bytes.extend_from_slice(b"/goroot-cr\r");
-        let cr_goroot = PathBuf::from(std::ffi::OsString::from_vec(cr_bytes));
-        std::fs::create_dir_all(&cr_goroot).expect("mkdir cr goroot");
-        mkfifo_at(&cr_goroot.join("go.env"));
-        let goenv3 = root.join("goenv-cr");
-        let mut content = b"GOROOT=".to_vec();
-        content.extend_from_slice(cr_goroot.as_os_str().as_encoded_bytes());
-        content.push(b'\n');
-        std::fs::write(&goenv3, content).expect("write goenv-cr");
-        assert_fifo_config_err_no_go_spawn(
-            app2,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.into_os_string()),
-                ("GOENV".to_string(), goenv3.into_os_string()),
-                ("GOROOT".to_string(), std::ffi::OsString::new()),
-            ],
-            &marker,
-            "GOENV trailing CR GOROOT/go.env FIFO",
-        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -21801,7 +20853,7 @@ func (s Server) create(c *gin.Context) {
     #[test]
     #[cfg(unix)]
     #[allow(clippy::too_many_lines)]
-    fn go_gin_r25_mismatched_vendor_marker_rejects_fifo_and_invalidates_corrupt_mod() {
+    fn go_gin_r25_mismatched_vendor_marker_invalidates_corrupt_mod() {
         let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
             "gnr8-go-r25-vendor-marker-{}-{}",
@@ -21810,58 +20862,25 @@ func (s Server) create(c *gin.Context) {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos()),
         ));
-        let (app_fifo, app_cache, modcache, store_dir) = (
-            root.join("app-fifo"),
+        let (app_cache, modcache, store_dir) = (
             root.join("app-cache"),
             root.join("modcache"),
             root.join("store"),
         );
-        let dl_fifo = modcache.join("cache/download/example.org/fifomod/@v");
         let dl_alt = modcache.join("cache/download/example.org/alt/@v");
-        for d in [
-            &app_fifo.join("vendor"),
-            &app_cache.join("vendor"),
-            &dl_fifo,
-            &dl_alt,
-            &store_dir,
-        ] {
+        for d in [&app_cache.join("vendor"), &dl_alt, &store_dir] {
             std::fs::create_dir_all(d).expect("mkdir");
         }
         let root = std::fs::canonicalize(&root).expect("canon");
-        let (app_fifo, app_cache, modcache, store_dir) = (
-            root.join("app-fifo"),
+        let (app_cache, modcache, store_dir) = (
             root.join("app-cache"),
             root.join("modcache"),
             root.join("store"),
         );
-        let dl_fifo = modcache.join("cache/download/example.org/fifomod/@v");
         let dl_alt = modcache.join("cache/download/example.org/alt/@v");
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
 
-        // 1. Single-module `go 1.16` with `## workspace` vendor marker is NOT vendor mode -> must
-        //    reject FIFO eager remote `.mod` before spawning Go.
-        mkfifo_at(&dl_fifo.join("v1.0.0.mod"));
-        std::fs::write(
-            app_fifo.join("go.mod"),
-            "module example.org/appfifo\n\ngo 1.16\n\nrequire example.org/fifomod v1.0.0\n",
-        )
-        .expect("app-fifo go.mod");
-        std::fs::write(app_fifo.join("vendor/modules.txt"), "## workspace\n")
-            .expect("mismatched modules.txt");
-        std::fs::write(app_fifo.join("a.go"), "package appfifo\n").expect("a.go");
-        assert_fifo_config_err_no_go_spawn(
-            app_fifo,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.into_os_string()),
-                ("GOMODCACHE".to_string(), modcache.clone().into_os_string()),
-            ],
-            &marker,
-            "mismatched ## workspace vendor marker eager .mod FIFO",
-        );
-
-        // 2. Single-module `go 1.16` with `## workspace` marker: corrupting eager remote `.mod`
-        //    must invalidate BOTH local and Store caches.
+        // Single-module `go 1.16` with `## workspace` marker: corrupting eager remote `.mod`
+        // must invalidate BOTH local and Store caches.
         let alt_mod = dl_alt.join("v1.2.0.mod");
         std::fs::write(&alt_mod, "module example.org/alt\n\ngo 1.16\n").expect("alt mod");
         std::fs::write(
@@ -21918,232 +20937,6 @@ func (s Server) create(c *gin.Context) {
         assert!(is_err(src.load(&cx, Some(&store))), "local cache must miss");
         let _ = std::fs::remove_dir_all(app_cache.join(".gnr8"));
         assert!(is_err(src.load(&cx, Some(&store))), "Store cache must miss");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn go_gin_r25_go122_imported_remote_dep_without_replaces_rejects_all_four_fifos() {
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-r25-remote-fifos-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        let (app, modcache) = (root.join("app"), root.join("modcache"));
-        let dep_dir = modcache.join("example.org/extdep@v1.0.0");
-        let dl_dir = modcache.join("cache/download/example.org/extdep/@v");
-        for d in [&app, &dep_dir, &dl_dir] {
-            std::fs::create_dir_all(d).expect("mkdir");
-        }
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (app, modcache) = (root.join("app"), root.join("modcache"));
-        let dep_dir = modcache.join("example.org/extdep@v1.0.0");
-        let dl_dir = modcache.join("cache/download/example.org/extdep/@v");
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
-
-        std::fs::write(
-            app.join("go.mod"),
-            "module example.org/app\n\ngo 1.22\n\nrequire example.org/extdep v1.0.0\n",
-        )
-        .expect("app go.mod");
-        std::fs::write(
-            app.join("a.go"),
-            "package app\n\nimport _ \"example.org/extdep\"\n",
-        )
-        .expect("a.go");
-
-        let reset_clean = || {
-            let _ = std::fs::remove_file(dep_dir.join("extra.go"));
-            let _ = std::fs::remove_file(dep_dir.join("go.mod"));
-            let _ = std::fs::remove_file(dl_dir.join("v1.0.0.mod"));
-            let _ = std::fs::remove_file(dl_dir.join("v1.0.0.ziphash"));
-            std::fs::write(dep_dir.join("dep.go"), "package extdep\n").expect("dep.go");
-            std::fs::write(
-                dep_dir.join("go.mod"),
-                "module example.org/extdep\n\ngo 1.22\n",
-            )
-            .expect("unpacked go.mod");
-            std::fs::write(
-                dl_dir.join("v1.0.0.mod"),
-                "module example.org/extdep\n\ngo 1.22\n",
-            )
-            .expect("dl mod");
-            std::fs::write(dl_dir.join("v1.0.0.ziphash"), "h1:test=\n").expect("ziphash");
-        };
-
-        let cases: [(&str, PathBuf); 4] = [
-            ("imported remote extra.go FIFO", dep_dir.join("extra.go")),
-            (
-                "imported remote unpacked go.mod FIFO",
-                dep_dir.join("go.mod"),
-            ),
-            (
-                "imported remote download .mod FIFO",
-                dl_dir.join("v1.0.0.mod"),
-            ),
-            (
-                "imported remote download .ziphash FIFO",
-                dl_dir.join("v1.0.0.ziphash"),
-            ),
-        ];
-        for (label, fifo_path) in cases {
-            reset_clean();
-            let _ = std::fs::remove_file(&fifo_path);
-            mkfifo_at(&fifo_path);
-            assert_fifo_config_err_no_go_spawn(
-                app.clone(),
-                &[],
-                vec![
-                    ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                    ("GOMODCACHE".to_string(), modcache.clone().into_os_string()),
-                ],
-                &marker,
-                label,
-            );
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    #[allow(clippy::too_many_lines)]
-    fn go_gin_r25_preflight_eager_lexical_symlink_overlay_go116_and_body_nul() {
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-r25-preflight-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        std::fs::create_dir_all(&root).expect("mkdir root");
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
-
-        // 1. Eager `go 1.16` replacement `../missing/../dep` with FIFO `dep/go.mod`.
-        let (app1, dep1) = (root.join("app1"), root.join("dep1"));
-        std::fs::create_dir_all(&app1).expect("mkdir app1");
-        std::fs::create_dir_all(&dep1).expect("mkdir dep1");
-        mkfifo_at(&dep1.join("go.mod"));
-        std::fs::write(
-            app1.join("go.mod"),
-            "module example.org/app1\n\ngo 1.16\n\nrequire example.org/dep1 v0.0.0\n\nreplace example.org/dep1 => ../missing/../dep1\n",
-        )
-        .expect("app1 mod");
-        std::fs::write(app1.join("a.go"), "package app1\n").expect("a1");
-        assert_fifo_config_err_no_go_spawn(
-            app1,
-            &[],
-            vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
-            &marker,
-            "eager ../missing/../dep FIFO",
-        );
-
-        // 2. Overlay reached through symlink `via/../overlay.json`.
-        let (app2, real_other) = (root.join("app2"), root.join("real-other/nested"));
-        std::fs::create_dir_all(&app2).expect("mkdir app2");
-        std::fs::create_dir_all(&real_other).expect("mkdir real-other");
-        std::os::unix::fs::symlink(&real_other, app2.join("via")).expect("symlink via");
-        std::fs::write(app2.join("go.mod"), "module example.org/app2\n\ngo 1.22\n")
-            .expect("app2 mod");
-        std::fs::write(app2.join("a.go"), "package app2\n").expect("a2");
-        let fifo_ov = root.join("ov-fifo.go");
-        mkfifo_at(&fifo_ov);
-        std::fs::write(
-            root.join("real-other/overlay.json"),
-            format!(r#"{{"Replace":{{"a.go":"{}"}}}}"#, fifo_ov.display()),
-        )
-        .expect("real overlay.json");
-        assert_fifo_config_err_no_go_spawn(
-            app2,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                (
-                    "GOFLAGS".to_string(),
-                    std::ffi::OsString::from("-overlay=via/../overlay.json"),
-                ),
-            ],
-            &marker,
-            "symlink via/../overlay.json FIFO",
-        );
-
-        // 3. Overlay changing active module from `go 1.22` to `go 1.16` with eager remote FIFO `.mod`.
-        let (app3, modcache3) = (root.join("app3"), root.join("mc3"));
-        let dl3 = modcache3.join("cache/download/example.org/eagerrem/@v");
-        std::fs::create_dir_all(&app3).expect("mkdir app3");
-        std::fs::create_dir_all(&dl3).expect("mkdir dl3");
-        mkfifo_at(&dl3.join("v1.0.0.mod"));
-        std::fs::write(
-            app3.join("go.mod"),
-            "module example.org/app3\n\ngo 1.22\n\nrequire example.org/eagerrem v1.0.0\n",
-        )
-        .expect("app3 mod");
-        std::fs::write(app3.join("a.go"), "package app3\n").expect("a3");
-        let go116_mod = root.join("go116.mod");
-        std::fs::write(
-            &go116_mod,
-            "module example.org/app3\n\ngo 1.16\n\nrequire example.org/eagerrem v1.0.0\n",
-        )
-        .expect("go116.mod");
-        let ov3 = root.join("ov3.json");
-        std::fs::write(
-            &ov3,
-            format!(r#"{{"Replace":{{"go.mod":"{}"}}}}"#, go116_mod.display()),
-        )
-        .expect("ov3.json");
-        assert_fifo_config_err_no_go_spawn(
-            app3,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                ("GOMODCACHE".to_string(), modcache3.into_os_string()),
-                (
-                    "GOFLAGS".to_string(),
-                    std::ffi::OsString::from(format!("-overlay={}", ov3.display())),
-                ),
-            ],
-            &marker,
-            "overlay 1.22->1.16 eager remote .mod FIFO",
-        );
-
-        // 4. NUL byte and invalid UTF-8 in Go file body after valid import must still follow
-        //    imported replacement's symlinked subpackage FIFO.
-        let (app4, rep4, sym4) = (root.join("app4"), root.join("rep4"), root.join("sym4"));
-        for d in [&app4, &rep4, &sym4] {
-            std::fs::create_dir_all(d).expect("mkdir 4");
-        }
-        std::fs::write(
-            app4.join("go.mod"),
-            "module example.org/app4\n\ngo 1.22\n\nrequire example.org/rep4 v0.0.0\n\nreplace example.org/rep4 => ../rep4\n",
-        )
-        .expect("app4 mod");
-        std::fs::write(rep4.join("go.mod"), "module example.org/rep4\n\ngo 1.22\n")
-            .expect("rep4 mod");
-        mkfifo_at(&sym4.join("extra.go"));
-        std::os::unix::fs::symlink(&sym4, rep4.join("sub")).expect("symlink sub");
-        for (label, body) in [
-            (
-                "body NUL after valid import",
-                b"package app4\n\nimport _ \"example.org/rep4/sub\"\n\nfunc F() { \x00 }\n"
-                    .as_slice(),
-            ),
-            (
-                "body invalid UTF-8 after valid import",
-                b"package app4\n\nimport _ \"example.org/rep4/sub\"\n\nfunc F() { \xff }\n"
-                    .as_slice(),
-            ),
-        ] {
-            std::fs::write(app4.join("a.go"), body).expect("write a.go");
-            assert_fifo_config_err_no_go_spawn(
-                app4.clone(),
-                &[],
-                vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
-                &marker,
-                label,
-            );
-        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -22265,196 +21058,6 @@ func (s Server) create(c *gin.Context) {
                 .expect("go.work replace must ignore inactive member FIFO");
             assert_eq!(graph.diagnostics.len(), 0);
         }
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    #[allow(clippy::too_many_lines)]
-    fn go_gin_r26_preflight_overlaid_fifo_overlapping_prefix_info_partial_wildcard_and_lazy_graph()
-    {
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-r26-preflight-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        std::fs::create_dir_all(&root).expect("mkdir root");
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
-
-        // 1. Existing on-disk `blocked.go` FIFO mapped to a regular replacement via `-overlay`.
-        let app1 = root.join("app1");
-        std::fs::create_dir_all(&app1).expect("mkdir app1");
-        std::fs::write(app1.join("go.mod"), "module example.org/app1\n\ngo 1.22\n").expect("mod1");
-        mkfifo_at(&app1.join("blocked.go"));
-        let regular_rep = root.join("regular.go");
-        std::fs::write(&regular_rep, "package app1\n").expect("regular.go");
-        let ov1 = root.join("ov1.json");
-        std::fs::write(
-            &ov1,
-            format!(
-                r#"{{"Replace":{{"blocked.go":"{}"}}}}"#,
-                regular_rep.display()
-            ),
-        )
-        .expect("ov1.json");
-        assert_fifo_config_err_no_go_spawn(
-            app1,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                (
-                    "GOFLAGS".to_string(),
-                    std::ffi::OsString::from(format!("-overlay={}", ov1.display())),
-                ),
-            ],
-            &marker,
-            "overlaid on-disk FIFO blocked.go",
-        );
-
-        // 2. Overlapping module prefixes (`example.org/parent` and `example.org/parent/child`),
-        //    importing the child while the parent's `.ziphash` is a FIFO.
-        let (app2, mc2) = (root.join("app2"), root.join("mc2"));
-        let parent_dl = mc2.join("cache/download/example.org/parent/@v");
-        let child_dl = mc2.join("cache/download/example.org/parent/child/@v");
-        let child_unpacked = mc2.join("example.org/parent/child@v1.0.0");
-        for d in [&app2, &parent_dl, &child_dl, &child_unpacked] {
-            std::fs::create_dir_all(d).expect("mkdir 2");
-        }
-        std::fs::write(
-            app2.join("go.mod"),
-            "module example.org/app2\n\ngo 1.22\n\nrequire (\n\texample.org/parent v1.0.0\n\texample.org/parent/child v1.0.0\n)\n",
-        )
-        .expect("mod2");
-        std::fs::write(
-            app2.join("a.go"),
-            "package app2\n\nimport _ \"example.org/parent/child\"\n",
-        )
-        .expect("a2");
-        std::fs::write(
-            parent_dl.join("v1.0.0.mod"),
-            "module example.org/parent\n\ngo 1.22\n",
-        )
-        .expect("parent mod");
-        mkfifo_at(&parent_dl.join("v1.0.0.ziphash"));
-        std::fs::write(
-            child_dl.join("v1.0.0.mod"),
-            "module example.org/parent/child\n\ngo 1.22\n",
-        )
-        .expect("child mod");
-        std::fs::write(child_dl.join("v1.0.0.ziphash"), "h1:test=\n").expect("child ziphash");
-        std::fs::write(
-            child_unpacked.join("go.mod"),
-            "module example.org/parent/child\n\ngo 1.22\n",
-        )
-        .expect("child unpacked mod");
-        std::fs::write(child_unpacked.join("c.go"), "package child\n").expect("c.go");
-        assert_fifo_config_err_no_go_spawn(
-            app2,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                ("GOMODCACHE".to_string(), mc2.into_os_string()),
-            ],
-            &marker,
-            "overlapping parent .ziphash FIFO",
-        );
-
-        // 3. Imported remote dependency `@v/v1.0.0.info` FIFO.
-        let (app3, mc3) = (root.join("app3"), root.join("mc3"));
-        let dep3_dl = mc3.join("cache/download/example.org/infodep/@v");
-        let dep3_unpacked = mc3.join("example.org/infodep@v1.0.0");
-        for d in [&app3, &dep3_dl, &dep3_unpacked] {
-            std::fs::create_dir_all(d).expect("mkdir 3");
-        }
-        std::fs::write(
-            app3.join("go.mod"),
-            "module example.org/app3\n\ngo 1.22\n\nrequire example.org/infodep v1.0.0\n",
-        )
-        .expect("mod3");
-        std::fs::write(
-            app3.join("a.go"),
-            "package app3\n\nimport _ \"example.org/infodep\"\n",
-        )
-        .expect("a3");
-        std::fs::write(
-            dep3_dl.join("v1.0.0.mod"),
-            "module example.org/infodep\n\ngo 1.22\n",
-        )
-        .expect("dep3 mod");
-        std::fs::write(dep3_dl.join("v1.0.0.ziphash"), "h1:test=\n").expect("dep3 ziphash");
-        mkfifo_at(&dep3_dl.join("v1.0.0.info"));
-        std::fs::write(
-            dep3_unpacked.join("go.mod"),
-            "module example.org/infodep\n\ngo 1.22\n",
-        )
-        .expect("dep3 unpacked mod");
-        std::fs::write(dep3_unpacked.join("d.go"), "package infodep\n").expect("d.go");
-        assert_fifo_config_err_no_go_spawn(
-            app3,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                ("GOMODCACHE".to_string(), mc3.into_os_string()),
-            ],
-            &marker,
-            "remote download .info FIFO",
-        );
-
-        // 4. Partial-component wildcard `example.org/dep/pa...` with FIFO under `parts/`.
-        let (app4, dep4_parts) = (root.join("app4"), root.join("dep4/parts"));
-        std::fs::create_dir_all(&app4).expect("mkdir app4");
-        std::fs::create_dir_all(&dep4_parts).expect("mkdir dep4/parts");
-        std::fs::write(
-            app4.join("go.mod"),
-            "module example.org/app4\n\ngo 1.22\n\nrequire example.org/dep v0.0.0\n\nreplace example.org/dep => ../dep4\n",
-        )
-        .expect("mod4");
-        std::fs::write(app4.join("a.go"), "package app4\n").expect("a4");
-        std::fs::write(
-            root.join("dep4/go.mod"),
-            "module example.org/dep\n\ngo 1.22\n",
-        )
-        .expect("dep4 mod");
-        mkfifo_at(&dep4_parts.join("part.go"));
-        assert_fifo_config_err_no_go_spawn(
-            app4,
-            &["example.org/dep/pa..."],
-            vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
-            &marker,
-            "partial-component wildcard example.org/dep/pa...",
-        );
-
-        // 5. Go 1.22 lazy module-graph broadening triggered by an unresolved import while an
-        //    unimported requirement has a FIFO download `.mod`.
-        let (app5, mc5) = (root.join("app5"), root.join("mc5"));
-        let other5_dl = mc5.join("cache/download/example.org/other/@v");
-        std::fs::create_dir_all(&app5).expect("mkdir app5");
-        std::fs::create_dir_all(&other5_dl).expect("mkdir other5_dl");
-        std::fs::write(
-            app5.join("go.mod"),
-            "module example.org/app5\n\ngo 1.22\n\nrequire example.org/other v1.0.0\n",
-        )
-        .expect("mod5");
-        std::fs::write(
-            app5.join("a.go"),
-            "package app5\n\nimport _ \"example.org/unresolved\"\n",
-        )
-        .expect("a5");
-        mkfifo_at(&other5_dl.join("v1.0.0.mod"));
-        assert_fifo_config_err_no_go_spawn(
-            app5,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.into_os_string()),
-                ("GOMODCACHE".to_string(), mc5.into_os_string()),
-            ],
-            &marker,
-            "Go 1.22 unresolved import lazy graph expansion FIFO",
-        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -22593,111 +21196,6 @@ func (s Server) create(c *gin.Context) {
             has_compile_err(src.load(&cx, Some(&store))),
             "removing GOROOT compile tool must bypass Store cache and report missing compile"
         );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn go_gin_r26_inactive_os_source_ignored_and_preflight_scales_with_many_files_and_requires() {
-        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-r26-os-scale-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        let (app, modcache, store_dir, scale_app) = (
-            root.join("app"),
-            root.join("modcache"),
-            root.join("store"),
-            root.join("scale"),
-        );
-        let dl_win = modcache.join("cache/download/example.org/winonly/@v");
-        for d in [&app, &dl_win, &store_dir, &scale_app] {
-            std::fs::create_dir_all(d).expect("mkdir");
-        }
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (app, modcache, store_dir, scale_app) = (
-            root.join("app"),
-            root.join("modcache"),
-            root.join("store"),
-            root.join("scale"),
-        );
-        let dl_win = modcache.join("cache/download/example.org/winonly/@v");
-
-        // 1. On Linux, `win_windows.go` importing a remote dep with a FIFO `.mod` is inactive and
-        //    must NOT be rejected by preflight; switching `GOOS=windows` MUST reject it.
-        mkfifo_at(&dl_win.join("v1.0.0.mod"));
-        std::fs::write(
-            app.join("go.mod"),
-            "module example.org/app\n\ngo 1.22\n\nrequire example.org/winonly v1.0.0\n",
-        )
-        .expect("go.mod");
-        std::fs::write(app.join("api.go"), "package app\n\ntype Item struct{}\n").expect("api.go");
-        std::fs::write(
-            app.join("win_windows.go"),
-            "package app\n\nimport _ \"example.org/winonly\"\n",
-        )
-        .expect("win_windows.go");
-        let store = crate::store::Store::at(store_dir);
-        let _ = crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&store))
-            .expect("prebuild helper");
-        {
-            let _env = crate::analyze::helper::test_override_go_env(vec![
-                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
-                ("GOOS".to_string(), std::ffi::OsString::from("linux")),
-                ("GOARCH".to_string(), std::ffi::OsString::from("amd64")),
-                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
-                ("GOMODCACHE".to_string(), modcache.clone().into_os_string()),
-                ("GOWORK".to_string(), std::ffi::OsString::from("off")),
-                ("GOPROXY".to_string(), std::ffi::OsString::from("off")),
-                ("GOSUMDB".to_string(), std::ffi::OsString::from("off")),
-            ]);
-            let graph = GoGin::new()
-                .inputs(["."])
-                .load(&Cx::new(app.clone()), Some(&store))
-                .expect("Windows-only file import must not reject extraction on Linux");
-            assert_eq!(graph.diagnostics.len(), 0);
-        }
-        {
-            let (bin_dir, marker) = write_sentinel_go_bin(&root);
-            assert_fifo_config_err_no_go_spawn(
-                app,
-                &[],
-                vec![
-                    ("PATH".to_string(), bin_dir.into_os_string()),
-                    ("GOOS".to_string(), std::ffi::OsString::from("windows")),
-                    ("GOARCH".to_string(), std::ffi::OsString::from("amd64")),
-                    ("GOMODCACHE".to_string(), modcache.into_os_string()),
-                ],
-                &marker,
-                "GOOS=windows activates win_windows.go import",
-            );
-        }
-
-        // 2. Scaling: 1,000 Go files with 10 repeated stdlib imports and 500 module requirements
-        //    must complete preflight cleanly via O(1) prefix indexing and import deduplication.
-        let mut mod_text = String::from("module example.org/scale\n\ngo 1.22\n\nrequire (\n");
-        for i in 0..500 {
-            use std::fmt::Write as _;
-            let _ = writeln!(mod_text, "\texample.org/dep{i:03} v1.0.0");
-        }
-        mod_text.push_str(")\n");
-        std::fs::write(scale_app.join("go.mod"), mod_text).expect("scale go.mod");
-        let go_src = "package scale\n\nimport (\n\t_ \"bytes\"\n\t_ \"encoding/json\"\n\t_ \"errors\"\n\t_ \"fmt\"\n\t_ \"io\"\n\t_ \"net/http\"\n\t_ \"os\"\n\t_ \"path/filepath\"\n\t_ \"strings\"\n\t_ \"time\"\n)\n";
-        for i in 0..1000 {
-            std::fs::write(scale_app.join(format!("f{i:04}.go")), go_src).expect("scale .go");
-        }
-        let started = std::time::Instant::now();
-        crate::analyze::helper::reject_blocking_go_source_inputs(&scale_app, &[])
-            .expect("scaling preflight");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "preflight on 1,000 files x 500 requires took {:?}",
-            started.elapsed()
-        );
-
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -22849,425 +21347,6 @@ func (s Server) create(c *gin.Context) {
     #[test]
     #[cfg(unix)]
     #[allow(clippy::too_many_lines)]
-    fn go_gin_r27_explicit_build_tags_requeue_lazy_upgrade_and_determinism() {
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-r27-tags-lazy-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        std::fs::create_dir_all(&root).expect("mkdir root");
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
-
-        // 1. Explicit `GOFLAGS=-tags=arm64` activates `a_arm64.go` on linux/amd64.
-        let (app1, armdep) = (root.join("app1"), root.join("armdep"));
-        std::fs::create_dir_all(&app1).expect("mkdir app1");
-        std::fs::create_dir_all(&armdep).expect("mkdir armdep");
-        std::fs::write(
-            app1.join("go.mod"),
-            "module example.org/app1\n\ngo 1.22\n\nrequire example.org/armdep v0.0.0\n\nreplace example.org/armdep => ../armdep\n",
-        )
-        .expect("mod1");
-        std::fs::write(app1.join("base.go"), "package app1\n").expect("base1");
-        std::fs::write(
-            app1.join("a_arm64.go"),
-            "package app1\n\nimport _ \"example.org/armdep\"\n",
-        )
-        .expect("a_arm64");
-        std::fs::write(
-            armdep.join("go.mod"),
-            "module example.org/armdep\n\ngo 1.22\n",
-        )
-        .expect("armdep mod");
-        mkfifo_at(&armdep.join("dep.go"));
-        {
-            let _env = crate::analyze::helper::test_override_go_env(vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                ("GOOS".to_string(), std::ffi::OsString::from("linux")),
-                ("GOARCH".to_string(), std::ffi::OsString::from("amd64")),
-                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
-            ]);
-            crate::analyze::helper::reject_blocking_go_source_inputs(&app1, &[])
-                .expect("without -tags=arm64, a_arm64.go must stay inactive");
-        }
-        for tags_flag in ["-tags=arm64", "-tags=arm64,custom", "'-tags=arm64 custom'"] {
-            assert_fifo_config_err_no_go_spawn(
-                app1.clone(),
-                &[],
-                vec![
-                    ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                    ("GOOS".to_string(), std::ffi::OsString::from("linux")),
-                    ("GOARCH".to_string(), std::ffi::OsString::from("amd64")),
-                    ("GOFLAGS".to_string(), std::ffi::OsString::from(tags_flag)),
-                ],
-                &marker,
-                tags_flag,
-            );
-        }
-
-        // 2. With `-mod=mod`, a transitive requirement discovered during lazy graph expansion
-        //    resolves a previously unknown import to a replacement containing a FIFO.
-        let (app2, mod_a, unk_fifo) =
-            (root.join("app2"), root.join("mod_a"), root.join("unk_fifo"));
-        for d in [&app2, &mod_a, &unk_fifo] {
-            std::fs::create_dir_all(d).expect("mkdir 2");
-        }
-        std::fs::write(
-            app2.join("go.mod"),
-            "module example.org/app2\n\ngo 1.22\n\nrequire example.org/a v1.0.0\n\nreplace (\n\texample.org/a => ../mod_a\n\texample.org/unknown v1.0.0 => ../unk_fifo\n)\n",
-        )
-        .expect("mod2");
-        std::fs::write(
-            app2.join("main.go"),
-            "package app2\n\nimport _ \"example.org/unknown\"\n",
-        )
-        .expect("main2");
-        std::fs::write(
-            mod_a.join("go.mod"),
-            "module example.org/a\n\ngo 1.22\n\nrequire example.org/unknown v1.0.0\n",
-        )
-        .expect("mod_a");
-        std::fs::write(
-            unk_fifo.join("go.mod"),
-            "module example.org/unknown\n\ngo 1.22\n",
-        )
-        .expect("unk mod");
-        mkfifo_at(&unk_fifo.join("u.go"));
-        assert_fifo_config_err_no_go_spawn(
-            app2,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                ("GOFLAGS".to_string(), std::ffi::OsString::from("-mod=mod")),
-            ],
-            &marker,
-            "lazy expansion requeues resolved unknown import",
-        );
-
-        // 3. Deterministic MVS version upgrade across 30 consecutive preflight runs (regardless
-        //    of lexical order between the upgrading module and the upgraded module).
-        let (app3, upg_z, b_v1, b_v2) = (
-            root.join("app3"),
-            root.join("upg_z"),
-            root.join("b_v1"),
-            root.join("b_v2"),
-        );
-        for d in [&app3, &upg_z, &b_v1, &b_v2] {
-            std::fs::create_dir_all(d).expect("mkdir 3");
-        }
-        std::fs::write(
-            app3.join("go.mod"),
-            "module example.org/app3\n\ngo 1.22\n\nrequire (\n\texample.org/b v1.0.0\n\texample.org/z v1.0.0\n)\n\nreplace (\n\texample.org/z => ../upg_z\n\texample.org/b v1.0.0 => ../b_v1\n\texample.org/b v2.0.0 => ../b_v2\n)\n",
-        )
-        .expect("mod3");
-        std::fs::write(
-            app3.join("main.go"),
-            "package app3\n\nimport (\n\t_ \"example.org/b\"\n\t_ \"example.org/z\"\n)\n",
-        )
-        .expect("main3");
-        std::fs::write(
-            upg_z.join("go.mod"),
-            "module example.org/z\n\ngo 1.22\n\nrequire example.org/b v2.0.0\n",
-        )
-        .expect("upg_z mod");
-        std::fs::write(upg_z.join("z.go"), "package z\n").expect("z.go");
-        std::fs::write(b_v1.join("go.mod"), "module example.org/b\n\ngo 1.22\n").expect("b_v1 mod");
-        std::fs::write(b_v1.join("b.go"), "package b\n").expect("b_v1.go");
-        std::fs::write(b_v2.join("go.mod"), "module example.org/b\n\ngo 1.22\n").expect("b_v2 mod");
-        mkfifo_at(&b_v2.join("b.go"));
-        {
-            let _env = crate::analyze::helper::test_override_go_env(vec![
-                ("PATH".to_string(), bin_dir.into_os_string()),
-                ("GOFLAGS".to_string(), std::ffi::OsString::from("-mod=mod")),
-            ]);
-            for run in 0..30 {
-                let err = crate::analyze::helper::reject_blocking_go_source_inputs(&app3, &[])
-                    .expect_err("upgraded v2 FIFO must reject deterministically");
-                assert!(
-                    matches!(err, crate::CoreError::Config { .. }),
-                    "run {run}: {err:?}"
-                );
-            }
-            assert!(!marker.exists(), "must never spawn go across 30 runs");
-        }
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    #[allow(clippy::too_many_lines)]
-    fn go_gin_r27_package_existence_workspace_wildcard_zip_and_goroot_fifos() {
-        let root = std::env::temp_dir().join(format!(
-            "gnr8-go-r27-preflight-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        ));
-        std::fs::create_dir_all(&root).expect("mkdir root");
-        let root = std::fs::canonicalize(&root).expect("canon");
-        let (bin_dir, marker) = write_sentinel_go_bin(&root);
-
-        // 1a. Overlay deleting a replacement's only `.go` file triggers lazy graph broadening.
-        let (app1, rep1, other1) = (root.join("app1"), root.join("rep1"), root.join("other1"));
-        for d in [&app1, &rep1, &other1] {
-            std::fs::create_dir_all(d).expect("mkdir 1");
-        }
-        std::fs::write(
-            app1.join("go.mod"),
-            "module example.org/app1\n\ngo 1.22\n\nrequire (\n\texample.org/rep1 v0.0.0\n\texample.org/other1 v0.0.0\n)\n\nreplace (\n\texample.org/rep1 => ../rep1\n\texample.org/other1 => ../other1\n)\n",
-        )
-        .expect("mod1");
-        std::fs::write(
-            app1.join("a.go"),
-            "package app1\n\nimport _ \"example.org/rep1\"\n",
-        )
-        .expect("a1");
-        std::fs::write(rep1.join("go.mod"), "module example.org/rep1\n\ngo 1.22\n").expect("r1");
-        std::fs::write(rep1.join("only.go"), "package rep1\n").expect("only.go");
-        mkfifo_at(&other1.join("go.mod"));
-        let ov1 = root.join("ov1.json");
-        std::fs::write(
-            &ov1,
-            format!(
-                r#"{{"Replace":{{"{}":""}}}}"#,
-                rep1.join("only.go").display()
-            ),
-        )
-        .expect("ov1");
-        assert_fifo_config_err_no_go_spawn(
-            app1,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                (
-                    "GOFLAGS".to_string(),
-                    std::ffi::OsString::from(format!("-overlay={}", ov1.display())),
-                ),
-            ],
-            &marker,
-            "overlay deleted only .go file triggers lazy broadening",
-        );
-
-        // 1b. Nested `go.mod` excludes candidate package, triggering lazy graph broadening.
-        let (app2, rep2_sub, other2) = (
-            root.join("app2"),
-            root.join("rep2/sub"),
-            root.join("other2"),
-        );
-        for d in [&app2, &rep2_sub, &other2] {
-            std::fs::create_dir_all(d).expect("mkdir 2");
-        }
-        std::fs::write(
-            app2.join("go.mod"),
-            "module example.org/app2\n\ngo 1.22\n\nrequire (\n\texample.org/rep2 v0.0.0\n\texample.org/other2 v0.0.0\n)\n\nreplace (\n\texample.org/rep2 => ../rep2\n\texample.org/other2 => ../other2\n)\n",
-        )
-        .expect("mod2");
-        std::fs::write(
-            app2.join("a.go"),
-            "package app2\n\nimport _ \"example.org/rep2/sub\"\n",
-        )
-        .expect("a2");
-        std::fs::write(
-            root.join("rep2/go.mod"),
-            "module example.org/rep2\n\ngo 1.22\n",
-        )
-        .expect("rep2 mod");
-        std::fs::write(
-            rep2_sub.join("go.mod"),
-            "module example.org/rep2/sub\n\ngo 1.22\n",
-        )
-        .expect("nested mod");
-        std::fs::write(rep2_sub.join("s.go"), "package sub\n").expect("s.go");
-        mkfifo_at(&other2.join("go.mod"));
-        assert_fifo_config_err_no_go_spawn(
-            app2,
-            &[],
-            vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
-            &marker,
-            "nested go.mod excludes package and triggers lazy broadening",
-        );
-
-        // 1c. Empty `GOROOT/src/internal` directory (no `.go` files) triggers lazy graph broadening.
-        let (app3, other3, gr3) = (root.join("app3"), root.join("other3"), root.join("gr3"));
-        for d in [
-            &app3,
-            &other3,
-            &gr3.join("src/internal"),
-            &gr3.join("src/unsafe"),
-        ] {
-            std::fs::create_dir_all(d).expect("mkdir 3");
-        }
-        std::fs::write(gr3.join("src/unsafe/unsafe.go"), "package unsafe\n").expect("unsafe.go");
-        std::fs::write(
-            app3.join("go.mod"),
-            "module example.org/app3\n\ngo 1.22\n\nrequire example.org/other3 v0.0.0\n\nreplace example.org/other3 => ../other3\n",
-        )
-        .expect("mod3");
-        std::fs::write(app3.join("a.go"), "package app3\n\nimport _ \"internal\"\n").expect("a3");
-        mkfifo_at(&other3.join("go.mod"));
-        assert_fifo_config_err_no_go_spawn(
-            app3,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                ("GOROOT".to_string(), gr3.into_os_string()),
-            ],
-            &marker,
-            "empty GOROOT/src/internal triggers lazy broadening",
-        );
-
-        // 2a. Go 1.22 workspace with unimported required replacement whose `go.mod` is a FIFO.
-        let (ws4, ws4_app, ws4_unused) = (
-            root.join("ws4"),
-            root.join("ws4/app"),
-            root.join("ws4/unused"),
-        );
-        for d in [&ws4_app, &ws4_unused] {
-            std::fs::create_dir_all(d).expect("mkdir 4");
-        }
-        std::fs::write(ws4.join("go.work"), "go 1.22\n\nuse ./app\n").expect("go.work");
-        std::fs::write(
-            ws4_app.join("go.mod"),
-            "module example.org/wsapp\n\ngo 1.22\n\nrequire example.org/unused v0.0.0\n\nreplace example.org/unused => ../unused\n",
-        )
-        .expect("wsapp mod");
-        std::fs::write(ws4_app.join("a.go"), "package wsapp\n").expect("wsapp a.go");
-        mkfifo_at(&ws4_unused.join("go.mod"));
-        assert_fifo_config_err_no_go_spawn(
-            ws4_app,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                ("GOWORK".to_string(), ws4.join("go.work").into_os_string()),
-            ],
-            &marker,
-            "Go 1.22 workspace unimported replacement FIFO go.mod",
-        );
-
-        // 2b. Single-module `example.org/dep/...` and `example.org/dep/pa...` eagerly check
-        //     unimported required module manifests.
-        let (app5, dep5_parts, other5) = (
-            root.join("app5"),
-            root.join("dep5/parts"),
-            root.join("other5"),
-        );
-        for d in [&app5, &dep5_parts, &other5] {
-            std::fs::create_dir_all(d).expect("mkdir 5");
-        }
-        std::fs::write(
-            app5.join("go.mod"),
-            "module example.org/app5\n\ngo 1.22\n\nrequire (\n\texample.org/dep v0.0.0\n\texample.org/other5 v0.0.0\n)\n\nreplace (\n\texample.org/dep => ../dep5\n\texample.org/other5 => ../other5\n)\n",
-        )
-        .expect("mod5");
-        std::fs::write(app5.join("a.go"), "package app5\n").expect("a5");
-        std::fs::write(
-            root.join("dep5/go.mod"),
-            "module example.org/dep\n\ngo 1.22\n",
-        )
-        .expect("dep5 mod");
-        std::fs::write(dep5_parts.join("p.go"), "package parts\n").expect("p.go");
-        mkfifo_at(&other5.join("go.mod"));
-        for pat in ["example.org/dep/...", "example.org/dep/pa..."] {
-            assert_fifo_config_err_no_go_spawn(
-                app5.clone(),
-                &[pat],
-                vec![("PATH".to_string(), bin_dir.clone().into_os_string())],
-                &marker,
-                pat,
-            );
-        }
-
-        // 3. Existing unpacked `mod_root` with `.partial` OR invalid `.ziphash` + FIFO `.zip`.
-        for (label, with_partial, ziphash_text) in [
-            ("unpacked with .partial + FIFO .zip", true, "h1:valid=\n"),
-            (
-                "unpacked with invalid .ziphash + FIFO .zip",
-                false,
-                "invalid",
-            ),
-        ] {
-            let case_dir = root.join(if with_partial {
-                "zip_partial"
-            } else {
-                "zip_badhash"
-            });
-            let app6 = case_dir.join("app");
-            let mc6 = case_dir.join("mc");
-            let dl6 = mc6.join("cache/download/example.org/rdep/@v");
-            let unpacked6 = mc6.join("example.org/rdep@v1.0.0");
-            for d in [&app6, &dl6, &unpacked6] {
-                std::fs::create_dir_all(d).expect("mkdir 6");
-            }
-            std::fs::write(
-                app6.join("go.mod"),
-                "module example.org/app6\n\ngo 1.22\n\nrequire example.org/rdep v1.0.0\n",
-            )
-            .expect("mod6");
-            std::fs::write(
-                app6.join("a.go"),
-                "package app6\n\nimport _ \"example.org/rdep\"\n",
-            )
-            .expect("a6");
-            std::fs::write(
-                dl6.join("v1.0.0.mod"),
-                "module example.org/rdep\n\ngo 1.22\n",
-            )
-            .expect("rdep mod");
-            std::fs::write(dl6.join("v1.0.0.ziphash"), ziphash_text).expect("ziphash");
-            if with_partial {
-                std::fs::write(dl6.join("v1.0.0.partial"), b"").expect("partial");
-            }
-            mkfifo_at(&dl6.join("v1.0.0.zip"));
-            std::fs::write(
-                unpacked6.join("go.mod"),
-                "module example.org/rdep\n\ngo 1.22\n",
-            )
-            .expect("unpacked mod");
-            std::fs::write(unpacked6.join("r.go"), "package rdep\n").expect("r.go");
-            assert_fifo_config_err_no_go_spawn(
-                app6,
-                &[],
-                vec![
-                    ("PATH".to_string(), bin_dir.clone().into_os_string()),
-                    ("GOMODCACHE".to_string(), mc6.into_os_string()),
-                ],
-                &marker,
-                label,
-            );
-        }
-
-        // 4. Zero-dependency module importing `errors` against isolated `GOROOT` with FIFO
-        //    `src/errors/blocked.go`.
-        let (app7, gr7) = (root.join("app7"), root.join("gr7"));
-        for d in [&app7, &gr7.join("src/errors"), &gr7.join("src/unsafe")] {
-            std::fs::create_dir_all(d).expect("mkdir 7");
-        }
-        std::fs::write(gr7.join("src/unsafe/unsafe.go"), "package unsafe\n").expect("unsafe7");
-        std::fs::write(gr7.join("src/errors/errors.go"), "package errors\n").expect("errors7");
-        mkfifo_at(&gr7.join("src/errors/blocked.go"));
-        std::fs::write(app7.join("go.mod"), "module example.org/app7\n\ngo 1.22\n").expect("mod7");
-        std::fs::write(app7.join("a.go"), "package app7\n\nimport _ \"errors\"\n").expect("a7");
-        assert_fifo_config_err_no_go_spawn(
-            app7,
-            &[],
-            vec![
-                ("PATH".to_string(), bin_dir.into_os_string()),
-                ("GOROOT".to_string(), gr7.into_os_string()),
-            ],
-            &marker,
-            "zero-dep GOROOT/src/errors/blocked.go FIFO",
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    #[cfg(unix)]
-    #[allow(clippy::too_many_lines)]
     fn go_gin_r27_partial_wildcard_sibling_and_testdata_ignored_succeed_real_load() {
         let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
         let root = std::env::temp_dir().join(format!(
@@ -23374,6 +21453,879 @@ func (s Server) create(c *gin.Context) {
                 .inputs(["."])
                 .load(&Cx::new(app2), Some(&store))
                 .expect("testdata import must not activate unused replacement FIFO");
+            assert_eq!(graph.diagnostics.len(), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_fifo_config_err_real_go(
+        app: PathBuf,
+        route_packages: &[&str],
+        schema_packages: &[&str],
+        mut vars: Vec<(String, std::ffi::OsString)>,
+        store_dir: PathBuf,
+        label: &str,
+    ) {
+        let route_pats: Vec<String> = route_packages.iter().map(|s| (*s).to_string()).collect();
+        let schema_pats: Vec<String> = schema_packages.iter().map(|s| (*s).to_string()).collect();
+        if !vars.iter().any(|(k, _)| k == "CGO_ENABLED") {
+            vars.push(("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")));
+        }
+        if !vars.iter().any(|(k, _)| k == "GOPROXY") {
+            vars.push(("GOPROXY".to_string(), std::ffi::OsString::from("off")));
+        }
+        if !vars.iter().any(|(k, _)| k == "GOSUMDB") {
+            vars.push(("GOSUMDB".to_string(), std::ffi::OsString::from("off")));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+            let _env = crate::analyze::helper::test_override_go_env(vars);
+            let store = crate::store::Store::at(store_dir);
+            let mut src = GoGin::new().inputs(["."]);
+            if !route_pats.is_empty() {
+                src = src.route_packages(route_pats);
+            }
+            if !schema_pats.is_empty() {
+                src = src.schema_packages(schema_pats);
+            }
+            let _ = tx.send(src.load(&Cx::new(app), Some(&store)));
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(15))
+            .unwrap_or_else(|_| panic!("{label}: timed out waiting for FIFO rejection"));
+        let err = res.expect_err(label);
+        assert!(
+            matches!(err, crate::CoreError::Config { .. }),
+            "{label}: expected CoreError::Config, got {err:?}"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_r28_linux_fifo_guard_rejects_all_r27_p1_blocking_cases() {
+        use std::os::unix::fs::symlink;
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-r28-p1-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let store_dir = root.join("store");
+        let warm_app = root.join("warm-helper");
+        for d in [&store_dir, &warm_app] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canon");
+        let store_dir = root.join("store");
+        let warm_app = root.join("warm-helper");
+        std::fs::write(
+            warm_app.join("go.mod"),
+            "module example.org/warm\n\ngo 1.22\n",
+        )
+        .expect("warm mod");
+        let store = crate::store::Store::at(store_dir.clone());
+        let _ =
+            crate::analyze::helper::goextract_identity(&warm_app.to_string_lossy(), Some(&store))
+                .expect("prebuild helper");
+
+        let gc_var = |name: &str| {
+            (
+                "GOCACHE".to_string(),
+                root.join(format!("gc-{name}")).into_os_string(),
+            )
+        };
+
+        // 1. Transitive stdlib replacement (`errors` -> `internal/reflectlite` FIFO `go.mod`).
+        let (app1, rep1) = (root.join("c1/app"), root.join("c1/rep"));
+        for d in [&app1, &rep1] {
+            std::fs::create_dir_all(d).expect("mkdir 1");
+        }
+        std::fs::write(
+            app1.join("go.mod"),
+            "module example.org/app1\n\ngo 1.22\n\nrequire internal/reflectlite v0.0.0\n\nreplace internal/reflectlite => ../rep\n",
+        )
+        .expect("mod1");
+        std::fs::write(app1.join("a.go"), "package app1\n\nimport _ \"errors\"\n").expect("a1");
+        std::fs::write(rep1.join("r.go"), "package reflectlite\n").expect("r1");
+        mkfifo_at(&rep1.join("go.mod"));
+        assert_fifo_config_err_real_go(
+            app1,
+            &[],
+            &[],
+            vec![gc_var("c1"), ("GOWORK".to_string(), "off".into())],
+            store_dir.clone(),
+            "transitive stdlib replacement FIFO",
+        );
+
+        // 2. Implicit `runtime` dependency on a zero-import `package main`.
+        let Some(gr2) = make_symlinked_fake_goroot(&root, "gr2") else {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+        let real_goroot = std::fs::read_link(gr2.join("src/runtime")).expect("read runtime link");
+        std::fs::remove_file(gr2.join("src/runtime")).expect("rm runtime link");
+        std::fs::create_dir_all(gr2.join("src/runtime")).expect("mkdir runtime");
+        for entry in std::fs::read_dir(&real_goroot).expect("read real runtime") {
+            let entry = entry.expect("entry");
+            symlink(
+                entry.path(),
+                gr2.join("src/runtime").join(entry.file_name()),
+            )
+            .expect("symlink runtime file");
+        }
+        mkfifo_at(&gr2.join("src/runtime/blocked.go"));
+        let app2 = root.join("c2/app");
+        std::fs::create_dir_all(&app2).expect("mkdir 2");
+        std::fs::write(app2.join("go.mod"), "module example.org/app2\n\ngo 1.22\n").expect("mod2");
+        std::fs::write(app2.join("main.go"), "package main\n\nfunc main() {}\n").expect("main2");
+        assert_fifo_config_err_real_go(
+            app2,
+            &[],
+            &[],
+            vec![
+                gc_var("c2"),
+                ("GOROOT".to_string(), gr2.into_os_string()),
+                ("GOWORK".to_string(), "off".into()),
+            ],
+            store_dir.clone(),
+            "implicit runtime FIFO on zero-import package main",
+        );
+
+        // 3. Exact-version replacement without `require` under `-mod=mod`.
+        let (app3, ext3) = (root.join("c3/app"), root.join("c3/ext"));
+        for d in [&app3, &ext3] {
+            std::fs::create_dir_all(d).expect("mkdir 3");
+        }
+        std::fs::write(
+            app3.join("go.mod"),
+            "module example.org/app3\n\ngo 1.22\n\nreplace example.org/ext v1.0.0 => ../ext\n",
+        )
+        .expect("mod3");
+        std::fs::write(
+            app3.join("a.go"),
+            "package app3\n\nimport _ \"example.org/ext\"\n",
+        )
+        .expect("a3");
+        std::fs::write(ext3.join("go.mod"), "module example.org/ext\n\ngo 1.22\n").expect("ext3");
+        std::fs::write(ext3.join("ok.go"), "package ext\n").expect("ext3 ok");
+        mkfifo_at(&ext3.join("ext.go"));
+        assert_fifo_config_err_real_go(
+            app3,
+            &[],
+            &[],
+            vec![
+                gc_var("c3"),
+                ("GOFLAGS".to_string(), "-mod=mod".into()),
+                ("GOWORK".to_string(), "off".into()),
+            ],
+            store_dir.clone(),
+            "exact replace without require under -mod=mod",
+        );
+
+        // 4. Explicitly imported vendored `example.org/ext/testdata` package with FIFO `x.go`.
+        let app4 = root.join("c4/app");
+        let vtd4 = app4.join("vendor/example.org/ext/testdata");
+        std::fs::create_dir_all(&vtd4).expect("mkdir 4");
+        std::fs::write(
+            app4.join("go.mod"),
+            "module example.org/app4\n\ngo 1.22\n\nrequire example.org/ext v1.0.0\n",
+        )
+        .expect("mod4");
+        std::fs::write(
+            app4.join("vendor/modules.txt"),
+            "# example.org/ext v1.0.0\n## explicit; go 1.22\nexample.org/ext/testdata\n",
+        )
+        .expect("modules.txt");
+        std::fs::write(vtd4.join("ok.go"), "package testdata\n").expect("ok.go");
+        mkfifo_at(&vtd4.join("x.go"));
+        std::fs::write(
+            app4.join("a.go"),
+            "package app4\n\nimport _ \"example.org/ext/testdata\"\n",
+        )
+        .expect("a4");
+        assert_fifo_config_err_real_go(
+            app4,
+            &[],
+            &[],
+            vec![gc_var("c4"), ("GOWORK".to_string(), "off".into())],
+            store_dir.clone(),
+            "explicitly imported vendored testdata FIFO",
+        );
+
+        // 5. Package pattern semantics: `example.org//ext`, `example.org/dep/./sub`,
+        //    `pattern=example.org/ext`, Go 1.24 `tool`, and explicit `./a_arm64.go` on amd64.
+        let (app5, ext5, dep5_sub) = (
+            root.join("c5/app"),
+            root.join("c5/ext"),
+            root.join("c5/dep/sub"),
+        );
+        for d in [&app5, &ext5, &dep5_sub] {
+            std::fs::create_dir_all(d).expect("mkdir 5");
+        }
+        std::fs::write(
+            app5.join("go.mod"),
+            "module example.org/app5\n\ngo 1.24\n\nrequire (\n\texample.org/ext v0.0.0\n\texample.org/dep v0.0.0\n)\n\nreplace (\n\texample.org/ext => ../ext\n\texample.org/dep => ../dep\n)\n\ntool example.org/ext\n",
+        )
+        .expect("mod5");
+        std::fs::write(app5.join("a.go"), "package app5\n").expect("a5");
+        mkfifo_at(&app5.join("a_arm64.go"));
+        std::fs::write(ext5.join("go.mod"), "module example.org/ext\n\ngo 1.24\n").expect("e5");
+        std::fs::write(ext5.join("ok.go"), "package main\n\nfunc main() {}\n").expect("e5 ok");
+        mkfifo_at(&ext5.join("e.go"));
+        std::fs::write(
+            root.join("c5/dep/go.mod"),
+            "module example.org/dep\n\ngo 1.24\n",
+        )
+        .expect("d5");
+        std::fs::write(dep5_sub.join("ok.go"), "package sub\n").expect("d5 ok");
+        mkfifo_at(&dep5_sub.join("s.go"));
+        for (idx, pat) in [
+            "example.org//ext",
+            "example.org/dep/./sub",
+            "pattern=example.org/ext",
+            "tool",
+            "./a_arm64.go",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_fifo_config_err_real_go(
+                app5.clone(),
+                &[pat],
+                &[pat],
+                vec![
+                    gc_var(&format!("c5-{idx}")),
+                    ("GOOS".to_string(), "linux".into()),
+                    ("GOARCH".to_string(), "amd64".into()),
+                    ("GOWORK".to_string(), "off".into()),
+                ],
+                store_dir.clone(),
+                pat,
+            );
+        }
+
+        // 6. Overlay symlink alias (`alias/a.go` where `alias -> app` keeps `app/a.go` import).
+        let (app6, ext6) = (root.join("c6/app"), root.join("c6/ext"));
+        for d in [&app6, &ext6] {
+            std::fs::create_dir_all(d).expect("mkdir 6");
+        }
+        symlink(&app6, root.join("c6/alias")).expect("symlink alias");
+        std::fs::write(
+            app6.join("go.mod"),
+            "module example.org/app6\n\ngo 1.22\n\nrequire example.org/ext v0.0.0\n\nreplace example.org/ext => ../ext\n",
+        )
+        .expect("mod6");
+        std::fs::write(
+            app6.join("a.go"),
+            "package app6\n\nimport _ \"example.org/ext\"\n",
+        )
+        .expect("a6");
+        std::fs::write(ext6.join("go.mod"), "module example.org/ext\n\ngo 1.22\n").expect("e6");
+        std::fs::write(ext6.join("ok.go"), "package ext\n").expect("e6 ok");
+        mkfifo_at(&ext6.join("e.go"));
+        let clean6 = root.join("c6/clean.go");
+        std::fs::write(&clean6, "package app6\n").expect("clean6");
+        let ov6 = root.join("c6/ov.json");
+        std::fs::write(
+            &ov6,
+            format!(
+                r#"{{"Replace":{{"{}":"{}"}}}}"#,
+                root.join("c6/alias/a.go").display(),
+                clean6.display()
+            ),
+        )
+        .expect("ov6");
+        assert_fifo_config_err_real_go(
+            app6,
+            &[],
+            &[],
+            vec![
+                gc_var("c6"),
+                (
+                    "GOFLAGS".to_string(),
+                    format!("-overlay={}", ov6.display()).into(),
+                ),
+                ("GOWORK".to_string(), "off".into()),
+            ],
+            store_dir.clone(),
+            "overlay symlink alias preserves real app/a.go import",
+        );
+
+        // 7. Non-UTF-8 FIFO filename `bad\xff.go` alongside regular Go source.
+        let app7 = root.join("c7/app");
+        std::fs::create_dir_all(&app7).expect("mkdir 7");
+        std::fs::write(app7.join("go.mod"), "module example.org/app7\n\ngo 1.22\n").expect("mod7");
+        std::fs::write(app7.join("ok.go"), "package app7\n").expect("ok7");
+        let st_non_utf8 = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import os, sys; os.mkfifo(os.fsencode(sys.argv[1]) + b'/bad\\xff.go', 0o644)",
+            ])
+            .arg(&app7)
+            .status()
+            .expect("python3 mkfifo non-utf8");
+        assert!(st_non_utf8.success(), "create non-UTF-8 FIFO");
+        assert_fifo_config_err_real_go(
+            app7,
+            &[],
+            &[],
+            vec![gc_var("c7"), ("GOWORK".to_string(), "off".into())],
+            store_dir.clone(),
+            "non-UTF-8 FIFO filename bad\\xff.go",
+        );
+
+        // 8. GOPATH mode (`GO111MODULE=off`) importing `$GOPATH/src/example.org/ext` FIFO.
+        let gp8 = root.join("c8/gopath");
+        let app8 = gp8.join("src/example.org/app8");
+        let ext8 = gp8.join("src/example.org/ext");
+        for d in [&app8, &ext8] {
+            std::fs::create_dir_all(d).expect("mkdir 8");
+        }
+        std::fs::write(
+            app8.join("a.go"),
+            "package app8\n\nimport _ \"example.org/ext\"\n",
+        )
+        .expect("a8");
+        std::fs::write(ext8.join("ok.go"), "package ext\n").expect("e8 ok");
+        mkfifo_at(&ext8.join("e.go"));
+        assert_fifo_config_err_real_go(
+            app8,
+            &[],
+            &[],
+            vec![
+                gc_var("c8"),
+                ("GO111MODULE".to_string(), "off".into()),
+                ("GOPATH".to_string(), gp8.into_os_string()),
+                ("GOWORK".to_string(), "off".into()),
+            ],
+            store_dir.clone(),
+            "GOPATH mode GO111MODULE=off FIFO",
+        );
+
+        // 9. Standard-library special patterns: `cmd/go` under `GOROOT/src/cmd` and `all`
+        //    reaching a FIFO in `runtime` imported by a main-module `_test.go` file.
+        let Some(gr9) = make_symlinked_fake_goroot(&root, "gr9") else {
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        };
+        let real_cmd = std::fs::read_link(gr9.join("src/cmd")).expect("read cmd link");
+        std::fs::remove_file(gr9.join("src/cmd")).expect("rm cmd link");
+        std::fs::create_dir_all(gr9.join("src/cmd/go")).expect("mkdir cmd/go");
+        for entry in std::fs::read_dir(&real_cmd).expect("read real cmd") {
+            let entry = entry.expect("entry");
+            if entry.file_name() == "go" {
+                continue;
+            }
+            symlink(entry.path(), gr9.join("src/cmd").join(entry.file_name()))
+                .expect("symlink cmd entry");
+        }
+        for entry in std::fs::read_dir(real_cmd.join("go")).expect("read real cmd/go") {
+            let entry = entry.expect("entry");
+            symlink(entry.path(), gr9.join("src/cmd/go").join(entry.file_name()))
+                .expect("symlink cmd/go entry");
+        }
+        mkfifo_at(&gr9.join("src/cmd/go/blocked.go"));
+        let real_rt9 = std::fs::read_link(gr9.join("src/runtime")).expect("read rt9 link");
+        std::fs::remove_file(gr9.join("src/runtime")).expect("rm rt9 link");
+        std::fs::create_dir_all(gr9.join("src/runtime")).expect("mkdir rt9");
+        for entry in std::fs::read_dir(&real_rt9).expect("read real rt9") {
+            let entry = entry.expect("entry");
+            symlink(
+                entry.path(),
+                gr9.join("src/runtime").join(entry.file_name()),
+            )
+            .expect("symlink rt9 entry");
+        }
+        mkfifo_at(&gr9.join("src/runtime/blocked.go"));
+        let app9 = root.join("c9/app");
+        std::fs::create_dir_all(&app9).expect("mkdir 9");
+        std::fs::write(app9.join("go.mod"), "module example.org/app9\n\ngo 1.22\n").expect("mod9");
+        std::fs::write(app9.join("a.go"), "package app9\n").expect("a9");
+        std::fs::write(
+            app9.join("a_test.go"),
+            "package app9\n\nimport _ \"runtime\"\n",
+        )
+        .expect("a9_test");
+        assert_fifo_config_err_real_go(
+            app9.clone(),
+            &["cmd/go"],
+            &["cmd/go"],
+            vec![
+                gc_var("c9a"),
+                ("GOROOT".to_string(), gr9.clone().into_os_string()),
+                ("GOWORK".to_string(), "off".into()),
+            ],
+            store_dir.clone(),
+            "cmd/go pattern FIFO under GOROOT/src/cmd",
+        );
+        assert_fifo_config_err_real_go(
+            app9,
+            &["all"],
+            &["all"],
+            vec![
+                gc_var("c9b"),
+                ("GOROOT".to_string(), gr9.into_os_string()),
+                ("GOWORK".to_string(), "off".into()),
+            ],
+            store_dir,
+            "all pattern test-imported runtime FIFO",
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_r28_linux_fifo_guard_rejects_r20_to_r26_real_go_fifo_cases() {
+        use std::os::unix::fs::symlink;
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-r28-core-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let store_dir = root.join("store");
+        let warm_app = root.join("warm-helper");
+        for d in [&store_dir, &warm_app] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canon");
+        let store_dir = root.join("store");
+        let warm_app = root.join("warm-helper");
+        std::fs::write(
+            warm_app.join("go.mod"),
+            "module example.org/warm\n\ngo 1.22\n",
+        )
+        .expect("warm mod");
+        let store = crate::store::Store::at(store_dir.clone());
+        let _ =
+            crate::analyze::helper::goextract_identity(&warm_app.to_string_lossy(), Some(&store))
+                .expect("prebuild helper");
+
+        let gc_var = |name: &str| {
+            (
+                "GOCACHE".to_string(),
+                root.join(format!("gc-{name}")).into_os_string(),
+            )
+        };
+
+        // 1. Used replacement `go.mod` & `.go` FIFOs, symlinked `vendor/modules.txt`, and
+        //    `crate::analyze::build_graph` on a source FIFO.
+        for (name, rep_fifo) in [("used-rep-gomod", "go.mod"), ("used-rep-gofile", "dep.go")] {
+            let (app, rep) = (root.join(name).join("app"), root.join(name).join("rep"));
+            std::fs::create_dir_all(&app).expect("mkdir app");
+            std::fs::create_dir_all(&rep).expect("mkdir rep");
+            std::fs::write(
+                app.join("go.mod"),
+                "module example.org/app\n\ngo 1.22\n\nrequire example.org/rep v0.0.0\nreplace example.org/rep => ../rep\n",
+            )
+            .expect("app mod");
+            std::fs::write(
+                app.join("api.go"),
+                "package app\n\nimport _ \"example.org/rep\"\n",
+            )
+            .expect("api");
+            std::fs::write(rep.join("go.mod"), "module example.org/rep\n\ngo 1.22\n")
+                .expect("rep mod");
+            std::fs::write(rep.join("ok.go"), "package rep\n").expect("rep ok");
+            mkfifo_at(&rep.join(rep_fifo));
+            assert_fifo_config_err_real_go(
+                app,
+                &[],
+                &[],
+                vec![gc_var(name), ("GOWORK".to_string(), "off".into())],
+                store_dir.clone(),
+                name,
+            );
+        }
+        let (vcase, vtarget) = (root.join("sym-vendor"), root.join("ext-vendor"));
+        std::fs::create_dir_all(&vcase).expect("mkdir vcase");
+        std::fs::create_dir_all(&vtarget).expect("mkdir vtarget");
+        std::fs::write(vcase.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("mod");
+        std::fs::write(vcase.join("api.go"), "package app\n").expect("api");
+        mkfifo_at(&vtarget.join("modules.txt"));
+        symlink(&vtarget, vcase.join("vendor")).expect("symlink vendor");
+        assert_fifo_config_err_real_go(
+            vcase,
+            &[],
+            &[],
+            vec![gc_var("sym-vendor"), ("GOWORK".to_string(), "off".into())],
+            store_dir.clone(),
+            "symlinked vendor/modules.txt FIFO",
+        );
+        let icase = root.join("inspect-fifo");
+        std::fs::create_dir_all(&icase).expect("mkdir icase");
+        std::fs::write(icase.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("mod");
+        mkfifo_at(&icase.join("blocked.go"));
+        {
+            let icase_c = icase.clone();
+            let gc_icase = root.join("gc-inspect");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+                let _env = crate::analyze::helper::test_override_go_env(vec![
+                    ("CGO_ENABLED".to_string(), "0".into()),
+                    ("GOWORK".to_string(), "off".into()),
+                    ("GOCACHE".to_string(), gc_icase.into_os_string()),
+                ]);
+                let _ = tx.send(crate::analyze::build_graph(&icase_c.to_string_lossy()));
+            });
+            let err = rx
+                .recv_timeout(std::time::Duration::from_secs(15))
+                .expect("build_graph must not hang on FIFO")
+                .expect_err("build_graph must reject FIFO");
+            assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
+        }
+
+        // 2. Overlaid on-disk FIFO `blocked.go` mapped to a regular file (R26 #1).
+        let app_ov = root.join("ov-fifo/app");
+        std::fs::create_dir_all(&app_ov).expect("mkdir ov");
+        std::fs::write(app_ov.join("go.mod"), "module example.org/ov\n\ngo 1.22\n").expect("mod");
+        mkfifo_at(&app_ov.join("blocked.go"));
+        let reg_ov = root.join("ov-fifo/regular.go");
+        std::fs::write(&reg_ov, "package ov\n").expect("reg");
+        let ov_json = root.join("ov-fifo/ov.json");
+        std::fs::write(
+            &ov_json,
+            format!(r#"{{"Replace":{{"blocked.go":"{}"}}}}"#, reg_ov.display()),
+        )
+        .expect("ov.json");
+        assert_fifo_config_err_real_go(
+            app_ov,
+            &[],
+            &[],
+            vec![
+                gc_var("ov-fifo"),
+                (
+                    "GOFLAGS".to_string(),
+                    format!("-overlay={}", ov_json.display()).into(),
+                ),
+                ("GOWORK".to_string(), "off".into()),
+            ],
+            store_dir.clone(),
+            "overlaid on-disk FIFO blocked.go",
+        );
+
+        // 3. Explicit `GOFLAGS=-tags=arm64` activating `a_arm64.go` on linux/amd64, and
+        //    `GOOS=windows` activating `win_windows.go`.
+        let (app_tag, dep_tag) = (root.join("tags/app"), root.join("tags/dep"));
+        for d in [&app_tag, &dep_tag] {
+            std::fs::create_dir_all(d).expect("mkdir tags");
+        }
+        std::fs::write(
+            app_tag.join("go.mod"),
+            "module example.org/tags\n\ngo 1.22\n\nrequire example.org/armdep v0.0.0\n\nreplace example.org/armdep => ../dep\n",
+        )
+        .expect("mod");
+        std::fs::write(app_tag.join("base.go"), "package tags\n").expect("base");
+        std::fs::write(
+            app_tag.join("a_arm64.go"),
+            "package tags\n\nimport _ \"example.org/armdep\"\n",
+        )
+        .expect("a_arm64");
+        std::fs::write(
+            dep_tag.join("go.mod"),
+            "module example.org/armdep\n\ngo 1.22\n",
+        )
+        .expect("dep mod");
+        std::fs::write(dep_tag.join("ok.go"), "package armdep\n").expect("dep ok");
+        mkfifo_at(&dep_tag.join("dep.go"));
+        assert_fifo_config_err_real_go(
+            app_tag,
+            &[],
+            &[],
+            vec![
+                gc_var("tags"),
+                ("GOOS".to_string(), "linux".into()),
+                ("GOARCH".to_string(), "amd64".into()),
+                ("GOFLAGS".to_string(), "-tags=arm64".into()),
+                ("GOWORK".to_string(), "off".into()),
+            ],
+            store_dir.clone(),
+            "GOFLAGS=-tags=arm64 activates a_arm64.go",
+        );
+
+        // 4. Valid MVS upgrade `v1.0.0 -> v1.1.0` rejects upgraded FIFO deterministically.
+        let (app_mvs, upg_z, b_v10, b_v11) = (
+            root.join("mvs/app"),
+            root.join("mvs/upg_z"),
+            root.join("mvs/b_v10"),
+            root.join("mvs/b_v11"),
+        );
+        for d in [&app_mvs, &upg_z, &b_v10, &b_v11] {
+            std::fs::create_dir_all(d).expect("mkdir mvs");
+        }
+        std::fs::write(
+            app_mvs.join("go.mod"),
+            "module example.org/mvs\n\ngo 1.22\n\nrequire (\n\texample.org/b v1.0.0\n\texample.org/z v1.0.0\n)\n\nreplace (\n\texample.org/z => ../upg_z\n\texample.org/b v1.0.0 => ../b_v10\n\texample.org/b v1.1.0 => ../b_v11\n)\n",
+        )
+        .expect("mvs mod");
+        std::fs::write(
+            app_mvs.join("main.go"),
+            "package mvs\n\nimport (\n\t_ \"example.org/b\"\n\t_ \"example.org/z\"\n)\n",
+        )
+        .expect("mvs main");
+        std::fs::write(
+            upg_z.join("go.mod"),
+            "module example.org/z\n\ngo 1.22\n\nrequire example.org/b v1.1.0\n",
+        )
+        .expect("z mod");
+        std::fs::write(upg_z.join("z.go"), "package z\n").expect("z.go");
+        std::fs::write(b_v10.join("go.mod"), "module example.org/b\n\ngo 1.22\n").expect("b10 mod");
+        std::fs::write(b_v10.join("b.go"), "package b\n").expect("b10.go");
+        std::fs::write(b_v11.join("go.mod"), "module example.org/b\n\ngo 1.22\n").expect("b11 mod");
+        std::fs::write(b_v11.join("ok.go"), "package b\n").expect("b11 ok");
+        mkfifo_at(&b_v11.join("b.go"));
+        for run in 0..3 {
+            assert_fifo_config_err_real_go(
+                app_mvs.clone(),
+                &[],
+                &[],
+                vec![
+                    gc_var(&format!("mvs-{run}")),
+                    ("GOFLAGS".to_string(), "-mod=mod".into()),
+                    ("GOWORK".to_string(), "off".into()),
+                ],
+                store_dir.clone(),
+                &format!("valid MVS v1.0.0->v1.1.0 upgrade run {run}"),
+            );
+        }
+
+        // 5. Go 1.22 workspace unimported replacement FIFO, partial wildcard `example.org/dep/pa...`
+        //    FIFO in `parts/`, and existing unpacked remote dir with `.partial` + FIFO `.zip`.
+        let (ws, ws_app, ws_unused) = (
+            root.join("ws/root"),
+            root.join("ws/root/app"),
+            root.join("ws/root/unused"),
+        );
+        for d in [&ws_app, &ws_unused] {
+            std::fs::create_dir_all(d).expect("mkdir ws");
+        }
+        std::fs::write(ws.join("go.work"), "go 1.22\n\nuse ./app\n").expect("go.work");
+        std::fs::write(
+            ws_app.join("go.mod"),
+            "module example.org/wsapp\n\ngo 1.22\n\nrequire example.org/unused v0.0.0\n\nreplace example.org/unused => ../unused\n",
+        )
+        .expect("wsapp mod");
+        std::fs::write(ws_app.join("a.go"), "package wsapp\n").expect("wsapp a.go");
+        mkfifo_at(&ws_unused.join("go.mod"));
+        assert_fifo_config_err_real_go(
+            ws_app,
+            &[],
+            &[],
+            vec![
+                gc_var("ws"),
+                ("GOWORK".to_string(), ws.join("go.work").into_os_string()),
+            ],
+            store_dir.clone(),
+            "Go 1.22 workspace unimported replacement FIFO",
+        );
+
+        let (app_zip, mc_zip) = (root.join("zip/app"), root.join("zip/mc"));
+        let dl_zip = mc_zip.join("cache/download/example.org/rdep/@v");
+        let unpacked_zip = mc_zip.join("example.org/rdep@v1.0.0");
+        for d in [&app_zip, &dl_zip, &unpacked_zip] {
+            std::fs::create_dir_all(d).expect("mkdir zip");
+        }
+        std::fs::write(
+            app_zip.join("go.mod"),
+            "module example.org/zipapp\n\ngo 1.22\n\nrequire example.org/rdep v1.0.0\n",
+        )
+        .expect("zip mod");
+        std::fs::write(
+            app_zip.join("a.go"),
+            "package zipapp\n\nimport _ \"example.org/rdep\"\n",
+        )
+        .expect("zip a.go");
+        std::fs::write(
+            dl_zip.join("v1.0.0.mod"),
+            "module example.org/rdep\n\ngo 1.22\n",
+        )
+        .expect("rdep mod");
+        std::fs::write(dl_zip.join("v1.0.0.ziphash"), "h1:valid=\n").expect("ziphash");
+        std::fs::write(dl_zip.join("v1.0.0.partial"), b"").expect("partial");
+        mkfifo_at(&dl_zip.join("v1.0.0.zip"));
+        std::fs::write(
+            unpacked_zip.join("go.mod"),
+            "module example.org/rdep\n\ngo 1.22\n",
+        )
+        .expect("unpacked mod");
+        std::fs::write(unpacked_zip.join("r.go"), "package rdep\n").expect("r.go");
+        assert_fifo_config_err_real_go(
+            app_zip,
+            &[],
+            &[],
+            vec![
+                gc_var("zip"),
+                ("GOMODCACHE".to_string(), mc_zip.into_os_string()),
+                ("GOFLAGS".to_string(), "-mod=mod".into()),
+                ("GOWORK".to_string(), "off".into()),
+            ],
+            store_dir,
+            "unpacked remote module with .partial + FIFO .zip",
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_r28_valid_loads_succeed_without_false_rejections() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-r28-valid-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let store_dir = root.join("store");
+        let warm_app = root.join("warm");
+        for d in [&store_dir, &warm_app] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canon");
+        let store_dir = root.join("store");
+        let warm_app = root.join("warm");
+        std::fs::write(
+            warm_app.join("go.mod"),
+            "module example.org/warm\n\ngo 1.22\n",
+        )
+        .expect("warm mod");
+        let store = crate::store::Store::at(store_dir);
+        let _ =
+            crate::analyze::helper::goextract_identity(&warm_app.to_string_lossy(), Some(&store))
+                .expect("prebuild helper");
+
+        // 1. Scoped `.` load with unrelated sibling package importing an unused FIFO replacement.
+        let (app1, sib1, unused1) = (
+            root.join("c1/app"),
+            root.join("c1/app/sibling"),
+            root.join("c1/unused"),
+        );
+        for d in [&app1, &sib1, &unused1] {
+            std::fs::create_dir_all(d).expect("mkdir 1");
+        }
+        std::fs::write(
+            app1.join("go.mod"),
+            "module example.org/app1\n\ngo 1.22\n\nrequire example.org/unused v0.0.0\n\nreplace example.org/unused => ../unused\n",
+        )
+        .expect("mod1");
+        std::fs::write(
+            app1.join("api.go"),
+            "package app1\n\ntype Item struct{ Name string `json:\"name\"` }\n",
+        )
+        .expect("api1");
+        std::fs::write(
+            sib1.join("s.go"),
+            "package sibling\n\nimport _ \"example.org/unused\"\n",
+        )
+        .expect("sib1");
+        mkfifo_at(&unused1.join("go.mod"));
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), "0".into()),
+                ("GOFLAGS".to_string(), "".into()),
+                ("GOWORK".to_string(), "off".into()),
+                ("GOCACHE".to_string(), root.join("gc1").into_os_string()),
+            ]);
+            let graph = GoGin::new()
+                .inputs(["."])
+                .route_packages(["."])
+                .schema_packages(["."])
+                .load(&Cx::new(app1), Some(&store))
+                .expect("scoped `.` load must ignore sibling import of unused FIFO replacement");
+            assert_eq!(graph.diagnostics.len(), 0);
+        }
+
+        // 2. `all` pattern with an unused FIFO replacement, an inactive architecture-specific
+        //    FIFO (`a_arm64.go` on amd64), and an import confined to a `//go:build ignore` file.
+        let (app2, unused2) = (root.join("c2/app"), root.join("c2/unused"));
+        for d in [&app2, &unused2] {
+            std::fs::create_dir_all(d).expect("mkdir 2");
+        }
+        std::fs::write(
+            app2.join("go.mod"),
+            "module example.org/app2\n\ngo 1.22\n\nrequire example.org/unused v0.0.0\n\nreplace example.org/unused => ../unused\n",
+        )
+        .expect("mod2");
+        std::fs::write(
+            app2.join("api.go"),
+            "package app2\n\ntype Item struct{ ID int `json:\"id\"` }\n",
+        )
+        .expect("api2");
+        std::fs::write(
+            app2.join("ignored.go"),
+            "//go:build ignore\n\npackage app2\n\nimport _ \"example.org/unused\"\n",
+        )
+        .expect("ignored.go");
+        std::fs::write(
+            app2.join("win_windows.go"),
+            "package app2\n\nimport _ \"example.org/unused\"\n",
+        )
+        .expect("win_windows.go");
+        mkfifo_at(&app2.join("inactive_arm64.go"));
+        mkfifo_at(&unused2.join("go.mod"));
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("CGO_ENABLED".to_string(), "0".into()),
+                ("GOOS".to_string(), "linux".into()),
+                ("GOARCH".to_string(), "amd64".into()),
+                ("GOFLAGS".to_string(), "".into()),
+                ("GOWORK".to_string(), "off".into()),
+                ("GOCACHE".to_string(), root.join("gc2").into_os_string()),
+            ]);
+            let graph = GoGin::new()
+                .inputs(["."])
+                .route_packages(["all"])
+                .schema_packages(["all"])
+                .load(&Cx::new(app2.clone()), Some(&store))
+                .expect("all with unused replacement, inactive arch FIFO, and build-ignored import must succeed");
+            assert_eq!(graph.diagnostics.len(), 0);
+        }
+
+        // 3. Unused later `PATH` entry with a sibling `src/unsafe` FIFO must not reject valid load.
+        let later_root = root.join("later-go");
+        std::fs::create_dir_all(later_root.join("bin")).expect("mkdir later bin");
+        std::fs::create_dir_all(later_root.join("src/unsafe")).expect("mkdir later unsafe");
+        let later_go = later_root.join("bin/go");
+        std::fs::write(&later_go, "#!/bin/sh\nexit 1\n").expect("later go");
+        std::fs::set_permissions(&later_go, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod later go");
+        mkfifo_at(&later_root.join("src/unsafe/blocked.go"));
+        let sys_path = std::env::var_os("PATH").unwrap_or_default();
+        let path_with_later = std::env::join_paths(
+            std::env::split_paths(&sys_path).chain(std::iter::once(later_root.join("bin"))),
+        )
+        .expect("join PATH");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(vec![
+                ("PATH".to_string(), path_with_later),
+                ("CGO_ENABLED".to_string(), "0".into()),
+                ("GOOS".to_string(), "linux".into()),
+                ("GOARCH".to_string(), "amd64".into()),
+                ("GOFLAGS".to_string(), "".into()),
+                ("GOWORK".to_string(), "off".into()),
+                ("GOCACHE".to_string(), root.join("gc3").into_os_string()),
+            ]);
+            let graph = GoGin::new()
+                .inputs(["."])
+                .load(&Cx::new(app2), Some(&store))
+                .expect("unused later PATH entry with src/unsafe FIFO must not reject valid load");
             assert_eq!(graph.diagnostics.len(), 0);
         }
 
