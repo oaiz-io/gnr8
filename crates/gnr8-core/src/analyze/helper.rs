@@ -3564,6 +3564,47 @@ fn probe_noncostly_toolchain(
     go_toolchain_with_command(cmd)
 }
 
+/// The `go list -f` template `goextract`'s `load.QueryBuildContext` reads the build context with.
+const GO_BUILD_CONTEXT_FORMAT: &str = concat!(
+    r#"{{printf "GOOS %q\n" context.GOOS}}"#,
+    r#"{{printf "GOARCH %q\n" context.GOARCH}}"#,
+    r#"{{printf "CGO %t\n" context.CgoEnabled}}"#,
+    r#"{{printf "COMPILER %q\n" context.Compiler}}"#,
+    r#"{{printf "SUFFIX %q\n" context.InstallSuffix}}"#,
+    r#"{{range context.BuildTags}}{{printf "BTAG %q\n" .}}{{end}}"#,
+    r#"{{range context.ToolTags}}{{printf "TTAG %q\n" .}}{{end}}"#,
+    r#"{{range context.ReleaseTags}}{{printf "RTAG %q\n" .}}{{end}}"#,
+);
+
+/// The build context `cmd/go` itself applies under the same immutable `TempGoEnvPin`, read with the
+/// query `goextract` uses (`go list -e -f '{{context...}}' unsafe`), or `None` when that query
+/// fails and caching must decline.
+///
+/// `go env` readings do not settle the build context. A `GOAMD64` set only in the `GOENV` file
+/// reads the same as one set in the process environment yet selects different tool tags, and
+/// `GOFIPS140=inprocess` resolves to whichever FIPS snapshot the GOROOT ships. `go list` also runs
+/// `cmd/go`'s build setup, which rejects a relative or malformed `CC`, `CXX`, or `FC` even with cgo
+/// disabled, exactly as a fresh extraction would.
+fn probe_build_context(
+    go_bin: &str,
+    target_dir: &str,
+    pin: Option<&TempGoEnvPin>,
+) -> Option<String> {
+    let mut cmd = Command::new(go_bin);
+    cmd.args(["list", "-e", "-f", GO_BUILD_CONTEXT_FORMAT, "unsafe"])
+        .current_dir(target_dir);
+    apply_resolved_tmpdir(&mut cmd);
+    apply_test_go_env_isolation(&mut cmd);
+    if let Some(pin) = pin {
+        pin.apply(&mut cmd);
+    }
+    let output = run_command_with_fifo_guard(cmd).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8(output.stdout).ok()
+}
+
 /// Probe Go's `ExtraEnvVarsCostly` cgo flags under the same immutable `TempGoEnvPin` used for the
 /// non-costly probe. Returns `true` (decline caching) if any flag is non-default or if `go env`
 /// fails (for example malformed quoting in `CGO_CFLAGS` while `CGO_ENABLED != 0`).
@@ -4623,6 +4664,15 @@ fn go_toolchain_with_pin(
     //     `GOMODCACHE` settings cannot support a real extraction.
     if go_cache_and_temp_env_declines_cache(&tc) {
         tc.has_uncacheable_cgo_env = true;
+    }
+
+    // 3c. Key on the build context `cmd/go` actually applies (tags it derives beyond what `go env`
+    //     reports), and decline when `cmd/go` cannot set one up at all.
+    match probe_build_context(go_bin, target_dir, active_pin) {
+        Some(context) => {
+            tc.identity = format!("{}\nGO_BUILD_CONTEXT={context:?}", tc.identity);
+        }
+        None => tc.has_uncacheable_cgo_env = true,
     }
 
     // 4. Only when effective CGO_ENABLED != "0" (from the pinned reading), probe costly cgo flags
@@ -9462,6 +9512,92 @@ mod tests {
             }
 
             let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// R39 findings: the source-cache identity follows the build context `cmd/go` applies, not
+    /// only its `go env` readings, and declines when `cmd/go` cannot set one up.
+    #[cfg(unix)]
+    mod build_context {
+        fn module_dir(tag: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "gnr8-build-context-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos())
+            ));
+            std::fs::create_dir_all(&dir).expect("mkdir module");
+            std::fs::write(dir.join("go.mod"), "module example.org/x\n\ngo 1.22\n")
+                .expect("go.mod");
+            std::fs::write(dir.join("a.go"), "package x\n").expect("a.go");
+            dir
+        }
+
+        fn probe(dir: &std::path::Path, extra: &[(&str, &str)]) -> super::super::GoToolchain {
+            let mut vars = vec![
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOWORK".to_string(), std::ffi::OsString::from("off")),
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+            ];
+            for (name, value) in extra {
+                vars.push(((*name).to_string(), std::ffi::OsString::from(value)));
+            }
+            let _ov = super::super::test_override_go_env(vars);
+            super::super::go_toolchain("go", dir.to_str().expect("utf8 dir"))
+                .expect("probe toolchain")
+        }
+
+        #[test]
+        fn a_relative_or_malformed_compiler_declines_even_with_cgo_disabled() {
+            let dir = module_dir("cc");
+            let _iso = super::super::test_isolate_ambient_cgo_env();
+            let base = probe(&dir, &[]);
+            assert!(!base.has_uncacheable_cgo_env, "control must stay cacheable");
+            assert!(
+                base.identity.contains("\nGO_BUILD_CONTEXT=\""),
+                "{}",
+                base.identity
+            );
+            for (name, value) in [("CC", "./cc"), ("CXX", "./c++"), ("FC", "./gfortran")] {
+                let tc = probe(&dir, &[(name, value)]);
+                assert!(
+                    tc.has_uncacheable_cgo_env,
+                    "{name}={value} fails cmd/go and must decline caching"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        #[cfg(target_arch = "x86_64")]
+        fn goamd64_only_in_the_goenv_file_keys_apart_from_the_process_environment() {
+            let dir = module_dir("goamd64");
+            let goenv = dir.join("goenv");
+            std::fs::write(&goenv, "GOAMD64=v3\n").expect("goenv file");
+            let _iso = super::super::test_isolate_ambient_cgo_env();
+            let goenv_str = goenv.to_str().expect("utf8 goenv").to_string();
+            let from_file = probe(&dir, &[("GOENV", goenv_str.as_str())]);
+            let from_env = probe(&dir, &[("GOAMD64", "v3")]);
+            // `go env` reads `GOAMD64=v3` both ways; only the process environment reaches the tool
+            // tags, so a schema behind `//go:build amd64.v3` is seen by one and not the other.
+            assert!(
+                from_file.identity.contains("GOAMD64=\"v3\""),
+                "{}",
+                from_file.identity
+            );
+            assert!(
+                from_env.identity.contains("GOAMD64=\"v3\""),
+                "{}",
+                from_env.identity
+            );
+            assert!(
+                from_env.identity.contains(r#"TTAG \"amd64.v3\""#),
+                "{}",
+                from_env.identity
+            );
+            assert_ne!(from_file.identity, from_env.identity);
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

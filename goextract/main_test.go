@@ -2974,3 +2974,35 @@ func TestR39LoadContradictingPredictedVendorModeDeclines(t *testing.T) {
 		t.Fatal("a load contradicting the predicted vendor mode must decline")
 	}
 }
+
+func TestR40MainModulePackageUnderVendorIsNotVendorModeEvidence(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	for path, content := range map[string]string{
+		filepath.Join(app, "go.mod"):                  "module example.org/app\n\ngo 1.22\n\nrequire example.org/dep v0.0.0\n\nreplace example.org/dep => ./vendor/dep\n",
+		filepath.Join(app, "a.go"):                    "package app\n\nimport (\n\t_ \"example.org/app/vendor\"\n\t_ \"example.org/dep\"\n)\n",
+		filepath.Join(app, "vendor", "vendor.go"):     "package vendor\n",
+		filepath.Join(app, "vendor", "dep", "go.mod"): "module example.org/dep\n\ngo 1.22\n",
+		filepath.Join(app, "vendor", "dep", "d.go"):   "package dep\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Module mode, with a main-module package and a local replacement both living under `vendor/`.
+	scopes := packageScopes{gowork: "off", hasGoWork: true, goflags: "-mod=readonly", hasGoFlags: true}
+	res, err := load.LoadWithEnv(app, buildEffectiveGoEnv(scopes), true, "./...")
+	if err != nil || len(res.Errors) != 0 {
+		t.Fatalf("clean module-mode load expected: %v %v", err, res.Errors)
+	}
+	pre := collectPreLoadModuleGraph(app, scopes)
+	if pre.vendorMode {
+		t.Fatal("explicit -mod=readonly: module mode expected")
+	}
+	if _, _, ok := collectImportCandidateDirs(loadedPackagePathsOf(res), []*load.Result{res}, pre); !ok {
+		t.Fatal("packages under vendor/ loaded in module mode are not evidence of vendor mode")
+	}
+}

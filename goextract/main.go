@@ -3226,7 +3226,7 @@ func collectImportCandidateDirs(
 	modulePathOf := make(map[string]string)
 	fromVendor := make(map[string]bool)
 	loadedFromVendor := false
-	loadedOutsideVendor := false
+	loadedFromModuleDir := false
 	visited := make(map[*packages.Package]bool)
 	var visit func(*packages.Package)
 	visit = func(pkg *packages.Package) {
@@ -3238,12 +3238,16 @@ func collectImportCandidateDirs(
 			if pkg.Module != nil {
 				modulePathOf[pkg.PkgPath] = pkg.Module.Path
 			}
-			inVendor := pkg.Dir != "" && preGraph.vendorDirPath != "" && isPathUnderDir(filepath.Clean(pkg.Dir), preGraph.vendorDirPath)
-			if inVendor {
-				fromVendor[pkg.PkgPath] = true
-				loadedFromVendor = true
-			} else if pkg.Dir != "" && pkg.Module != nil && !pkg.Module.Main {
-				loadedOutsideVendor = true
+			// `cmd/go` reports no module directory for a dependency it reads from `vendor/`, and
+			// always reports one in module mode, including for a module that happens to live under
+			// `vendor/`. A main-module package is evidence of neither.
+			if pkg.Dir != "" && pkg.Module != nil && !pkg.Module.Main {
+				if pkg.Module.Dir == "" && preGraph.vendorDirPath != "" && isPathUnderDir(filepath.Clean(pkg.Dir), preGraph.vendorDirPath) {
+					fromVendor[pkg.PkgPath] = true
+					loadedFromVendor = true
+				} else if pkg.Module.Dir != "" {
+					loadedFromModuleDir = true
+				}
 			}
 		}
 		for _, imp := range pkg.Imports {
@@ -3261,7 +3265,7 @@ func collectImportCandidateDirs(
 
 	// The pre-load module graph (remote requirements, replacement manifests) was collected for the
 	// predicted mode. A load that contradicts it was never fully covered.
-	if (preGraph.vendorMode && loadedOutsideVendor) || (!preGraph.vendorMode && loadedFromVendor) {
+	if (preGraph.vendorMode && loadedFromModuleDir) || (!preGraph.vendorMode && loadedFromVendor) {
 		return nil, nil, false
 	}
 
@@ -3275,16 +3279,16 @@ func collectImportCandidateDirs(
 	for _, mr := range preGraph.mainModuleRoots {
 		roots = append(roots, candidateRoot{modPath: mr.modPath, dir: mr.dir, local: true})
 	}
-	// Where dependencies were loaded from proves the mode `cmd/go` ran in, whatever was
-	// predicted: only vendor mode loads from `vendor/` (and never consults replacements), and only
-	// module mode loads a dependency from anywhere else (and never consults `vendor/`). Unproven,
-	// both kinds of root are kept.
+	// How dependencies were loaded proves the mode `cmd/go` ran in, whatever was predicted: only
+	// vendor mode reads a dependency from `vendor/` (and never consults replacements), and only
+	// module mode reads one from its own module directory (and never consults `vendor/`).
+	// Unproven, both kinds of root are kept.
 	if !loadedFromVendor {
 		for _, rr := range preGraph.localReplaceRoots {
 			roots = append(roots, candidateRoot{modPath: rr.modPath, dir: rr.dir, local: true})
 		}
 	}
-	if !loadedOutsideVendor && preGraph.vendorDirPath != "" && preGraph.vendorDirState == vendorDirDir {
+	if !loadedFromModuleDir && preGraph.vendorDirPath != "" && preGraph.vendorDirState == vendorDirDir {
 		roots = append(roots, candidateRoot{modPath: "", dir: preGraph.vendorDirPath, local: false})
 	}
 

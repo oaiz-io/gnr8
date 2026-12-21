@@ -25259,9 +25259,20 @@ func (s Server) create(c *gin.Context) {
         //    restored before `commit_go_gin_cache`, `loaded_vendor_dir_present` (Some(false))
         //    disagrees with `after.main_vendor_dir_present` (true), so NEITHER local cache NOR
         //    Store persists the clean graph.
+        //
+        //    A toolchain probed with the empty `vendor/` present already declines, because
+        //    `cmd/go` cannot set up a build context over inconsistent vendoring. The race is
+        //    therefore modeled with the toolchain probed before `vendor/` appeared.
+        let reprobed =
+            crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&store))
+                .expect("reprobe with empty vendor");
+        assert!(reprobed.has_uncacheable_cgo_env());
+        std::fs::remove_dir(app.join("vendor")).expect("remove empty vendor before probing");
         let extractor =
             crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&store))
                 .expect("extractor");
+        assert!(!extractor.has_uncacheable_cgo_env());
+        std::fs::create_dir_all(app.join("vendor")).expect("empty vendor appears after the probe");
         let surface_before = super::go_gin_scope_surface(&app, &cx).expect("before surface");
         assert!(surface_before.main_vendor_dir_present);
         let key_vendor = super::go_gin_cache_key_for_load(
@@ -25682,12 +25693,13 @@ func (s Server) create(c *gin.Context) {
         std::fs::write(app.join("a.go"), "package app\n\ntype A struct{}\n").expect("a.go");
         let unused_mod = unused.join("go.mod");
         let unused_mod_text = "module example.org/unused\n\ngo 1.16\n";
+        // The toolchain is probed while the manifest is present; the race below begins after it.
+        std::fs::write(&unused_mod, unused_mod_text).expect("unused go.mod");
         let (_iso, _env, extractor) = r37_go_env(&root, &app, "");
         let cx = Cx::new(app.clone());
         let pats = vec![".".to_string()];
 
         // Control: with the manifest present throughout, the same flow caches.
-        std::fs::write(&unused_mod, unused_mod_text).expect("unused go.mod");
         let store = r37_store(&root, "control");
         let (loaded, local, resolvable, ..) =
             r37_commit_across(&app, &cx, &store, &extractor, &pats, || {}, || {});
@@ -25702,6 +25714,13 @@ func (s Server) create(c *gin.Context) {
         std::fs::remove_file(&unused_mod).expect("remove unused go.mod");
         let failure = r37_cold_failure(&app, &extractor, &pats);
         assert!(failure.contains("reading ../unused/go.mod"), "{failure}");
+        // A toolchain probed now already declines: `cmd/go` cannot set up a build context.
+        let reprobed = crate::analyze::helper::goextract_identity(
+            &app.to_string_lossy(),
+            Some(&crate::store::Store::at(root.join("helper-store"))),
+        )
+        .expect("reprobe");
+        assert!(reprobed.has_uncacheable_cgo_env());
         let store = r37_store(&root, "temporary");
         let (loaded, local, resolvable, ..) = r37_commit_across(
             &app,
