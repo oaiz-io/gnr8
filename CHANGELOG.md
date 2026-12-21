@@ -9,6 +9,21 @@ must move the minor version.
 
 ## Unreleased
 
+### Changed
+
+- **Go source caching hashes less and verifies every extraction before caching it.** `GoGin`
+  source-analysis caching now hashes only the build-visible header of valid `*_test.go` files, so
+  editing a test function body keeps the cache warm, and hashes a local `replace` directory only
+  when the extracted module closure can reach it. Before a result is written to `.gnr8/cache` or
+  `GNR8_CACHE_STORE`, `goextract` reports the files, manifests, module selection, competing import
+  candidates, and build context it actually used (through host-private fields; the public
+  `gnr8::facts::GoFacts` surface is unchanged), and the host requires all of them to match the tree
+  before and after extraction. The cache key includes the build context `cmd/go` applies (its build,
+  tool, and release tags) and `GODEBUG`. Inputs that cannot be bounded decline caching instead of
+  risking a stale result: cgo or SWIG anywhere in the loaded closure, `//go:embed`, loader errors,
+  active Go workspaces, external `GOFLAGS` such as `-overlay` or `-modfile`, non-default C compiler
+  settings, malformed manifests or `vendor` entries, and package files `cmd/go` would reject.
+
 ## 0.26.1 — 2026-12-21
 
 ### Added
@@ -26,43 +41,6 @@ must move the minor version.
 
 ### Changed
 
-- **Narrowed Go source-cache hashing and TOCTOU-bracketed local replacement validation.** `GoGin`
-  source caching now hashes only the `go/build`-visible header of valid `*_test.go` files via a
-  single Go-grammar header classifier (decoding standard Go string escapes in `import` clauses
-  without inspecting comments, and failing closed to full-file hashing on malformed headers, Go
-  keywords, invalid/empty import paths, or `"embed"`/`"C"` imports), records the host-private
-  resolved module closure via
-  `goextract --include-loaded-modules --goroot <dir> --gomodcache <dir>` (keeping the public
-  `gnr8::facts::GoFacts` struct surface unchanged) so edits to unimported external `replace`
-  directories remain cache hits while used, overlapping, or stdlib-shadowing replacements
-  invalidate accurately, tracks directory structure with component-boundary-preserving encoding
-  (including empty directories that can shadow overlapping replacements without colliding literal
-  Unix backslash directory names), `vendor/` presence, and explicit relative pattern directory
-  presence (anchored to the exact snapshot hashed into the key), isolates `goextract` against
-  concurrent `GOENV` edits via a private `0o600` temporary `GOENV` pin and post-extraction
-  environment revalidation, bypasses caching cleanly when inputs cannot be bounded (cgo/SWIG in
-  any non-`GOROOT` package across the loaded dependency closure — including `GOMODCACHE`
-  dependencies — as well as production `import "C"` or `.swig`/`.swigcxx` in the main module or a
-  used replacement, without falsely triggering on standalone `.c`/`.h` files, comments, or
-  non-cgo template `.go` fixtures; `source.load.*` failures or empty closures; symlinked `vendor`
-  trees; active `GOWORK`; external `GOFLAGS` such as `-overlay`/`-modfile`/`-toolexec`/`-C`;
-  active `GOPACKAGESDRIVER`; suppressed or mismatched `GOMOD` selection (such as `TMPDIR` equal to
-  the module root or `GO111MODULE=off`); non-default cgo/C-compiler commands, wrappers or
-  unverifiable compiler provenance on `PATH` (including non-Unix platforms when `CGO_ENABLED != 0`),
-  and flags/env settings such as
-  `CC`/`CXX`/`AR`/`GCCGO`/`CGO_CFLAGS`/`CGO_CPPFLAGS`/`PKG_CONFIG`/`CPATH`/`GCC_COMPARE_DEBUG`/`CCC_OVERRIDE_OPTIONS`/`CLANG_CONFIG_PATH`
-  evaluated atomically against a pinned `GOENV` snapshot when `CGO_ENABLED != 0` (skipping costly
-  cgo flag evaluation when `CGO_ENABLED=0`);
-  skipped-directory imports; and unbounded/unnormalized patterns),
-  brackets pre/post extraction digests before writing to cache or `Store`, verifies every loaded
-  non-`GOROOT` / non-`GOMODCACHE` package directory against walked directories, hashes dangling
-  symlinks outside `vendor` and handles unwalked directory symlinks (such as `node_modules` / pnpm
-  trees) without descending while preserving cross-checkout `Store` sharing for portable graphs
-  and relative symlinks (binding non-portable absolute provenance and `//line`-adjusted position
-  graphs in project-local `.gnr8/cache` to their canonical checkout root, `GOROOT`, and
-  `GOMODCACHE` and keeping them out of `Store`), normalizes Windows drive/verbatim/UNC roots in
-  `ApiGraph` provenance relativization without misclassifying POSIX backslash paths, and uses
-  bounded no-follow atomic I/O for local cache entries.
 - **Persisted integrity-checked `goextract` helper binaries and normalized `GOFLAGS` cache identity.**
   `goextract` helper binaries are persisted under `helpers/goextract/` in `GNR8_CACHE_STORE` under
   content-addressed filenames (`goextract-<hash>`), serialized with a per-key build lock and
