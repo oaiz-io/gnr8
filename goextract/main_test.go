@@ -3113,3 +3113,115 @@ func TestR43CanonicalVersionsRootsOnlyEmbedAndModuleBoundary(t *testing.T) {
 		t.Fatal("main-module packages are not checked here")
 	}
 }
+
+func TestR44PackageInputsReadOnlySelectionAndPrunedRoots(t *testing.T) {
+	// 1. Every input is checked as `cmd/go` checks all of a package's files.
+	valid := map[string][]byte{
+		"a.go":      []byte("package x\n"),
+		"a_test.go": []byte("package x\n"),
+		"_skip.go":  []byte("not go at all"),
+		"go.mod":    []byte("module example.org/x\n"),
+	}
+	if !packageInputsAcceptable(valid, &build.Package{}) {
+		t.Fatal("valid inputs must be acceptable")
+	}
+	for name, files := range map[string]map[string][]byte{
+		"excluded file with a broken header": {"a.go": []byte("package x\n"), "no_windows.go": []byte("//go:build windows\n\ninvalid child\n")},
+		"unsafe test file name":              {"a.go": []byte("package x\n"), "-bad_test.go": []byte("package x\n")},
+	} {
+		if packageInputsAcceptable(files, &build.Package{}) {
+			t.Errorf("%s must be rejected", name)
+		}
+	}
+	if packageInputsAcceptable(valid, &build.Package{TestImports: []string{"C"}}) {
+		t.Error("cgo in a test file must be rejected")
+	}
+
+	// 2. A locally loaded package with such an excluded file never verifies (a load that already
+	//    reports it is just as uncacheable).
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+	app := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod":        "module example.org/hdr\n\ngo 1.22\n",
+		"a.go":          "package hdr\n\ntype A struct{}\n",
+		"no_windows.go": "//go:build windows\n\ninvalid child\n",
+	} {
+		if err := os.WriteFile(filepath.Join(app, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scopes := packageScopes{includeLoadedModules: true, goroot: goroot, hasGoRoot: true, gowork: "off", hasGoWork: true, goflags: "", hasGoFlags: true}
+	pre := collectPreLoadModuleGraph(app, scopes)
+	effEnv := buildEffectiveGoEnv(scopes)
+	buildCtx, err := load.QueryBuildContext(app, effEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := load.LoadWithEnv(app, effEnv, true, ".")
+	if err == nil && len(res.Errors) == 0 {
+		_, raw, _ := mergeParsedFileHashes(res)
+		if _, _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, raw, loadedPackagePathsOf(res), scopes, pre, res, res, []*load.Result{res}); ok {
+			t.Fatal("an excluded file with a broken header must decline caching")
+		}
+	}
+
+	// 3. The selection probe never writes the project's go.sum, even under GOFLAGS=-mod=mod.
+	root := t.TempDir()
+	selApp := filepath.Join(root, "app")
+	modcache := filepath.Join(root, "modcache")
+	for path, content := range map[string]string{
+		filepath.Join(selApp, "go.mod"): "module example.org/sel\n\ngo 1.22\n\nrequire example.org/dep v1.0.0\n",
+		filepath.Join(modcache, "cache", "download", "example.org", "dep", "@v", "v1.0.0.mod"): "module example.org/dep\n\ngo 1.22\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := append(os.Environ(), "GOFLAGS=-mod=mod", "GOMODCACHE="+modcache, "GOPROXY=off", "GOSUMDB=off", "GOWORK=off")
+	_, _ = load.ListSelectedModules(selApp, env, []string{"example.org/dep"})
+	if _, err := os.Stat(filepath.Join(selApp, "go.sum")); !os.IsNotExist(err) {
+		t.Fatal("the selection probe must not write go.sum")
+	}
+
+	// 4. In a pruned graph, a package supplied by a root (the main module, or a root
+	//    requirement) never competes with non-root modules, local replacements included.
+	child := &packages.Package{PkgPath: "example.org/parent/child", Module: &packages.Module{Path: "example.org/parent/child", Main: true}}
+	mainRes := &load.Result{Packages: []*packages.Package{child}}
+	prunedMain := preLoadModuleGraph{
+		prunedGraph:   true,
+		mainModules:   []string{"example.org/parent/child"},
+		remoteModules: []remoteGraphModule{{declaredPath: "example.org/parent", effPath: "example.org/parent", effVer: "v1.0.0"}},
+	}
+	if !verifyRemoteImportCandidates(t.TempDir(), modcache, nil, []*load.Result{mainRes}, prunedMain) {
+		t.Fatal("a non-root module never competes with a main-module package in a pruned graph")
+	}
+	parentRep := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(parentRep, "child"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(parentRep, "child", "c.go"), []byte("package child\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rootChild := &packages.Package{PkgPath: "example.org/parent/child", Module: &packages.Module{Path: "example.org/parent/child", Dir: t.TempDir()}}
+	repRes := &load.Result{Packages: []*packages.Package{rootChild}}
+	prunedRep := preLoadModuleGraph{
+		prunedGraph:       true,
+		rootRequires:      map[string]bool{"example.org/parent/child": true},
+		localReplaceRoots: []localModuleRoot{{modPath: "example.org/parent", dir: parentRep}},
+	}
+	if _, _, ok := collectImportCandidateDirs([]*load.Result{repRes}, prunedRep); !ok {
+		t.Fatal("a non-root local replacement never competes with a root-supplied package in a pruned graph")
+	}
+	unpruned := prunedRep
+	unpruned.prunedGraph = false
+	if _, _, ok := collectImportCandidateDirs([]*load.Result{repRes}, unpruned); ok {
+		t.Fatal("unpruned, the replacement's competing package must decline")
+	}
+}

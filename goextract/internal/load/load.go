@@ -583,7 +583,7 @@ type SelectedModule struct {
 	ReplaceVersion string
 }
 
-// ListSelectedModules asks `cmd/go` (`go list -m -e -json`) which version of each module path it
+// ListSelectedModules asks `cmd/go` (`go list -m -mod=readonly -e -json`) which version of each module path it
 // selected under `env`, without loading any package. Selection comes from `go.mod` files alone:
 // a per-module error (such as a missing `.info` under `GOPROXY=off`) still reports the selected
 // version and replacement, which is all a caller needs to locate the module-cache directory.
@@ -592,7 +592,10 @@ func ListSelectedModules(targetDir string, env []string, paths []string) (map[st
 	if len(paths) == 0 {
 		return out, nil
 	}
-	args := append([]string{"list", "-m", "-e", "-json=Path,Version,Replace", "--"}, paths...)
+	// `-mod=readonly` overrides any `-mod=mod` in GOFLAGS: this probe must never record checksums
+	// or requirements in the project's `go.sum` or `go.mod`. A selection that cannot be made
+	// read-only fails the probe, which declines caching.
+	args := append([]string{"list", "-m", "-mod=readonly", "-e", "-json=Path,Version,Replace", "--"}, paths...)
 	cmd := exec.Command("go", args...)
 	cmd.Dir = targetDir
 	if len(env) > 0 {

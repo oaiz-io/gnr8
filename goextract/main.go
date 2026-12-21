@@ -18,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 	"go/build"
+	"go/parser"
+	"go/token"
 	"io"
 	"io/fs"
 	"os"
@@ -272,6 +274,27 @@ type preLoadMetaSnap struct {
 	modState   metaFileState
 	zipState   metaFileState
 	hasPartial bool
+}
+
+// isRoot reports whether modPath is a root of the module graph: a main module or a requirement
+// of the main module's `go.mod`.
+func (g preLoadModuleGraph) isRoot(modPath string) bool {
+	if g.rootRequires[modPath] {
+		return true
+	}
+	for _, m := range g.mainModules {
+		if m == modPath {
+			return true
+		}
+	}
+	return false
+}
+
+// resolvedFromRoots reports whether `cmd/go` resolved a package supplied by module modPath from
+// the graph's roots alone: in a pruned module graph it first asks only the roots, and when one of
+// them provides the package it never consults any other module.
+func (g preLoadModuleGraph) resolvedFromRoots(modPath string) bool {
+	return g.prunedGraph && modPath != "" && g.isRoot(modPath)
 }
 
 type remoteGraphModule struct {
@@ -2676,7 +2699,7 @@ func collectVerifiedLocalFiles(
 		}
 		// Embedding declines caching. `cmd/go` may report a package's embed patterns from a
 		// stale cached scan, so the bytes on disk decide.
-		if len(bpkg.EmbedPatterns) > 0 {
+		if len(bpkg.EmbedPatterns) > 0 || !packageInputsAcceptable(dirBytes, bpkg) {
 			return false
 		}
 		gotActive := make([]string, 0, len(bpkg.GoFiles)+len(bpkg.CgoFiles))
@@ -3276,15 +3299,13 @@ func verifyRemoteImportCandidates(targetDir, gomodcache string, env []string, al
 		if pkgPath == "" || pkgPath == "command-line-arguments" || pkgPath == "C" {
 			continue
 		}
-		// In a pruned module graph `cmd/go` first asks only the root requirements; when one of
-		// them provides the package it never consults any other module.
-		rootsOnly := preGraph.prunedGraph && preGraph.rootRequires[modulePathOf[pkgPath]]
+		rootsOnly := preGraph.resolvedFromRoots(modulePathOf[pkgPath])
 		for _, rm := range preGraph.remoteModules {
 			modPath := rm.declaredPath
 			if modPath == "" || modPath == modulePathOf[pkgPath] {
 				continue
 			}
-			if rootsOnly && !preGraph.rootRequires[modPath] {
+			if rootsOnly && !preGraph.isRoot(modPath) {
 				continue
 			}
 			rel := ""
@@ -3465,6 +3486,9 @@ func collectImportCandidateDirs(
 		dir     string
 		// local is `cmd/go`'s `isLocal`: nested `go.mod` files split the tree into modules.
 		local bool
+		// replacement marks a local replacement, which competes with a package resolved from the
+		// roots of a pruned graph only when it is a root itself.
+		replacement bool
 	}
 	roots := make([]candidateRoot, 0, len(preGraph.mainModuleRoots)+len(preGraph.localReplaceRoots)+1)
 	for _, mr := range preGraph.mainModuleRoots {
@@ -3476,7 +3500,7 @@ func collectImportCandidateDirs(
 	// Unproven, both kinds of root are kept.
 	if !loadedFromVendor {
 		for _, rr := range preGraph.localReplaceRoots {
-			roots = append(roots, candidateRoot{modPath: rr.modPath, dir: rr.dir, local: true})
+			roots = append(roots, candidateRoot{modPath: rr.modPath, dir: rr.dir, local: true, replacement: true})
 		}
 	}
 	if !loadedFromModuleDir && preGraph.vendorDirPath != "" && preGraph.vendorDirState == vendorDirDir {
@@ -3495,7 +3519,11 @@ func collectImportCandidateDirs(
 		if pkgPath == "" || pkgPath == "command-line-arguments" || pkgPath == "C" {
 			continue
 		}
+		rootsOnly := preGraph.resolvedFromRoots(modulePathOf[pkgPath])
 		for _, root := range roots {
+			if rootsOnly && root.replacement && !preGraph.isRoot(root.modPath) {
+				continue
+			}
 			rel := ""
 			switch {
 			case root.modPath == "":
@@ -4054,6 +4082,36 @@ func validRelSegments(rel string) ([]string, bool) {
 	return parts, true
 }
 
+// packageInputsAcceptable reports whether every build input of a package directory, whether
+// build constraints select it or not and test files included, passes the checks `cmd/go` applies
+// to all of a package's files: a safe file name (`load.SafeArg`: the first byte is an ASCII letter
+// or digit, `.`, `_`, `/`, or non-ASCII), a `.go` header that parses (package clause and imports),
+// and no `import "C"` in a test file. Go's module index, or a scan it cached, can describe the
+// package without such a file while a fresh load rejects it, so the bytes on disk decide. Names
+// starting with `.` or `_` are never read by `cmd/go`.
+func packageInputsAcceptable(files map[string][]byte, bpkg *build.Package) bool {
+	for name, data := range files {
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue
+		}
+		c := name[0]
+		if !('0' <= c && c <= '9' || 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || c >= utf8.RuneSelf) {
+			return false
+		}
+		if strings.HasSuffix(name, ".go") {
+			if _, err := parser.ParseFile(token.NewFileSet(), name, data, parser.ImportsOnly); err != nil {
+				return false
+			}
+		}
+	}
+	for _, imp := range append(append([]string(nil), bpkg.TestImports...), bpkg.XTestImports...) {
+		if imp == "C" {
+			return false
+		}
+	}
+	return true
+}
+
 // moduleCachePackageWithinItsModule reports whether no `go.mod` sits between a module-cache
 // package's directory and its module root. A `go.mod` written there afterwards makes the directory
 // a separate module that a fresh load cannot find (`no required module provides package`), while a
@@ -4169,7 +4227,7 @@ func verifyExternalPackagesWithGoBuild(
 			}
 			// Embedding declines caching. A module-cache package's embed patterns can come from a
 			// stale module index, so the bytes on disk decide.
-			if len(bpkg.EmbedPatterns) > 0 {
+			if len(bpkg.EmbedPatterns) > 0 || !packageInputsAcceptable(files, bpkg) {
 				return false
 			}
 			if !moduleCachePackageWithinItsModule(pkg) {
