@@ -42,6 +42,7 @@ import (
 )
 
 func main() {
+	enableLinuxChildSubreaper()
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>] [--compact] [--include-loaded-modules] [--goroot <dir>] [--gomodcache <dir>]")
 		os.Exit(1)
@@ -270,12 +271,63 @@ type preLoadModuleGraph struct {
 	vendorMode            bool
 	vendorModulesTxtPath  string
 	rootGoModPath         string
+	rootGoSumPath         string
+	goWorkPath            string
+	goWorkSumPath         string
 	mainModules           []string
 	localReplacePaths     []string
 	remoteModules         []remoteGraphModule
 	preLoadModMeta        map[string]preLoadMetaSnap
 	preLoadUnpackedMod    map[string]metaFileState
 	preLoadManifestHashes map[string][32]byte
+	preLoadManifestStates map[string]metaFileState
+}
+
+func inspectOptionalManifest(path string) metaFileState {
+	if path == "" {
+		return metaFileState{kind: metaFileInvalid}
+	}
+	parent := filepath.Dir(path)
+	if pfi, err := os.Stat(parent); err != nil {
+		if os.IsNotExist(err) {
+			return metaFileState{kind: metaFileAbsent}
+		}
+		return metaFileState{kind: metaFileInvalid}
+	} else if !pfi.IsDir() {
+		return metaFileState{kind: metaFileAbsent}
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return metaFileState{kind: metaFileAbsent}
+		}
+		return metaFileState{kind: metaFileInvalid}
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return metaFileState{kind: metaFileInvalid}
+	}
+	raw, ok := readRegularFileBytes(path)
+	if !ok {
+		return metaFileState{kind: metaFileInvalid}
+	}
+	return metaFileState{kind: metaFileRegular, sum: sha256.Sum256(raw)}
+}
+
+type goModToken struct {
+	text   string
+	quoted bool
+}
+
+func (t goModToken) isLParen() bool {
+	return !t.quoted && t.text == "("
+}
+
+func (t goModToken) isRParen() bool {
+	return !t.quoted && t.text == ")"
+}
+
+func (t goModToken) isArrow() bool {
+	return !t.quoted && t.text == "=>"
 }
 
 type extDepsLoadIntegrity struct {
@@ -289,8 +341,8 @@ type extDepsLoadIntegrity struct {
 	results            []*load.Result
 }
 
-func tokenizeSimpleGoModLine(line string) []string {
-	var tokens []string
+func tokenizeSimpleGoModLine(line string) []goModToken {
+	var tokens []goModToken
 	i := 0
 	for i < len(line) {
 		for i < len(line) && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') {
@@ -300,7 +352,7 @@ func tokenizeSimpleGoModLine(line string) []string {
 			break
 		}
 		if line[i] == '(' || line[i] == ')' {
-			tokens = append(tokens, line[i:i+1])
+			tokens = append(tokens, goModToken{text: line[i : i+1], quoted: false})
 			i++
 			continue
 		}
@@ -321,9 +373,9 @@ func tokenizeSimpleGoModLine(line string) []string {
 			}
 			raw := line[start:i]
 			if unq, err := strconv.Unquote(raw); err == nil {
-				tokens = append(tokens, unq)
+				tokens = append(tokens, goModToken{text: unq, quoted: true})
 			} else {
-				tokens = append(tokens, raw)
+				tokens = append(tokens, goModToken{text: raw, quoted: true})
 			}
 			continue
 		}
@@ -334,7 +386,7 @@ func tokenizeSimpleGoModLine(line string) []string {
 			}
 			i++
 		}
-		tokens = append(tokens, line[start:i])
+		tokens = append(tokens, goModToken{text: line[start:i], quoted: false})
 	}
 	return tokens
 }
@@ -428,10 +480,10 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 			out.requires = append(out.requires, [2]string{path, ver})
 		}
 	}
-	addRep := func(toks []string) {
+	addRep := func(toks []goModToken) {
 		arrow := -1
 		for j, t := range toks {
-			if t == "=>" {
+			if t.isArrow() {
 				arrow = j
 				break
 			}
@@ -439,14 +491,14 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 		if arrow < 1 || arrow+1 >= len(toks) {
 			return
 		}
-		oldMod := toks[0]
+		oldMod := toks[0].text
 		oldVer := ""
 		if arrow >= 2 {
-			oldVer = toks[1]
+			oldVer = toks[1].text
 		}
 		rhs := toks[arrow+1:]
-		if len(rhs) == 1 || (len(rhs) >= 1 && isLocalGoReplacePath(rhs[0])) {
-			dir := rhs[0]
+		if len(rhs) == 1 || (len(rhs) >= 1 && isLocalGoReplacePath(rhs[0].text)) {
+			dir := rhs[0].text
 			if !filepath.IsAbs(dir) && baseDir != "" {
 				dir = filepath.Join(baseDir, dir)
 			}
@@ -456,13 +508,13 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 				isLocal: true,
 				dir:     filepath.Clean(dir),
 			})
-		} else if len(rhs) >= 2 && strings.HasPrefix(rhs[1], "v") {
+		} else if len(rhs) >= 2 && strings.HasPrefix(rhs[1].text, "v") {
 			out.replaces = append(out.replaces, goReplaceDirective{
 				oldMod:  oldMod,
 				oldVer:  oldVer,
 				isLocal: false,
-				newMod:  rhs[0],
-				newVer:  rhs[1],
+				newMod:  rhs[0].text,
+				newVer:  rhs[1].text,
 			})
 		}
 	}
@@ -472,17 +524,17 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 			continue
 		}
 		if inReq {
-			if toks[0] == ")" {
+			if toks[0].isRParen() {
 				inReq = false
 				continue
 			}
 			if len(toks) >= 2 {
-				addReq(toks[0], toks[1])
+				addReq(toks[0].text, toks[1].text)
 			}
 			continue
 		}
 		if inRep {
-			if toks[0] == ")" {
+			if toks[0].isRParen() {
 				inRep = false
 				continue
 			}
@@ -490,45 +542,50 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 			continue
 		}
 		if inIgnore {
-			if toks[0] == ")" {
+			if toks[0].isRParen() {
 				inIgnore = false
 				continue
 			}
-			out.ignores = append(out.ignores, toks[0])
+			out.ignores = append(out.ignores, toks[0].text)
 			continue
 		}
-		switch toks[0] {
+		if toks[0].quoted {
+			continue
+		}
+		switch toks[0].text {
 		case "module":
-			if len(toks) >= 2 {
-				out.modulePath = toks[1]
+			if len(toks) >= 2 && !toks[1].isLParen() && !toks[1].isRParen() {
+				out.modulePath = toks[1].text
 			}
 		case "go":
-			if len(toks) >= 2 {
-				out.goVersion = toks[1]
+			if len(toks) >= 2 && !toks[1].isLParen() && !toks[1].isRParen() {
+				out.goVersion = toks[1].text
 			}
 		case "require":
-			if len(toks) == 2 && toks[1] == "(" {
+			if len(toks) == 2 && toks[1].isLParen() {
 				inReq = true
-			} else if len(toks) >= 3 && toks[1] != "(" {
-				addReq(toks[1], toks[2])
-			} else if len(toks) >= 5 && toks[1] == "(" && toks[len(toks)-1] == ")" {
-				addReq(toks[2], toks[3])
+			} else if len(toks) >= 3 && !toks[1].isLParen() {
+				addReq(toks[1].text, toks[2].text)
+			} else if len(toks) >= 5 && toks[1].isLParen() && toks[len(toks)-1].isRParen() {
+				addReq(toks[2].text, toks[3].text)
 			}
 		case "replace":
-			if len(toks) == 2 && toks[1] == "(" {
+			if len(toks) == 2 && toks[1].isLParen() {
 				inRep = true
-			} else if len(toks) >= 4 && toks[1] == "(" && toks[len(toks)-1] == ")" {
+			} else if len(toks) >= 4 && toks[1].isLParen() && toks[len(toks)-1].isRParen() {
 				addRep(toks[2 : len(toks)-1])
 			} else if len(toks) >= 3 {
 				addRep(toks[1:])
 			}
 		case "ignore":
-			if len(toks) == 2 && toks[1] == "(" {
+			if len(toks) == 2 && toks[1].isLParen() {
 				inIgnore = true
-			} else if len(toks) >= 4 && toks[1] == "(" && toks[len(toks)-1] == ")" {
-				out.ignores = append(out.ignores, toks[2:len(toks)-1]...)
-			} else if len(toks) >= 2 && toks[1] != "(" && toks[1] != ")" {
-				out.ignores = append(out.ignores, toks[1])
+			} else if len(toks) >= 4 && toks[1].isLParen() && toks[len(toks)-1].isRParen() {
+				for _, t := range toks[2 : len(toks)-1] {
+					out.ignores = append(out.ignores, t.text)
+				}
+			} else if len(toks) >= 2 && !toks[1].isLParen() && !toks[1].isRParen() {
+				out.ignores = append(out.ignores, toks[1].text)
 			}
 		}
 	}
@@ -712,10 +769,10 @@ func parseGoWorkDirectives(goWorkPath string) (string, []string, []goReplaceDire
 		}
 		goMods = append(goMods, filepath.Join(filepath.Clean(d), "go.mod"))
 	}
-	addRep := func(toks []string) {
+	addRep := func(toks []goModToken) {
 		arrow := -1
 		for j, t := range toks {
-			if t == "=>" {
+			if t.isArrow() {
 				arrow = j
 				break
 			}
@@ -723,14 +780,14 @@ func parseGoWorkDirectives(goWorkPath string) (string, []string, []goReplaceDire
 		if arrow < 1 || arrow+1 >= len(toks) {
 			return
 		}
-		oldMod := toks[0]
+		oldMod := toks[0].text
 		oldVer := ""
 		if arrow >= 2 {
-			oldVer = toks[1]
+			oldVer = toks[1].text
 		}
 		rhs := toks[arrow+1:]
-		if len(rhs) == 1 || (len(rhs) >= 1 && isLocalGoReplacePath(rhs[0])) {
-			d := rhs[0]
+		if len(rhs) == 1 || (len(rhs) >= 1 && isLocalGoReplacePath(rhs[0].text)) {
+			d := rhs[0].text
 			if !filepath.IsAbs(d) {
 				d = filepath.Join(gwDir, d)
 			}
@@ -740,13 +797,13 @@ func parseGoWorkDirectives(goWorkPath string) (string, []string, []goReplaceDire
 				isLocal: true,
 				dir:     filepath.Clean(d),
 			})
-		} else if len(rhs) >= 2 && strings.HasPrefix(rhs[1], "v") {
+		} else if len(rhs) >= 2 && strings.HasPrefix(rhs[1].text, "v") {
 			replaces = append(replaces, goReplaceDirective{
 				oldMod:  oldMod,
 				oldVer:  oldVer,
 				isLocal: false,
-				newMod:  rhs[0],
-				newVer:  rhs[1],
+				newMod:  rhs[0].text,
+				newVer:  rhs[1].text,
 			})
 		}
 	}
@@ -756,38 +813,41 @@ func parseGoWorkDirectives(goWorkPath string) (string, []string, []goReplaceDire
 			continue
 		}
 		if inUse {
-			if toks[0] == ")" {
+			if toks[0].isRParen() {
 				inUse = false
 				continue
 			}
-			addUse(toks[0])
+			addUse(toks[0].text)
 			continue
 		}
 		if inRep {
-			if toks[0] == ")" {
+			if toks[0].isRParen() {
 				inRep = false
 				continue
 			}
 			addRep(toks)
 			continue
 		}
-		switch toks[0] {
+		if toks[0].quoted {
+			continue
+		}
+		switch toks[0].text {
 		case "go":
-			if len(toks) >= 2 {
-				goVersion = toks[1]
+			if len(toks) >= 2 && !toks[1].isLParen() && !toks[1].isRParen() {
+				goVersion = toks[1].text
 			}
 		case "use":
-			if len(toks) == 2 && toks[1] == "(" {
+			if len(toks) == 2 && toks[1].isLParen() {
 				inUse = true
-			} else if len(toks) >= 2 && toks[1] != "(" {
-				addUse(toks[1])
-			} else if len(toks) >= 4 && toks[1] == "(" && toks[len(toks)-1] == ")" {
-				addUse(toks[2])
+			} else if len(toks) >= 2 && !toks[1].isLParen() && !toks[1].isRParen() {
+				addUse(toks[1].text)
+			} else if len(toks) >= 4 && toks[1].isLParen() && toks[len(toks)-1].isRParen() {
+				addUse(toks[2].text)
 			}
 		case "replace":
-			if len(toks) == 2 && toks[1] == "(" {
+			if len(toks) == 2 && toks[1].isLParen() {
 				inRep = true
-			} else if len(toks) >= 4 && toks[1] == "(" && toks[len(toks)-1] == ")" {
+			} else if len(toks) >= 4 && toks[1].isLParen() && toks[len(toks)-1].isRParen() {
 				addRep(toks[2 : len(toks)-1])
 			} else if len(toks) >= 3 {
 				addRep(toks[1:])
@@ -802,6 +862,7 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 		preLoadModMeta:        make(map[string]preLoadMetaSnap),
 		preLoadUnpackedMod:    make(map[string]metaFileState),
 		preLoadManifestHashes: make(map[string][32]byte),
+		preLoadManifestStates: make(map[string]metaFileState),
 	}
 	goflags := scopes.goflags
 	goWorkPath := findGoWorkPath(targetDir, scopes.gowork)
@@ -832,13 +893,23 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 		rootGoMod = filepath.Join(modRootDir, "go.mod")
 	}
 	if rootGoMod != "" {
-		out.rootGoModPath = filepath.Clean(rootGoMod)
+		cleanRoot := filepath.Clean(rootGoMod)
+		out.rootGoModPath = cleanRoot
+		rootGoSum := strings.TrimSuffix(cleanRoot, ".mod") + ".sum"
+		out.rootGoSumPath = rootGoSum
+		out.preLoadManifestStates[rootGoSum] = inspectOptionalManifest(rootGoSum)
 	}
 
 	var seedGoMods []string
 	var workGoVersion string
 	var workReplaces []goReplaceDirective
 	if goWorkPath != "" {
+		cleanWork := filepath.Clean(goWorkPath)
+		out.goWorkPath = cleanWork
+		out.preLoadManifestStates[cleanWork] = inspectOptionalManifest(cleanWork)
+		workSum := cleanWork + ".sum"
+		out.goWorkSumPath = workSum
+		out.preLoadManifestStates[workSum] = inspectOptionalManifest(workSum)
 		var workMods []string
 		workGoVersion, workMods, workReplaces = parseGoWorkDirectives(goWorkPath)
 		seedGoMods = append(seedGoMods, workMods...)
@@ -877,33 +948,33 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 	}
 
 	// Match Go's exact `setDefaultBuildMod` automatic vendor detection, including `go >= 1.14`
-	// from `go.work`/`go.mod` and the `## workspace` marker check in `vendor/modules.txt`.
+	// from `go.work`/`go.mod` and the `## workspace` marker check in `vendor/modules.txt`, and
+	// ALWAYS snapshot `<vendorBase>/vendor/modules.txt` (for explicit `-mod=vendor`, automatic
+	// vendor mode, and legitimately absent `vendor/modules.txt` alike).
+	inWorkspace := goWorkPath != ""
+	vendorBase := ""
+	vendorGoVersion := ""
+	if inWorkspace {
+		vendorBase = filepath.Dir(goWorkPath)
+		vendorGoVersion = workGoVersion
+	} else if modRootDir != "" {
+		vendorBase = modRootDir
+		vendorGoVersion = rootGoVersion
+	}
 	if modFlag, ok := extractGoFlagValue(goflags, "mod"); ok {
 		out.vendorMode = modFlag == "vendor"
-	} else {
-		inWorkspace := goWorkPath != ""
-		vendorBase := ""
-		vendorGoVersion := ""
-		if inWorkspace {
-			vendorBase = filepath.Dir(goWorkPath)
-			vendorGoVersion = workGoVersion
-		} else if modRootDir != "" {
-			vendorBase = modRootDir
-			vendorGoVersion = rootGoVersion
-		}
-		if vendorBase != "" && goVersionAtLeast114(vendorGoVersion) {
-			vendorDir := filepath.Join(vendorBase, "vendor")
-			if fi, err := os.Stat(vendorDir); err == nil && fi.IsDir() {
-				if vendoredWorkspace, ok := modulesTextIsForWorkspace(vendorDir); ok && vendoredWorkspace == inWorkspace {
-					out.vendorMode = true
-					modTxt := filepath.Clean(filepath.Join(vendorDir, "modules.txt"))
-					out.vendorModulesTxtPath = modTxt
-					if raw, ok := readRegularFileBytes(modTxt); ok {
-						out.preLoadManifestHashes[modTxt] = sha256.Sum256(raw)
-					}
-				}
+	} else if vendorBase != "" && goVersionAtLeast114(vendorGoVersion) {
+		vendorDir := filepath.Join(vendorBase, "vendor")
+		if fi, err := os.Stat(vendorDir); err == nil && fi.IsDir() {
+			if vendoredWorkspace, ok := modulesTextIsForWorkspace(vendorDir); ok && vendoredWorkspace == inWorkspace {
+				out.vendorMode = true
 			}
 		}
+	}
+	if vendorBase != "" {
+		modTxt := filepath.Clean(filepath.Join(vendorBase, "vendor", "modules.txt"))
+		out.vendorModulesTxtPath = modTxt
+		out.preLoadManifestStates[modTxt] = inspectOptionalManifest(modTxt)
 	}
 
 	type replaceTarget struct {
@@ -2415,9 +2486,55 @@ func collectVerifiedLocalFiles(
 
 	externalParsedFiles := make(map[string]bool)
 	verifiedManifests := make(map[string]bool)
+	verifiedAbsentManifests := make(map[string]bool)
 	loadedNonMainMods := make(map[string]*packages.Module)
 	loadedNonMainPkgs := make(map[string]*packages.Package)
 	verifiedByImportPath := make(map[string]*load.VerifiedPackage)
+
+	verifyOptionalManifest := func(manifestPath string) bool {
+		if manifestPath == "" {
+			return true
+		}
+		clean := filepath.Clean(manifestPath)
+		pre, hasPre := preGraph.preLoadManifestStates[clean]
+		if !hasPre || pre.kind == metaFileInvalid {
+			return false
+		}
+		cur := inspectOptionalManifest(clean)
+		if cur.kind == metaFileInvalid || cur.kind != pre.kind {
+			return false
+		}
+		if cur.kind == metaFileAbsent {
+			verifiedAbsentManifests[clean] = true
+			return true
+		}
+		if cur.sum != pre.sum || !recordDigest(clean, cur.sum) {
+			return false
+		}
+		verifiedManifests[clean] = true
+		return true
+	}
+
+	// Verify root manifests (`go.mod`, `go.sum`, `vendor/modules.txt`, and workspace manifests)
+	// BOTH before and after `verifyResult`'s `VerifyPatternClosure` (`go list`) queries so any
+	// temporary manifest edit in any window declines caching while legitimately absent optional
+	// manifests (such as `go.sum` or `vendor/modules.txt` in dependency-free modules) cache cleanly.
+	var rootGoModBytes []byte
+	if preGraph.rootGoModPath != "" {
+		cleanRootGM := filepath.Clean(preGraph.rootGoModPath)
+		raw, ok := verifyManifest(cleanRootGM, "", "", false, false)
+		if !ok {
+			return nil, false
+		}
+		verifiedManifests[cleanRootGM] = true
+		rootGoModBytes = raw
+	}
+	if !verifyOptionalManifest(preGraph.rootGoSumPath) ||
+		!verifyOptionalManifest(preGraph.vendorModulesTxtPath) ||
+		!verifyOptionalManifest(preGraph.goWorkPath) ||
+		!verifyOptionalManifest(preGraph.goWorkSumPath) {
+		return nil, false
+	}
 
 	verifyResult := func(res *load.Result, checkParsedHashes bool, patterns []string, checkPatternDirs bool) bool {
 		if res == nil {
@@ -2660,34 +2777,6 @@ func collectVerifiedLocalFiles(
 		}
 	}
 
-	// Always verify the root `go.mod` manifest (even when explicit patterns only loaded a replaced
-	// module) so concurrent `go.mod` module-rename or manifest ABA edits cannot persist stale graphs.
-	var rootGoModBytes []byte
-	if preGraph.rootGoModPath != "" {
-		cleanRootGM := filepath.Clean(preGraph.rootGoModPath)
-		raw, ok := verifyManifest(cleanRootGM, "", "", false, false)
-		if !ok {
-			return nil, false
-		}
-		verifiedManifests[cleanRootGM] = true
-		rootGoModBytes = raw
-	}
-
-	// Verify `vendor/modules.txt` when automatic or explicit vendor mode is active.
-	if preGraph.vendorMode && preGraph.vendorModulesTxtPath != "" {
-		raw, ok := readRegularFileBytes(preGraph.vendorModulesTxtPath)
-		if !ok {
-			return nil, false
-		}
-		sum := sha256.Sum256(raw)
-		if preSum, hadPre := preGraph.preLoadManifestHashes[preGraph.vendorModulesTxtPath]; hadPre && preSum != sum {
-			return nil, false
-		}
-		if !recordDigest(preGraph.vendorModulesTxtPath, sum) {
-			return nil, false
-		}
-	}
-
 	// Re-verify non-main module resolution against the verified on-disk `go.mod` and the
 	// post-load `VerifyPatternClosure` results so a temporary `replace` or `require` edit during
 	// `packages.Load` cannot persist a graph loaded from a different replacement or version.
@@ -2731,11 +2820,17 @@ func collectVerifiedLocalFiles(
 			}
 		}
 	}
-	// Bracket all post-load `VerifyPatternClosure` queries against `verifiedManifests` to confirm
-	// no manifest changed during closure verification.
+	// Bracket all post-load `VerifyPatternClosure` queries against `verifiedManifests` and
+	// `verifiedAbsentManifests` to confirm no manifest appeared, vanished, or changed during
+	// closure verification.
 	for cleanGM := range verifiedManifests {
 		raw, ok := readRegularFileBytes(cleanGM)
 		if !ok || !recordDigest(cleanGM, sha256.Sum256(raw)) {
+			return nil, false
+		}
+	}
+	for cleanAbsent := range verifiedAbsentManifests {
+		if inspectOptionalManifest(cleanAbsent).kind != metaFileAbsent {
 			return nil, false
 		}
 	}

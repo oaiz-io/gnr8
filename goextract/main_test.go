@@ -2443,3 +2443,113 @@ func TestR34IgnoreNormalizationVendorDirAndIntermediateWildcard(t *testing.T) {
 		t.Fatalf("./.../api must cover only v1/api, not api; got %v", gotMid)
 	}
 }
+
+func TestR35QuotedIgnoreAndManifestVerification(t *testing.T) {
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	for _, d := range []string{
+		filepath.Join(app, "ignore"),
+		filepath.Join(app, "sub"),
+		filepath.Join(app, "vendor"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 1. Quoted `ignore "("` followed by `ignore sub` must NOT open an ignore block or ignore
+	//    the directory named `ignore/`; quoted `")"` inside an ignore block must NOT close it.
+	goModContent := "module example.org/app\n\ngo 1.25\n\nignore \"(\"\nignore sub\nignore (\n\t\")\"\n)\n"
+	if err := os.WriteFile(filepath.Join(app, "go.mod"), []byte(goModContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "a.go"), []byte("package app\n\ntype Root struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "ignore", "i.go"), []byte("package ignore\n\ntype Keep struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "sub", "s.go"), []byte("package sub\n\ntype Ignored struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "vendor", "v.go"), []byte("package vendor\n\ntype Vend struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	preGraph := collectPreLoadModuleGraph(app, packageScopes{gowork: "off", hasGoWork: true})
+	hasDir := func(dirs []string, want string) bool {
+		cleanWant := filepath.Clean(want)
+		for _, d := range dirs {
+			if filepath.Clean(d) == cleanWant {
+				return true
+			}
+		}
+		return false
+	}
+	gotDirs := collectPatternDirs(app, []string{"./..."}, preGraph)
+	if !hasDir(gotDirs, filepath.Join(app, "ignore")) {
+		t.Fatalf(`quoted ignore "(" must NOT cause directory ignore/ to be ignored; got %v`, gotDirs)
+	}
+	if hasDir(gotDirs, filepath.Join(app, "sub")) {
+		t.Fatalf("ignore sub after quoted ignore \"(\" must ignore sub/; got %v", gotDirs)
+	}
+
+	// 2. Dependency-free automatic vendor mode with legitimately absent `vendor/modules.txt`
+	//    MUST succeed in `collectVerifiedLocalFiles` (allowing cache writes!).
+	scopes := packageScopes{
+		includeLoadedModules: true,
+		goroot:               goroot,
+		hasGoRoot:            true,
+		gowork:               "off",
+		hasGoWork:            true,
+	}
+	effEnv := buildEffectiveGoEnv(scopes)
+	buildCtx, err := load.QueryBuildContext(app, effEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := load.LoadWithEnv(app, effEnv, true, "./...")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rawHashes, _ := mergeParsedFileHashes(res)
+	if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preGraph, res, res, []*load.Result{res}); !ok {
+		t.Fatal("dependency-free module with vendor/v.go and legitimately absent vendor/modules.txt must verify cleanly")
+	}
+
+	// 3. Changing `go.sum` or `vendor/modules.txt` under explicit `-mod=vendor` between pre-load
+	//    and post-load MUST fail `collectVerifiedLocalFiles`.
+	if err := os.WriteFile(filepath.Join(app, "go.sum"), []byte("example.org/x v1.0.0 h1:abc=\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	preWithSum := collectPreLoadModuleGraph(app, scopes)
+	if err := os.Remove(filepath.Join(app, "go.sum")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preWithSum, res, res, []*load.Result{res}); ok {
+		t.Fatal("go.sum removed after pre-load must fail collectVerifiedLocalFiles")
+	}
+
+	modTxt := filepath.Join(app, "vendor", "modules.txt")
+	if err := os.WriteFile(modTxt, []byte("## explicit; go 1.25\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	explicitVendorScopes := scopes
+	explicitVendorScopes.goflags = "-mod=vendor"
+	explicitVendorScopes.hasGoFlags = true
+	preExplicitVendor := collectPreLoadModuleGraph(app, explicitVendorScopes)
+	if preExplicitVendor.vendorModulesTxtPath != filepath.Clean(modTxt) {
+		t.Fatalf("explicit -mod=vendor must populate vendorModulesTxtPath, got %q", preExplicitVendor.vendorModulesTxtPath)
+	}
+	if err := os.WriteFile(modTxt, []byte("## explicit; go 1.25\n# changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, explicitVendorScopes, preExplicitVendor, res, res, []*load.Result{res}); ok {
+		t.Fatal("vendor/modules.txt modified under explicit -mod=vendor must fail collectVerifiedLocalFiles")
+	}
+}

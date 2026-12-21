@@ -811,7 +811,30 @@ fn go_gin_cache_scope(project_root: &Path, input: &Path) -> Option<PathBuf> {
 
 /// Tokenize one `go.mod` line (stripping `//` comments outside quotes) supporting Go double-quoted
 /// (`"..."`) and raw backtick-quoted (`` `...` ``) strings. Returns `None` on malformed quoting.
-fn tokenize_go_mod_line(line: &str) -> Option<Vec<String>> {
+struct GoModToken {
+    text: String,
+    quoted: bool,
+}
+
+impl GoModToken {
+    fn is_lparen(&self) -> bool {
+        !self.quoted && self.text == "("
+    }
+
+    fn is_rparen(&self) -> bool {
+        !self.quoted && self.text == ")"
+    }
+
+    fn is_arrow(&self) -> bool {
+        !self.quoted && self.text == "=>"
+    }
+
+    fn is_keyword(&self, kw: &str) -> bool {
+        !self.quoted && self.text == kw
+    }
+}
+
+fn tokenize_go_mod_line(line: &str) -> Option<Vec<GoModToken>> {
     let bytes = line.as_bytes();
     let mut pos = 0;
     let mut tokens = Vec::new();
@@ -826,13 +849,19 @@ fn tokenize_go_mod_line(line: &str) -> Option<Vec<String>> {
             break;
         }
         if bytes[pos] == b'(' || bytes[pos] == b')' {
-            tokens.push((bytes[pos] as char).to_string());
+            tokens.push(GoModToken {
+                text: (bytes[pos] as char).to_string(),
+                quoted: false,
+            });
             pos += 1;
             continue;
         }
         if bytes[pos] == b'"' {
             let out = read_go_import_path(line, &mut pos)?;
-            tokens.push(out.into_owned());
+            tokens.push(GoModToken {
+                text: out.into_owned(),
+                quoted: true,
+            });
             continue;
         }
         if bytes[pos] == b'`' {
@@ -844,7 +873,10 @@ fn tokenize_go_mod_line(line: &str) -> Option<Vec<String>> {
             if pos >= bytes.len() {
                 return None;
             }
-            tokens.push(line[start..pos].to_string());
+            tokens.push(GoModToken {
+                text: line[start..pos].to_string(),
+                quoted: true,
+            });
             pos += 1;
             continue;
         }
@@ -860,7 +892,10 @@ fn tokenize_go_mod_line(line: &str) -> Option<Vec<String>> {
             }
             pos += 1;
         }
-        tokens.push(line[start..pos].to_string());
+        tokens.push(GoModToken {
+            text: line[start..pos].to_string(),
+            quoted: false,
+        });
     }
     Some(tokens)
 }
@@ -871,11 +906,11 @@ enum ParsedReplaceSpec {
     Malformed,
 }
 
-fn parse_replace_spec(tokens: &[String], scope: &Path) -> ParsedReplaceSpec {
-    if tokens.iter().any(|tok| tok == "(" || tok == ")") {
+fn parse_replace_spec(tokens: &[GoModToken], scope: &Path) -> ParsedReplaceSpec {
+    if tokens.iter().any(|tok| tok.is_lparen() || tok.is_rparen()) {
         return ParsedReplaceSpec::Malformed;
     }
-    let Some(arrow) = tokens.iter().position(|tok| tok == "=>") else {
+    let Some(arrow) = tokens.iter().position(GoModToken::is_arrow) else {
         return ParsedReplaceSpec::Malformed;
     };
     let Some(lhs) = tokens.get(..arrow) else {
@@ -887,8 +922,8 @@ fn parse_replace_spec(tokens: &[String], scope: &Path) -> ParsedReplaceSpec {
     if lhs.is_empty() || lhs.len() > 2 || rhs.is_empty() || rhs.len() > 2 {
         return ParsedReplaceSpec::Malformed;
     }
-    let module_path = lhs[0].clone();
-    let target = &rhs[0];
+    let module_path = lhs[0].text.clone();
+    let target = &rhs[0].text;
     if !is_local_module_path(target) {
         return ParsedReplaceSpec::Remote;
     }
@@ -1004,7 +1039,7 @@ fn parse_local_replacements_in_file(
             continue;
         }
         if in_replace_block {
-            if tokens[0] == ")" {
+            if tokens[0].is_rparen() {
                 if tokens.len() != 1 {
                     return None;
                 }
@@ -1018,14 +1053,14 @@ fn parse_local_replacements_in_file(
             }
             continue;
         }
-        if tokens[0] == "replace" {
-            if tokens.len() == 2 && tokens[1] == "(" {
+        if tokens[0].is_keyword("replace") {
+            if tokens.len() == 2 && tokens[1].is_lparen() {
                 in_replace_block = true;
                 continue;
             }
             if tokens.len() >= 3
-                && tokens[1] == "("
-                && tokens.last().map(String::as_str) == Some(")")
+                && tokens[1].is_lparen()
+                && tokens.last().is_some_and(GoModToken::is_rparen)
             {
                 let inner = &tokens[2..tokens.len() - 1];
                 if !inner.is_empty() {
@@ -1067,15 +1102,18 @@ pub(crate) fn parse_go_mod_remote_requires(go_mod_path: &Path) -> Option<Vec<(St
     let mut out = Vec::new();
     let mut in_require = false;
     let mut in_replace = false;
-    let record_replace_remote = |toks: &[String], out: &mut Vec<(String, String)>| {
-        if let Some(arrow) = toks.iter().position(|t| t == "=>") {
+    let record_replace_remote = |toks: &[GoModToken], out: &mut Vec<(String, String)>| {
+        if let Some(arrow) = toks.iter().position(GoModToken::is_arrow) {
             let rhs = &toks[arrow + 1..];
-            if rhs.len() == 2 && !is_local_module_path(&rhs[0]) {
-                out.push((rhs[0].clone(), rhs[1].clone()));
+            if rhs.len() == 2 && !is_local_module_path(&rhs[0].text) {
+                out.push((rhs[0].text.clone(), rhs[1].text.clone()));
                 if let Some(lhs_mod) = toks.first() {
                     // Map the original module path to the replaced versioned target too so import
                     // lookups by the original module path resolve into GOMODCACHE.
-                    out.push((lhs_mod.clone(), format!("{}@{}", rhs[0], rhs[1])));
+                    out.push((
+                        lhs_mod.text.clone(),
+                        format!("{}@{}", rhs[0].text, rhs[1].text),
+                    ));
                 }
             }
         }
@@ -1086,38 +1124,38 @@ pub(crate) fn parse_go_mod_remote_requires(go_mod_path: &Path) -> Option<Vec<(St
             continue;
         }
         if in_require {
-            if tokens[0] == ")" {
+            if tokens[0].is_rparen() {
                 in_require = false;
             } else if tokens.len() >= 2 {
-                out.push((tokens[0].clone(), tokens[1].clone()));
+                out.push((tokens[0].text.clone(), tokens[1].text.clone()));
             }
             continue;
         }
         if in_replace {
-            if tokens[0] == ")" {
+            if tokens[0].is_rparen() {
                 in_replace = false;
             } else {
                 record_replace_remote(&tokens, &mut out);
             }
             continue;
         }
-        if tokens[0] == "require" {
-            if tokens.len() == 2 && tokens[1] == "(" {
+        if tokens[0].is_keyword("require") {
+            if tokens.len() == 2 && tokens[1].is_lparen() {
                 in_require = true;
             } else if tokens.len() >= 5
-                && tokens[1] == "("
-                && tokens.last().map(String::as_str) == Some(")")
+                && tokens[1].is_lparen()
+                && tokens.last().is_some_and(GoModToken::is_rparen)
             {
-                out.push((tokens[2].clone(), tokens[3].clone()));
-            } else if tokens.len() >= 3 && tokens[1] != "(" {
-                out.push((tokens[1].clone(), tokens[2].clone()));
+                out.push((tokens[2].text.clone(), tokens[3].text.clone()));
+            } else if tokens.len() >= 3 && !tokens[1].is_lparen() {
+                out.push((tokens[1].text.clone(), tokens[2].text.clone()));
             }
-        } else if tokens[0] == "replace" {
-            if tokens.len() == 2 && tokens[1] == "(" {
+        } else if tokens[0].is_keyword("replace") {
+            if tokens.len() == 2 && tokens[1].is_lparen() {
                 in_replace = true;
             } else if tokens.len() >= 3
-                && tokens[1] == "("
-                && tokens.last().map(String::as_str) == Some(")")
+                && tokens[1].is_lparen()
+                && tokens.last().is_some_and(GoModToken::is_rparen)
             {
                 record_replace_remote(&tokens[2..tokens.len() - 1], &mut out);
             } else {
@@ -1147,38 +1185,38 @@ pub(crate) fn parse_go_mod_module_path(go_mod_path: &Path) -> Option<String> {
             continue;
         }
         if in_module_block {
-            if tokens[0] == ")" {
+            if tokens[0].is_rparen() {
                 if tokens.len() != 1 {
                     return None;
                 }
                 in_module_block = false;
                 continue;
             }
-            if tokens.len() != 1 || tokens[0] == "(" || found.is_some() {
+            if tokens.len() != 1 || tokens[0].is_lparen() || found.is_some() {
                 return None;
             }
-            found = Some(tokens[0].clone());
+            found = Some(tokens[0].text.clone());
             continue;
         }
-        if tokens[0] == "module" {
+        if tokens[0].is_keyword("module") {
             if found.is_some() {
                 return None;
             }
-            if tokens.len() == 2 && tokens[1] == "(" {
+            if tokens.len() == 2 && tokens[1].is_lparen() {
                 in_module_block = true;
                 continue;
             }
-            if tokens.len() == 2 && tokens[1] != ")" {
-                found = Some(tokens[1].clone());
+            if tokens.len() == 2 && !tokens[1].is_rparen() {
+                found = Some(tokens[1].text.clone());
                 continue;
             }
             if tokens.len() == 4
-                && tokens[1] == "("
-                && tokens[3] == ")"
-                && tokens[2] != "("
-                && tokens[2] != ")"
+                && tokens[1].is_lparen()
+                && tokens[3].is_rparen()
+                && !tokens[2].is_lparen()
+                && !tokens[2].is_rparen()
             {
-                found = Some(tokens[2].clone());
+                found = Some(tokens[2].text.clone());
                 continue;
             }
             return None;
@@ -3169,25 +3207,25 @@ impl GoModIgnorePatterns {
                 continue;
             }
             if in_ignore {
-                if tokens[0] == ")" {
+                if tokens[0].is_rparen() {
                     in_ignore = false;
                 } else {
-                    push_pat(&tokens[0]);
+                    push_pat(&tokens[0].text);
                 }
                 continue;
             }
-            if tokens[0] == "ignore" {
-                if tokens.len() == 2 && tokens[1] == "(" {
+            if tokens[0].is_keyword("ignore") {
+                if tokens.len() == 2 && tokens[1].is_lparen() {
                     in_ignore = true;
                 } else if tokens.len() >= 4
-                    && tokens[1] == "("
-                    && tokens.last().is_some_and(|t| t == ")")
+                    && tokens[1].is_lparen()
+                    && tokens.last().is_some_and(GoModToken::is_rparen)
                 {
                     for tok in &tokens[2..tokens.len() - 1] {
-                        push_pat(tok);
+                        push_pat(&tok.text);
                     }
-                } else if tokens.len() >= 2 && tokens[1] != "(" && tokens[1] != ")" {
-                    push_pat(&tokens[1]);
+                } else if tokens.len() >= 2 && !tokens[1].is_lparen() && !tokens[1].is_rparen() {
+                    push_pat(&tokens[1].text);
                 }
             }
         }
@@ -3732,197 +3770,196 @@ fn verify_go_gin_cache_bracket(
             return None;
         }
     }
-    if !loaded_parsed_local_files.is_empty() {
-        let mut verified_sha256 = after.main_full_go_file_sha256.clone();
-        verified_sha256.extend(summary.full_go_file_sha256);
-        let mut reported_paths: std::collections::HashSet<PathBuf> =
-            std::collections::HashSet::with_capacity(loaded_parsed_local_files.len() * 2);
-        for entry in loaded_parsed_local_files {
-            let norm = normalize_lexical_go_path(Path::new(&entry.path));
-            let parent_canon = canonicalize_parent_keep_leaf(&norm);
-            let matched = verified_sha256
-                .get(&norm)
-                .or_else(|| parent_canon.as_ref().and_then(|c| verified_sha256.get(c)))
-                .is_some_and(|actual| actual == &entry.sha256);
-            if !matched {
-                return None;
-            }
-            reported_paths.insert(norm);
-            if let Some(c) = parent_canon {
-                reported_paths.insert(c);
+    let mut verified_sha256 = after.main_full_go_file_sha256.clone();
+    verified_sha256.extend(summary.full_go_file_sha256);
+    let mut reported_paths: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::with_capacity(loaded_parsed_local_files.len() * 2);
+    for entry in loaded_parsed_local_files {
+        let norm = normalize_lexical_go_path(Path::new(&entry.path));
+        let parent_canon = canonicalize_parent_keep_leaf(&norm);
+        let matched = verified_sha256
+            .get(&norm)
+            .or_else(|| parent_canon.as_ref().and_then(|c| verified_sha256.get(c)))
+            .is_some_and(|actual| actual == &entry.sha256);
+        if !matched {
+            return None;
+        }
+        reported_paths.insert(norm);
+        if let Some(c) = parent_canon {
+            reported_paths.insert(c);
+        }
+    }
+    let path_reported = |p: &Path| {
+        let norm = normalize_lexical_go_path(p);
+        reported_paths.contains(&norm)
+            || canonicalize_parent_keep_leaf(&norm).is_some_and(|c| reported_paths.contains(&c))
+    };
+    // Unconditionally require `go.mod`, `go.sum`, and `vendor/modules.txt` (when present on disk)
+    // to have been verified and reported by `goextract`, and unconditionally validate pattern
+    // coverage even when `loaded_package_dirs` is empty (e.g. a remote package loaded while the
+    // sole local `.go` file temporarily disappeared).
+    for manifest in [
+        after.scope.join("go.mod"),
+        after.scope.join("go.sum"),
+        after.scope.join("vendor").join("modules.txt"),
+    ] {
+        if manifest.is_file() && !path_reported(&manifest) {
+            return None;
+        }
+    }
+    // Reject any loaded package directory that resides inside an undeclared nested `go.mod`
+    // submodule beneath `after.scope`, and require every actually-loaded local replacement's
+    // `go.mod` to be verified in `reported_paths`.
+    let norm_scope = normalize_lexical_go_path(&after.scope);
+    let canon_scope = std::fs::canonicalize(&norm_scope)
+        .ok()
+        .map(|c| normalize_lexical_go_path(&c));
+    let mut declared_rep_roots: std::collections::HashSet<PathBuf> =
+        std::collections::HashSet::new();
+    declared_rep_roots.insert(norm_scope.clone());
+    if let Some(cs) = canon_scope.as_ref() {
+        declared_rep_roots.insert(cs.clone());
+    }
+    for rep in &after.all_local_replacements {
+        let nr = normalize_lexical_go_path(&rep.dir);
+        if let Ok(cr) = std::fs::canonicalize(&nr) {
+            declared_rep_roots.insert(normalize_lexical_go_path(&cr));
+        }
+        declared_rep_roots.insert(nr);
+    }
+    for pkg_dir in loaded_package_dirs {
+        let norm = normalize_lexical_go_path(Path::new(pkg_dir));
+        let canon = std::fs::canonicalize(&norm)
+            .ok()
+            .map(|c| normalize_lexical_go_path(&c));
+        let under_main = norm.starts_with(&norm_scope)
+            || canon
+                .as_ref()
+                .zip(canon_scope.as_ref())
+                .is_some_and(|(c, cs)| c.starts_with(cs));
+        if under_main {
+            let base = if norm.starts_with(&norm_scope) {
+                &norm_scope
+            } else {
+                canon_scope.as_deref().unwrap_or(&norm_scope)
+            };
+            let mut cur = if norm.starts_with(base) {
+                norm.clone()
+            } else {
+                canon.clone().unwrap_or_else(|| norm.clone())
+            };
+            while cur != *base && cur.starts_with(base) {
+                if cur.join("go.mod").is_file() && !declared_rep_roots.contains(&cur) {
+                    return None;
+                }
+                if !cur.pop() {
+                    break;
+                }
             }
         }
-        let path_reported = |p: &Path| {
-            let norm = normalize_lexical_go_path(p);
-            reported_paths.contains(&norm)
-                || canonicalize_parent_keep_leaf(&norm).is_some_and(|c| reported_paths.contains(&c))
-        };
-        if !loaded_package_dirs.is_empty() {
-            // Require `go.mod` itself to have been verified and reported by `goextract` so
-            // manifest ABA edits cannot slip past parsed-file matching.
-            let root_go_mod = after.scope.join("go.mod");
-            if root_go_mod.is_file() && !path_reported(&root_go_mod) {
-                return None;
-            }
-            // Reject any loaded package directory that resides inside an undeclared nested
-            // `go.mod` submodule beneath `after.scope` (preventing a temporary in-scope `replace`
-            // switch during `packages.Load` from sneaking past file SHA-256 matching), and require
-            // every actually-loaded local replacement's `go.mod` to be verified in `reported_paths`.
-            let norm_scope = normalize_lexical_go_path(&after.scope);
-            let canon_scope = std::fs::canonicalize(&norm_scope)
+        for rep in &after.all_local_replacements {
+            let rep_norm = normalize_lexical_go_path(&rep.dir);
+            let rep_canon = std::fs::canonicalize(&rep_norm)
                 .ok()
                 .map(|c| normalize_lexical_go_path(&c));
-            let mut declared_rep_roots: std::collections::HashSet<PathBuf> =
-                std::collections::HashSet::new();
-            declared_rep_roots.insert(norm_scope.clone());
-            if let Some(cs) = canon_scope.as_ref() {
-                declared_rep_roots.insert(cs.clone());
-            }
-            for rep in &after.all_local_replacements {
-                let nr = normalize_lexical_go_path(&rep.dir);
-                if let Ok(cr) = std::fs::canonicalize(&nr) {
-                    declared_rep_roots.insert(normalize_lexical_go_path(&cr));
+            let in_rep = norm.starts_with(&rep_norm)
+                || canon
+                    .as_ref()
+                    .zip(rep_canon.as_ref())
+                    .is_some_and(|(c, rc)| c.starts_with(rc));
+            if in_rep {
+                let rep_mod = rep.dir.join("go.mod");
+                if rep_mod.is_file() && !path_reported(&rep_mod) {
+                    return None;
                 }
-                declared_rep_roots.insert(nr);
-            }
-            for pkg_dir in loaded_package_dirs {
-                let norm = normalize_lexical_go_path(Path::new(pkg_dir));
-                let canon = std::fs::canonicalize(&norm)
-                    .ok()
-                    .map(|c| normalize_lexical_go_path(&c));
-                let under_main = norm.starts_with(&norm_scope)
-                    || canon
-                        .as_ref()
-                        .zip(canon_scope.as_ref())
-                        .is_some_and(|(c, cs)| c.starts_with(cs));
-                if under_main {
-                    let base = if norm.starts_with(&norm_scope) {
-                        &norm_scope
-                    } else {
-                        canon_scope.as_deref().unwrap_or(&norm_scope)
-                    };
-                    let mut cur = if norm.starts_with(base) {
-                        norm.clone()
-                    } else {
-                        canon.clone().unwrap_or_else(|| norm.clone())
-                    };
-                    while cur != *base && cur.starts_with(base) {
-                        if cur.join("go.mod").is_file() && !declared_rep_roots.contains(&cur) {
-                            return None;
-                        }
-                        if !cur.pop() {
-                            break;
-                        }
+                // Also reject any loaded package directory inside an undeclared nested
+                // `go.mod` submodule beneath this local replacement root.
+                let rep_base = if norm.starts_with(&rep_norm) {
+                    &rep_norm
+                } else {
+                    rep_canon.as_deref().unwrap_or(&rep_norm)
+                };
+                let mut cur = if norm.starts_with(rep_base) {
+                    norm.clone()
+                } else {
+                    canon.clone().unwrap_or_else(|| norm.clone())
+                };
+                while cur != *rep_base && cur.starts_with(rep_base) {
+                    if cur.join("go.mod").is_file() && !declared_rep_roots.contains(&cur) {
+                        return None;
                     }
-                }
-                for rep in &after.all_local_replacements {
-                    let rep_norm = normalize_lexical_go_path(&rep.dir);
-                    let rep_canon = std::fs::canonicalize(&rep_norm)
-                        .ok()
-                        .map(|c| normalize_lexical_go_path(&c));
-                    let in_rep = norm.starts_with(&rep_norm)
-                        || canon
-                            .as_ref()
-                            .zip(rep_canon.as_ref())
-                            .is_some_and(|(c, rc)| c.starts_with(rc));
-                    if in_rep {
-                        let rep_mod = rep.dir.join("go.mod");
-                        if rep_mod.is_file() && !path_reported(&rep_mod) {
-                            return None;
-                        }
-                        // Also reject any loaded package directory inside an undeclared nested
-                        // `go.mod` submodule beneath this local replacement root.
-                        let rep_base = if norm.starts_with(&rep_norm) {
-                            &rep_norm
-                        } else {
-                            rep_canon.as_deref().unwrap_or(&rep_norm)
-                        };
-                        let mut cur = if norm.starts_with(rep_base) {
-                            norm.clone()
-                        } else {
-                            canon.clone().unwrap_or_else(|| norm.clone())
-                        };
-                        while cur != *rep_base && cur.starts_with(rep_base) {
-                            if cur.join("go.mod").is_file() && !declared_rep_roots.contains(&cur) {
-                                return None;
-                            }
-                            if !cur.pop() {
-                                break;
-                            }
-                        }
+                    if !cur.pop() {
+                        break;
                     }
                 }
             }
-            // Validate per-scope root membership separately for route and schema patterns so a
-            // transitively imported package (such as an overlapping replacement shadowed during
-            // extraction and unshadowed before commit) cannot conceal a missing route/schema root.
-            let route_covered_dirs =
-                collect_go_pattern_covered_dirs(resolved_input, &after, route_package_patterns);
-            let schema_covered_dirs =
-                collect_go_pattern_covered_dirs(resolved_input, &after, schema_package_patterns);
-            let build_dir_set = |dirs: &[String]| {
-                let mut set = std::collections::HashSet::with_capacity(dirs.len() * 2);
-                for d in dirs {
-                    let norm = normalize_lexical_go_path(Path::new(d));
-                    if let Ok(canon) = std::fs::canonicalize(&norm) {
-                        set.insert(normalize_lexical_go_path(&canon));
-                    }
-                    set.insert(norm);
-                }
-                set
-            };
-            let route_root_set = build_dir_set(loaded_route_root_dirs);
-            let schema_root_set = build_dir_set(loaded_schema_root_dirs);
-            let dir_in_set = |dir: &str, set: &std::collections::HashSet<PathBuf>| {
-                let norm = normalize_lexical_go_path(Path::new(dir));
-                set.contains(&norm)
-                    || std::fs::canonicalize(&norm)
-                        .is_ok_and(|c| set.contains(&normalize_lexical_go_path(&c)))
-            };
-            for pkg_dir in loaded_package_dirs {
-                if dir_in_set(pkg_dir, &route_covered_dirs) && !dir_in_set(pkg_dir, &route_root_set)
-                {
-                    return None;
-                }
-                if dir_in_set(pkg_dir, &schema_covered_dirs)
-                    && !dir_in_set(pkg_dir, &schema_root_set)
-                {
-                    return None;
-                }
+        }
+    }
+    // Validate per-scope root membership separately for route and schema patterns so a
+    // transitively imported package (such as an overlapping replacement shadowed during
+    // extraction and unshadowed before commit) cannot conceal a missing route/schema root.
+    let route_covered_dirs =
+        collect_go_pattern_covered_dirs(resolved_input, &after, route_package_patterns);
+    let schema_covered_dirs =
+        collect_go_pattern_covered_dirs(resolved_input, &after, schema_package_patterns);
+    let build_dir_set = |dirs: &[String]| {
+        let mut set = std::collections::HashSet::with_capacity(dirs.len() * 2);
+        for d in dirs {
+            let norm = normalize_lexical_go_path(Path::new(d));
+            if let Ok(canon) = std::fs::canonicalize(&norm) {
+                set.insert(normalize_lexical_go_path(&canon));
             }
-            for root_dir in loaded_route_root_dirs {
-                if !dir_in_set(root_dir, &route_covered_dirs) {
-                    return None;
-                }
-            }
-            for root_dir in loaded_schema_root_dirs {
-                if !dir_in_set(root_dir, &schema_covered_dirs) {
-                    return None;
-                }
-            }
+            set.insert(norm);
+        }
+        set
+    };
+    let route_root_set = build_dir_set(loaded_route_root_dirs);
+    let schema_root_set = build_dir_set(loaded_schema_root_dirs);
+    let dir_in_set = |dir: &str, set: &std::collections::HashSet<PathBuf>| {
+        let norm = normalize_lexical_go_path(Path::new(dir));
+        set.contains(&norm)
+            || std::fs::canonicalize(&norm)
+                .is_ok_and(|c| set.contains(&normalize_lexical_go_path(&c)))
+    };
+    for pkg_dir in loaded_package_dirs {
+        if dir_in_set(pkg_dir, &route_covered_dirs) && !dir_in_set(pkg_dir, &route_root_set) {
+            return None;
+        }
+        if dir_in_set(pkg_dir, &schema_covered_dirs) && !dir_in_set(pkg_dir, &schema_root_set) {
+            return None;
+        }
+    }
+    for root_dir in loaded_route_root_dirs {
+        if !dir_in_set(root_dir, &route_covered_dirs) {
+            return None;
+        }
+    }
+    for root_dir in loaded_schema_root_dirs {
+        if !dir_in_set(root_dir, &schema_covered_dirs) {
+            return None;
+        }
+    }
 
-            // Cover BOTH loaded package directories AND every directory matched by the configured
-            // route/schema patterns so temporary deletion of an independent package's sole `.go`
-            // file, a conflicting `*_test.go` file, or a symlinked filename cannot persist a stale
-            // graph.
-            let mut covered_dirs = route_covered_dirs;
-            covered_dirs.extend(schema_covered_dirs);
-            for pkg_dir in loaded_package_dirs {
-                let norm = normalize_lexical_go_path(Path::new(pkg_dir));
-                if let Ok(canon) = std::fs::canonicalize(&norm) {
-                    covered_dirs.insert(normalize_lexical_go_path(&canon));
-                }
-                covered_dirs.insert(norm);
-            }
-            for (parent_dir, file_path) in after
-                .main_local_go_files
-                .into_iter()
-                .chain(summary.local_go_files)
-            {
-                if covered_dirs.contains(&parent_dir) && !path_reported(&file_path) {
-                    return None;
-                }
-            }
+    // Cover BOTH loaded package directories AND every directory matched by the configured
+    // route/schema patterns so temporary deletion of an independent package's sole `.go`
+    // file, a conflicting `*_test.go` file, or a symlinked filename cannot persist a stale
+    // graph (even when zero local packages were loaded).
+    let mut covered_dirs = route_covered_dirs;
+    covered_dirs.extend(schema_covered_dirs);
+    for pkg_dir in loaded_package_dirs {
+        let norm = normalize_lexical_go_path(Path::new(pkg_dir));
+        if let Ok(canon) = std::fs::canonicalize(&norm) {
+            covered_dirs.insert(normalize_lexical_go_path(&canon));
+        }
+        covered_dirs.insert(norm);
+    }
+    for (parent_dir, file_path) in after
+        .main_local_go_files
+        .into_iter()
+        .chain(summary.local_go_files)
+    {
+        if covered_dirs.contains(&parent_dir) && !path_reported(&file_path) {
+            return None;
         }
     }
     if !summary.used_replacements.is_empty() {
@@ -14378,6 +14415,25 @@ func (s Server) create(c *gin.Context) {
             "example.com/core".to_string(),
             "example.com/used".to_string(),
         ];
+        let sha = |p: &std::path::Path| {
+            let bytes = std::fs::read(p).expect("read");
+            crate::analyze::helper::ParsedLocalFileDigest {
+                path: p.to_string_lossy().into_owned(),
+                sha256: super::sha256_hex(&bytes),
+            }
+        };
+        let reported = vec![
+            sha(&core.join("go.mod")),
+            sha(&core.join("pkg/app.go")),
+            sha(&core.join("pkg/app_test.go")),
+            sha(&used.join("go.mod")),
+            sha(&used.join("used.go")),
+        ];
+        let loaded_dirs = vec![
+            core.join("pkg").to_string_lossy().into_owned(),
+            used.to_string_lossy().into_owned(),
+        ];
+        let root_dirs = vec![core.join("pkg").to_string_lossy().into_owned()];
 
         // Unchanged inputs succeed.
         assert!(
@@ -14389,11 +14445,11 @@ func (s Server) create(c *gin.Context) {
                 Some(&pre_reps),
                 "example.com/core",
                 &loaded_modules,
+                &loaded_dirs,
+                &root_dirs,
+                &root_dirs,
                 &[],
-                &[],
-                &[],
-                &[],
-                &[],
+                &reported,
                 &[],
                 false,
                 &[],
@@ -14412,11 +14468,11 @@ func (s Server) create(c *gin.Context) {
                 None,
                 "example.com/core",
                 &loaded_modules,
+                &loaded_dirs,
+                &root_dirs,
+                &root_dirs,
                 &[],
-                &[],
-                &[],
-                &[],
-                &[],
+                &reported,
                 &[],
                 false,
                 &[],
@@ -14441,11 +14497,11 @@ func (s Server) create(c *gin.Context) {
                 Some(&pre_reps),
                 "example.com/core",
                 &loaded_modules,
+                &loaded_dirs,
+                &root_dirs,
+                &root_dirs,
                 &[],
-                &[],
-                &[],
-                &[],
-                &[],
+                &reported,
                 &[],
                 false,
                 &[],
@@ -14473,11 +14529,11 @@ func (s Server) create(c *gin.Context) {
                 Some(&pre_reps2),
                 "example.com/core",
                 &loaded_modules,
+                &loaded_dirs,
+                &root_dirs,
+                &root_dirs,
                 &[],
-                &[],
-                &[],
-                &[],
-                &[],
+                &reported,
                 &[],
                 false,
                 &[],
@@ -17677,6 +17733,19 @@ func (s Server) create(c *gin.Context) {
         let pre_reps =
             snapshot_external_replacement_digests(&before, &root).expect("pre rep digests");
         let loaded_modules = vec!["example.com/core".to_string()];
+        let sha = |p: &std::path::Path| {
+            let bytes = std::fs::read(p).expect("read");
+            crate::analyze::helper::ParsedLocalFileDigest {
+                path: p.to_string_lossy().into_owned(),
+                sha256: super::sha256_hex(&bytes),
+            }
+        };
+        let reported = vec![
+            sha(&core.join("go.mod")),
+            sha(&core.join("pkg/app.go")),
+            sha(&core.join("pkg/app_test.go")),
+        ];
+        let pkg_dir = vec![core.join("pkg").to_string_lossy().into_owned()];
 
         // Creating `./extra` AFTER key derivation must fail the bracket EVEN when `before`
         // already matches the post-creation `main_digest`, isolating `after_pattern_dirs != before_pattern_dirs`.
@@ -17694,11 +17763,11 @@ func (s Server) create(c *gin.Context) {
                 Some(&pre_reps),
                 "example.com/core",
                 &loaded_modules,
+                &pkg_dir,
                 &[],
+                &pkg_dir,
                 &[],
-                &[],
-                &[],
-                &[],
+                &reported,
                 &[],
                 false,
                 &extra_pats,
@@ -17716,11 +17785,11 @@ func (s Server) create(c *gin.Context) {
                 Some(&pre_reps),
                 "example.com/core",
                 &loaded_modules,
+                &pkg_dir,
                 &[],
+                &pkg_dir,
                 &[],
-                &[],
-                &[],
-                &[],
+                &reported,
                 &[],
                 false,
                 &extra_pats,
@@ -17743,6 +17812,19 @@ func (s Server) create(c *gin.Context) {
             super::relative_pattern_dir_presence_digest(&core, &[], &[]).expect("pat dirs");
         let pre_reps = snapshot_external_replacement_digests(&surface, &root).expect("pre reps");
         let loaded_modules = vec!["example.com/core".to_string()];
+        let sha = |p: &std::path::Path| {
+            let bytes = std::fs::read(p).expect("read");
+            crate::analyze::helper::ParsedLocalFileDigest {
+                path: p.to_string_lossy().into_owned(),
+                sha256: super::sha256_hex(&bytes),
+            }
+        };
+        let reported = vec![
+            sha(&core.join("go.mod")),
+            sha(&core.join("pkg/app.go")),
+            sha(&core.join("pkg/app_test.go")),
+        ];
+        let pkg_dir = vec![core.join("pkg").to_string_lossy().into_owned()];
 
         assert!(
             verify_go_gin_cache_bracket(
@@ -17753,11 +17835,11 @@ func (s Server) create(c *gin.Context) {
                 Some(&pre_reps),
                 "example.com/core",
                 &loaded_modules,
-                &[],
-                &[],
-                &[],
+                &pkg_dir,
+                &pkg_dir,
+                &pkg_dir,
                 &["example.com/core".to_string()],
-                &[],
+                &reported,
                 &[],
                 true,
                 &[],
@@ -17775,11 +17857,11 @@ func (s Server) create(c *gin.Context) {
                 Some(&pre_reps),
                 "example.com/core",
                 &loaded_modules,
-                &[],
-                &[],
-                &[],
+                &pkg_dir,
+                &pkg_dir,
+                &pkg_dir,
                 &["example.com/core".to_string()],
-                &[],
+                &reported,
                 &[],
                 false,
                 &[],
@@ -24599,6 +24681,211 @@ func (s Server) create(c *gin.Context) {
             go_gin_cache_entries(&mid_cx).len(),
             1,
             "./.../api with both api and v1/api must write a cache entry instead of declining"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_r35_empty_local_closure_manifests_and_quoted_ignore() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-r35-empty-manifest-quote-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let app = root.join("app");
+        for d in [app.join("ignore"), app.join("sub"), app.join("vendor")] {
+            std::fs::create_dir_all(&d).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canon");
+        let app = root.join("app");
+
+        // 1. Quoted `ignore "("` followed by `ignore sub` must exclude `sub` and keep `ignore/`.
+        std::fs::write(
+            app.join("go.mod"),
+            "module example.org/app\n\ngo 1.25\n\nignore \"(\"\nignore sub\nignore (\n\t\")\"\n)\n",
+        )
+        .expect("go.mod");
+        std::fs::write(
+            app.join("a.go"),
+            "package app\n\ntype Root struct { A string `json:\"a\"` }\n",
+        )
+        .expect("a.go");
+        std::fs::write(
+            app.join("ignore/i.go"),
+            "package ignore\n\ntype KeepIgnoreDir struct { B string `json:\"b\"` }\n",
+        )
+        .expect("ignore/i.go");
+        std::fs::write(app.join("sub/s.go"), "package sub\n\ntype Sub struct{}\n")
+            .expect("sub/s.go");
+        std::fs::write(
+            app.join("vendor/v.go"),
+            "package vendor\n\ntype RootVendor struct { V string `json:\"v\"` }\n",
+        )
+        .expect("vendor/v.go");
+
+        let cx = Cx::new(app.clone());
+        let surface = super::go_gin_scope_surface_with(&app, &cx, true).expect("surface");
+        let norm = |p: std::path::PathBuf| super::normalize_lexical_go_path(&p);
+        let cov = super::collect_go_pattern_covered_dirs(&app, &surface, &["./...".to_string()]);
+        assert!(
+            cov.contains(&norm(app.join("ignore"))),
+            "quoted ignore \"(\" must NOT exclude ignore/"
+        );
+        assert!(
+            !cov.contains(&norm(app.join("sub"))),
+            "ignore sub after quoted ignore \"(\" must exclude sub/"
+        );
+
+        // 2. Dependency-free automatic vendor mode (with `vendor/v.go` and legitimately absent
+        //    `vendor/modules.txt`) MUST cache cleanly end-to-end (R34 bonus perf issue).
+        let store = crate::store::Store::at(root.join("store"));
+        let extracted = GoGin::new()
+            .inputs(["."])
+            .load(&cx, Some(&store))
+            .expect("extract dependency-free vendor fixture");
+        let names: Vec<&str> = extracted.schemas.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            names.contains(&"KeepIgnoreDir") && names.contains(&"RootVendor"),
+            "expected KeepIgnoreDir and RootVendor, got {names:?}"
+        );
+        assert_eq!(
+            go_gin_cache_entries(&cx).len(),
+            1,
+            "dependency-free automatic vendor mode with absent vendor/modules.txt must populate local cache"
+        );
+
+        // 3. Empty `loaded_package_dirs` (e.g. a remote package remained loaded while the sole
+        //    local `.go` file temporarily vanished and returned before commit) MUST decline caching.
+        let pat_rel = vec!["./...".to_string()];
+        let pat_dirs = super::relative_pattern_dir_presence_digest(&app, &pat_rel, &pat_rel)
+            .expect("pat dirs");
+        let pre_reps =
+            super::snapshot_external_replacement_digests(&surface, &cx.project_root).expect("pre");
+        let sha = |p: &std::path::Path| {
+            let bytes = std::fs::read(p).expect("read");
+            crate::analyze::helper::ParsedLocalFileDigest {
+                path: p.to_string_lossy().into_owned(),
+                sha256: super::sha256_hex(&bytes),
+            }
+        };
+        let reported_mod_only = vec![sha(&app.join("go.mod"))];
+        assert!(
+            super::verify_go_gin_cache_bracket(
+                &app,
+                &cx,
+                &surface,
+                &pat_dirs,
+                Some(&pre_reps),
+                "example.org/app",
+                &["example.org/app".to_string(), "example.org/remote".to_string()],
+                &[],
+                &[],
+                &[],
+                &["example.org/remote".to_string()],
+                &reported_mod_only,
+                &[],
+                false,
+                &pat_rel,
+                &pat_rel,
+            )
+            .is_none(),
+            "empty loaded_package_dirs with unverified local .go files on disk must decline caching"
+        );
+
+        // 4. Unreported `go.sum` or `vendor/modules.txt` present on disk MUST decline caching.
+        std::fs::write(app.join("go.sum"), "example.org/remote v1.0.0 h1:abc=\n").expect("go.sum");
+        let surface_sum = super::go_gin_scope_surface_with(&app, &cx, true).expect("surface sum");
+        let all_local_without_sum = vec![
+            sha(&app.join("go.mod")),
+            sha(&app.join("a.go")),
+            sha(&app.join("ignore/i.go")),
+            sha(&app.join("vendor/v.go")),
+        ];
+        let loaded_dirs = vec![
+            app.to_string_lossy().into_owned(),
+            app.join("ignore").to_string_lossy().into_owned(),
+            app.join("vendor").to_string_lossy().into_owned(),
+        ];
+        let loaded_paths = vec![
+            "example.org/app".to_string(),
+            "example.org/app/ignore".to_string(),
+            "example.org/app/vendor".to_string(),
+        ];
+        assert!(
+            super::verify_go_gin_cache_bracket(
+                &app,
+                &cx,
+                &surface_sum,
+                &pat_dirs,
+                Some(&pre_reps),
+                "example.org/app",
+                &["example.org/app".to_string()],
+                &loaded_dirs,
+                &loaded_dirs,
+                &loaded_dirs,
+                &loaded_paths,
+                &all_local_without_sum,
+                &[],
+                false,
+                &pat_rel,
+                &pat_rel,
+            )
+            .is_none(),
+            "present go.sum omitted from loaded_parsed_local_files must decline caching"
+        );
+        let mut with_sum = all_local_without_sum.clone();
+        with_sum.push(sha(&app.join("go.sum")));
+        assert!(
+            super::verify_go_gin_cache_bracket(
+                &app,
+                &cx,
+                &surface_sum,
+                &pat_dirs,
+                Some(&pre_reps),
+                "example.org/app",
+                &["example.org/app".to_string()],
+                &loaded_dirs,
+                &loaded_dirs,
+                &loaded_dirs,
+                &loaded_paths,
+                &with_sum,
+                &[],
+                false,
+                &pat_rel,
+                &pat_rel,
+            )
+            .is_some(),
+            "verified go.sum included in loaded_parsed_local_files must pass bracket"
+        );
+
+        std::fs::write(app.join("vendor/modules.txt"), "## explicit; go 1.25\n")
+            .expect("modules.txt");
+        let surface_vend = super::go_gin_scope_surface_with(&app, &cx, true).expect("surface vend");
+        assert!(
+            super::verify_go_gin_cache_bracket(
+                &app,
+                &cx,
+                &surface_vend,
+                &pat_dirs,
+                Some(&pre_reps),
+                "example.org/app",
+                &["example.org/app".to_string()],
+                &loaded_dirs,
+                &loaded_dirs,
+                &loaded_dirs,
+                &loaded_paths,
+                &with_sum,
+                &[],
+                false,
+                &pat_rel,
+                &pat_rel,
+            )
+            .is_none(),
+            "present vendor/modules.txt omitted from loaded_parsed_local_files must decline caching"
         );
 
         let _ = std::fs::remove_dir_all(&root);
