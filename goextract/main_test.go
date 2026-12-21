@@ -2219,3 +2219,120 @@ func TestR32OverlappingReplaceSubpackageSeparateScopesMissingGoDirectiveAndTestC
 		}
 	}
 }
+
+func TestR33GoModIgnoreDirectivesAndPerScopeRootDirs(t *testing.T) {
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+
+	root := t.TempDir()
+	core := filepath.Join(root, "core")
+	ext := filepath.Join(root, "ext")
+	for _, d := range []string{
+		filepath.Join(core, "sub"),
+		filepath.Join(core, "a", "sub"),
+		filepath.Join(ext, "nested"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 1. Rooted `ignore ./sub` stops empty `core/sub` from shadowing `../ext`, while leaving
+	//    `core/a/sub` unignored; `ignore ./nested` in `ext/go.mod` skips `../ext/nested`.
+	if err := os.WriteFile(
+		filepath.Join(core, "go.mod"),
+		[]byte("module example.org/p\n\ngo 1.25\n\nignore ./sub\n\nrequire example.org/p/sub v0.0.0\n\nreplace example.org/p/sub => ../ext\n"),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(core, "p.go"), []byte("package p\n\nimport _ \"example.org/p/sub\"\n\ntype Core struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(core, "a", "sub", "as.go"), []byte("package sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ext, "go.mod"), []byte("module example.org/p/sub\n\ngo 1.25\n\nignore ./nested\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ext, "x.go"), []byte("package sub\n\ntype Ext struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ext, "nested", "y.go"), []byte("package nested\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	preGraph := collectPreLoadModuleGraph(core, packageScopes{gowork: "off", hasGoWork: true})
+	got := collectPatternDirs(core, []string{"example.org/p/..."}, preGraph)
+	hasDir := func(dirs []string, want string) bool {
+		cleanWant := filepath.Clean(want)
+		for _, d := range dirs {
+			if filepath.Clean(d) == cleanWant {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasDir(got, ext) {
+		t.Fatalf("ignore ./sub must stop empty core/sub from shadowing ../ext; got %v", got)
+	}
+	if !hasDir(got, filepath.Join(core, "a", "sub")) {
+		t.Fatalf("rooted ignore ./sub must NOT ignore core/a/sub; got %v", got)
+	}
+	if hasDir(got, filepath.Join(ext, "nested")) {
+		t.Fatalf("ignore ./nested in ext/go.mod must skip ../ext/nested; got %v", got)
+	}
+
+	// 2. Unrooted block `ignore ( sub )` ignores BOTH `core/sub` AND `core/a/sub`, while still
+	//    leaving `../ext` unshadowed.
+	if err := os.WriteFile(
+		filepath.Join(core, "go.mod"),
+		[]byte("module example.org/p\n\ngo 1.25\n\nignore (\n\tsub\n)\n\nrequire example.org/p/sub v0.0.0\n\nreplace example.org/p/sub => ../ext\n"),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	gotUnrooted := collectPatternDirs(core, []string{"example.org/p/..."}, preGraph)
+	if !hasDir(gotUnrooted, ext) || hasDir(gotUnrooted, filepath.Join(core, "a", "sub")) {
+		t.Fatalf("unrooted ignore sub must exclude core/a/sub while leaving ../ext unshadowed; got %v", gotUnrooted)
+	}
+
+	// 3. Per-scope root dirs (`loaded_route_root_dirs` vs `loaded_schema_root_dirs`) separate
+	//    transitively imported `../ext` from pattern-selected root packages.
+	outFile, err := os.CreateTemp(root, "r33-roots-*.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer outFile.Close()
+	if err := run(core, packageScopes{
+		includeLoadedModules: true,
+		compact:              true,
+		goroot:               goroot,
+		hasGoRoot:            true,
+		gowork:               "off",
+		hasGoWork:            true,
+		routePatterns:        []string{"./..."},
+		schemaPatterns:       []string{"example.org/p/..."},
+	}, outFile); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	raw, err := os.ReadFile(outFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc facts.GoFacts
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if hasDir(doc.LoadedRouteRootDirs, ext) || !hasDir(doc.LoadedRouteRootDirs, core) {
+		t.Fatalf("loaded_route_root_dirs for ./... must contain only core, got %v", doc.LoadedRouteRootDirs)
+	}
+	if !hasDir(doc.LoadedSchemaRootDirs, ext) || !hasDir(doc.LoadedSchemaRootDirs, core) {
+		t.Fatalf("loaded_schema_root_dirs for example.org/p/... must contain both core and ../ext, got %v", doc.LoadedSchemaRootDirs)
+	}
+	if !hasDir(doc.LoadedPackageDirs, ext) {
+		t.Fatalf("loaded_package_dirs must include transitively/root loaded ../ext, got %v", doc.LoadedPackageDirs)
+	}
+}

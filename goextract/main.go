@@ -353,6 +353,61 @@ type parsedGoMod struct {
 	goVersion  string
 	requires   [][2]string
 	replaces   []goReplaceDirective
+	ignores    []string
+}
+
+type goIgnorePatterns struct {
+	relativePatterns []string
+	anyPatterns      []string
+}
+
+func normalizeGoIgnorePath(p string) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = strings.Trim(p, "/")
+	if p == "" || p == "." {
+		return ""
+	}
+	return "/" + p + "/"
+}
+
+func newGoIgnorePatterns(patterns []string) goIgnorePatterns {
+	var out goIgnorePatterns
+	for _, pat := range patterns {
+		if pat == "" {
+			continue
+		}
+		if rest, isRel := strings.CutPrefix(pat, "./"); isRel {
+			if norm := normalizeGoIgnorePath(rest); norm != "" {
+				out.relativePatterns = append(out.relativePatterns, norm)
+			}
+		} else if norm := normalizeGoIgnorePath(pat); norm != "" {
+			out.anyPatterns = append(out.anyPatterns, norm)
+		}
+	}
+	return out
+}
+
+// shouldIgnore matches `cmd/go/internal/search.IgnorePatterns.ShouldIgnore`:
+// `./x` ignores only `x` rooted at the module root; `x` ignores `x` at any depth.
+func (ip goIgnorePatterns) shouldIgnore(relSlash string) bool {
+	if len(ip.relativePatterns) == 0 && len(ip.anyPatterns) == 0 {
+		return false
+	}
+	norm := normalizeGoIgnorePath(relSlash)
+	if norm == "" {
+		return false
+	}
+	for _, pat := range ip.relativePatterns {
+		if strings.HasPrefix(norm, pat) {
+			return true
+		}
+	}
+	for _, pat := range ip.anyPatterns {
+		if strings.Contains(norm, pat) {
+			return true
+		}
+	}
+	return false
 }
 
 func isLocalGoReplacePath(target string) bool {
@@ -371,7 +426,7 @@ func isLocalGoReplacePath(target string) bool {
 func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 	text := strings.TrimPrefix(string(raw), "\uFEFF")
 	var out parsedGoMod
-	var inReq, inRep bool
+	var inReq, inRep, inIgnore bool
 	addReq := func(path, ver string) {
 		if path != "" && ver != "" && strings.HasPrefix(ver, "v") {
 			out.requires = append(out.requires, [2]string{path, ver})
@@ -438,6 +493,16 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 			addRep(toks)
 			continue
 		}
+		if inIgnore {
+			if toks[0] == ")" {
+				inIgnore = false
+				continue
+			}
+			if toks[0] != "" {
+				out.ignores = append(out.ignores, toks[0])
+			}
+			continue
+		}
 		switch toks[0] {
 		case "module":
 			if len(toks) >= 2 {
@@ -462,6 +527,18 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 				addRep(toks[2 : len(toks)-1])
 			} else if len(toks) >= 3 {
 				addRep(toks[1:])
+			}
+		case "ignore":
+			if len(toks) == 2 && toks[1] == "(" {
+				inIgnore = true
+			} else if len(toks) >= 4 && toks[1] == "(" && toks[len(toks)-1] == ")" {
+				for _, t := range toks[2 : len(toks)-1] {
+					if t != "" {
+						out.ignores = append(out.ignores, t)
+					}
+				}
+			} else if len(toks) >= 2 && toks[1] != "(" && toks[1] != ")" {
+				out.ignores = append(out.ignores, toks[1])
 			}
 		}
 	}
@@ -1237,6 +1314,8 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 	var (
 		loadedModules                  []string
 		loadedPackageDirs              []string
+		loadedRouteRootDirs            []string
+		loadedSchemaRootDirs           []string
 		loadedGorootRelDirs            []string
 		loadedGomodcacheRelDirs        []string
 		loadedGomodcacheMetaRelPaths   []string
@@ -1316,6 +1395,8 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		}
 
 		loadedPackageDirs = loadedPackageDirsOf(scopes.goroot, scopes.gomodcache, closureResults...)
+		loadedRouteRootDirs = loadedRootDirsOf(scopes.goroot, scopes.gomodcache, routeRes)
+		loadedSchemaRootDirs = loadedRootDirsOf(scopes.goroot, scopes.gomodcache, schemaRes)
 		loadedGorootRelDirs, loadedGomodcacheRelDirs, loadedGomodcacheMetaRelPaths = loadedExternalRootRelDirsOf(scopes.goroot, scopes.gomodcache, closureResults...)
 		loadedPackagePaths = loadedPackagePathsOf(closureResults...)
 		effectiveVendor := preGraph.vendorMode && len(loadedGomodcacheRelDirs) == 0 && len(loadedGomodcacheMetaRelPaths) == 0
@@ -1410,6 +1491,8 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		ExtractorToolchain:             runtime.Version(),
 		LoadedModules:                  loadedModules,
 		LoadedPackageDirs:              loadedPackageDirs,
+		LoadedRouteRootDirs:            loadedRouteRootDirs,
+		LoadedSchemaRootDirs:           loadedSchemaRootDirs,
 		LoadedGorootRelDirs:            loadedGorootRelDirs,
 		LoadedGomodcacheRelDirs:        loadedGomodcacheRelDirs,
 		LoadedGomodcacheMetaRelPaths:   loadedGomodcacheMetaRelPaths,
@@ -1548,7 +1631,7 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 	}
 	cleanTarget := filepath.Clean(absTarget)
 	seen := make(map[string]bool)
-	walkMatching := func(root, startDir string, keep func(dir string) bool) {
+	walkMatching := func(root, startDir string, ignores goIgnorePatterns, keep func(dir string) bool) {
 		visited := make(map[string]bool)
 		var walk func(dir string)
 		walk = func(dir string) {
@@ -1557,6 +1640,13 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 				return
 			}
 			visited[cleanDir] = true
+			if cleanDir != root {
+				if rel, rerr := filepath.Rel(root, cleanDir); rerr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+					if ignores.shouldIgnore(filepath.ToSlash(rel)) {
+						return
+					}
+				}
+			}
 			if keep(cleanDir) {
 				seen[cleanDir] = true
 			}
@@ -1579,6 +1669,11 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 					if gmInfo, gmErr := os.Stat(filepath.Join(full, "go.mod")); gmErr == nil && gmInfo.Mode().IsRegular() {
 						continue
 					}
+					if rel, rerr := filepath.Rel(root, full); rerr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+						if ignores.shouldIgnore(filepath.ToSlash(rel)) {
+							continue
+						}
+					}
 				}
 				walk(full)
 			}
@@ -1592,21 +1687,29 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 		modPath string
 		dir     string
 		isMain  bool
+		ignores goIgnorePatterns
 	}
 	var modRoots []modRoot
 	var mainModPath, mainModDir string
+	var mainIgnores goIgnorePatterns
 	if preGraph.rootGoModPath != "" {
 		if raw, ok := readRegularFileBytes(preGraph.rootGoModPath); ok {
 			rootDir := filepath.Clean(filepath.Dir(preGraph.rootGoModPath))
 			parsed := parseGoModFullFromBytes(raw, rootDir)
+			mainIgnores = newGoIgnorePatterns(parsed.ignores)
 			if parsed.modulePath != "" {
 				mainModPath = parsed.modulePath
 				mainModDir = rootDir
-				modRoots = append(modRoots, modRoot{modPath: parsed.modulePath, dir: rootDir, isMain: true})
+				modRoots = append(modRoots, modRoot{modPath: parsed.modulePath, dir: rootDir, isMain: true, ignores: mainIgnores})
 			}
 			for _, rep := range parsed.replaces {
 				if rep.isLocal && rep.oldMod != "" && rep.dir != "" {
-					modRoots = append(modRoots, modRoot{modPath: rep.oldMod, dir: filepath.Clean(rep.dir), isMain: false})
+					repDir := filepath.Clean(rep.dir)
+					var repIgnores goIgnorePatterns
+					if repRaw, repOK := readRegularFileBytes(filepath.Join(repDir, "go.mod")); repOK {
+						repIgnores = newGoIgnorePatterns(parseGoModFullFromBytes(repRaw, repDir).ignores)
+					}
+					modRoots = append(modRoots, modRoot{modPath: rep.oldMod, dir: repDir, isMain: false, ignores: repIgnores})
 				}
 			}
 		}
@@ -1617,6 +1720,12 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 		}
 		sub, ok := strings.CutPrefix(cand, mainModPath+"/")
 		if !ok || sub == "" {
+			return false
+		}
+		// Match `cmd/go` native `ignore` directives in the main module's `go.mod`: an ignored
+		// directory in the main module is skipped during wildcard traversal and does not shadow
+		// an overlapping replacement.
+		if mainIgnores.shouldIgnore(sub) {
 			return false
 		}
 		// Match `cmd/go`'s per-directory main-module shadowing for wildcard patterns:
@@ -1640,13 +1749,18 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 		return true
 	}
 
+	relWalkRoot := cleanTarget
+	if mainModDir != "" && isPathUnderDir(cleanTarget, mainModDir) {
+		relWalkRoot = mainModDir
+	}
+
 	for _, pat := range patterns {
 		if pat == "." {
 			seen[cleanTarget] = true
 			continue
 		}
 		if pat == "./..." {
-			walkMatching(cleanTarget, cleanTarget, func(string) bool { return true })
+			walkMatching(relWalkRoot, cleanTarget, mainIgnores, func(string) bool { return true })
 			continue
 		}
 		if rest, ok := strings.CutPrefix(pat, "./"); ok {
@@ -1656,7 +1770,7 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 				if dirPrefix != "" {
 					sub = filepath.Clean(filepath.Join(cleanTarget, filepath.FromSlash(dirPrefix)))
 				}
-				walkMatching(cleanTarget, sub, func(dir string) bool {
+				walkMatching(relWalkRoot, sub, mainIgnores, func(dir string) bool {
 					rel, rerr := filepath.Rel(cleanTarget, dir)
 					if rerr != nil {
 						return false
@@ -1689,7 +1803,7 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 					if dirPrefix != "" {
 						sub = filepath.Clean(filepath.Join(mr.dir, filepath.FromSlash(dirPrefix)))
 					}
-					walkMatching(mr.dir, sub, func(dir string) bool {
+					walkMatching(mr.dir, sub, mr.ignores, func(dir string) bool {
 						rel, rerr := filepath.Rel(mr.dir, dir)
 						if rerr != nil {
 							return false
@@ -1712,7 +1826,7 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 				continue
 			}
 			if strings.Contains(pat, "...") && patternMayMatchLocalModule(pat, mr.modPath) {
-				walkMatching(mr.dir, mr.dir, func(dir string) bool {
+				walkMatching(mr.dir, mr.dir, mr.ignores, func(dir string) bool {
 					rel, rerr := filepath.Rel(mr.dir, dir)
 					if rerr != nil {
 						return false
@@ -2640,6 +2754,70 @@ func isPathUnderDir(path, root string) bool {
 		return true
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+// loadedRootDirsOf returns the distinct local (non-GOROOT, non-GOMODCACHE) source directories
+// of ONLY the root packages directly matched by a single `load.Result` (`res.Packages`), never
+// recursing into transitive `pkg.Imports`. Preserving per-scope root membership lets the host
+// distinguish a transitively imported package from a pattern-selected route/schema root.
+func loadedRootDirsOf(goroot, gomodcache string, res *load.Result) []string {
+	if res == nil {
+		return nil
+	}
+	cleanAndEval := func(dir string) (string, string) {
+		if dir == "" {
+			return "", ""
+		}
+		clean := filepath.Clean(dir)
+		eval := ""
+		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+			eval = filepath.Clean(resolved)
+		}
+		return clean, eval
+	}
+	cleanGoroot, evalGoroot := cleanAndEval(goroot)
+	cleanGomodcache, evalGomodcache := cleanAndEval(gomodcache)
+	isUnder := func(clean, base, evalBase string) bool {
+		if base == "" {
+			return false
+		}
+		if isPathUnderDir(clean, base) {
+			return true
+		}
+		return evalBase != "" && isPathUnderDir(clean, evalBase)
+	}
+	isRemoteCachedModule := func(pkg *packages.Package) bool {
+		if cleanGomodcache == "" || pkg.Module == nil {
+			return false
+		}
+		if pkg.Module.Main {
+			return false
+		}
+		if pkg.Module.Replace != nil && pkg.Module.Replace.Version == "" {
+			return false
+		}
+		return pkg.Module.Version != ""
+	}
+	seen := map[string]bool{}
+	for _, pkg := range res.Packages {
+		if pkg == nil || pkg.Dir == "" {
+			continue
+		}
+		clean := filepath.Clean(pkg.Dir)
+		if isUnder(clean, cleanGoroot, evalGoroot) {
+			continue
+		}
+		if isRemoteCachedModule(pkg) && isUnder(clean, cleanGomodcache, evalGomodcache) {
+			continue
+		}
+		seen[clean] = true
+	}
+	out := make([]string, 0, len(seen))
+	for d := range seen {
+		out = append(out, d)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // loadedPackageDirsOf returns the distinct source directories of every loaded package outside

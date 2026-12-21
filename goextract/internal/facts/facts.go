@@ -42,6 +42,8 @@ type GoFacts struct {
 	ExtractorToolchain             string             `json:"extractor_toolchain,omitempty"`
 	LoadedModules                  []string           `json:"loaded_modules,omitempty"`
 	LoadedPackageDirs              []string           `json:"loaded_package_dirs,omitempty"`
+	LoadedRouteRootDirs            []string           `json:"loaded_route_root_dirs,omitempty"`
+	LoadedSchemaRootDirs           []string           `json:"loaded_schema_root_dirs,omitempty"`
 	LoadedGorootRelDirs            []string           `json:"loaded_goroot_rel_dirs,omitempty"`
 	LoadedGomodcacheRelDirs        []string           `json:"loaded_gomodcache_rel_dirs,omitempty"`
 	LoadedGomodcacheMetaRelPaths   []string           `json:"loaded_gomodcache_meta_rel_paths,omitempty"`
@@ -396,6 +398,8 @@ func marshalDoc(doc GoFacts, w io.Writer, indent bool) error {
 func sortDoc(doc *GoFacts) {
 	doc.LoadedModules = sortDedupStrings(doc.LoadedModules)
 	doc.LoadedPackageDirs = sortDedupStrings(doc.LoadedPackageDirs)
+	doc.LoadedRouteRootDirs = sortDedupStrings(doc.LoadedRouteRootDirs)
+	doc.LoadedSchemaRootDirs = sortDedupStrings(doc.LoadedSchemaRootDirs)
 	doc.LoadedGorootRelDirs = sortDedupStrings(doc.LoadedGorootRelDirs)
 	doc.LoadedGomodcacheRelDirs = sortDedupStrings(doc.LoadedGomodcacheRelDirs)
 	doc.LoadedGomodcacheMetaRelPaths = sortDedupStrings(doc.LoadedGomodcacheMetaRelPaths)
