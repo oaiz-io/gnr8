@@ -6,14 +6,14 @@
 //! reformat; `prettier` is third-party — AGENTS.md rule 2): every emitter produces already-correct
 //! TypeScript directly.
 //!
-//! - [`emit_models`]   — one `export interface X` per object [`Schema`], one runtime value object plus
-//!   matching value-union type per named enum [`Schema`], and one `export type X = …` per named
-//!   union/alias [`Schema`]; TypeScript types follow [`ts_type`].
+//! - [`emit_models`]   — one `export interface X` per object `Schema`, one runtime value object plus
+//!   matching value-union type per named enum `Schema`, and one `export type X = …` per named
+//!   union/alias `Schema`; TypeScript types follow [`ts_type_lookup`].
 //! - [`emit_client`]   — the injectable platform-`fetch`-backed `Client` (Task 2).
 //! - [`emit_errors`]   — the typed `ApiError extends Error` (Task 2).
-//! - [`emit_operations`] / [`emit_index`] — the per-operation methods + the re-export surface (Task 2).
+//! - [`emit_operations`] / `emit_index` — the per-operation methods + the re-export surface (Task 2).
 //!
-//! THE LOAD-BEARING DIVERGENCE from the Go twin lives in [`ts_type`]: where `go_type` returns an error
+//! THE LOAD-BEARING DIVERGENCE from the Go twin lives in [`ts_type_lookup`]: where `go_type` returns an error
 //! for [`Type::Union`], inline [`Type::Enum`], and inline [`Type::Object`] (Go has no sum types and the
 //! Go target only emits named DTOs), TypeScript *can* express sum/inline types, so `ts_type` maps a
 //! union to `A | B` and an inline enum to a string-literal union `"a" | "b"`. The match over [`Type`]
@@ -38,12 +38,10 @@ use crate::graph::{
 };
 use crate::sdk::emit_common::PaginationNames;
 use crate::sdk::emit_common::{
-    binary_value_shape, check_path_parameters, error_response_bodies_of, is_json_object_key,
-    join_path, operation_auth_alternatives, operation_prose, path_tokens, path_tokens_match,
-    quoted_string_literal, request_body_models_of, schema_is_multipart_request, split_words,
-    success_responses_of, ApiKeyLocation, BinaryValueShape, ErrorResponseBody, HttpAuthScheme,
-    OperationApiKeyScheme, OperationAuthScheme, RequestBodyEncoding, RequestBodyModel,
-    SuccessResponses, UniqueSchemaNames,
+    is_json_object_key, join_path, operation_auth_alternatives, operation_prose, path_tokens,
+    path_tokens_match, quoted_string_literal, split_words, ApiKeyLocation, BinaryValueShape,
+    ErrorResponseBody, HttpAuthScheme, OperationApiKeyScheme, OperationAuthScheme,
+    RequestBodyEncoding, RequestBodyModel, SchemaLookup, SuccessResponses, UniqueSchemaNames,
 };
 use crate::CoreError;
 
@@ -92,7 +90,7 @@ fn upper_camel_first(name: &str) -> String {
 /// included).
 ///
 /// This is the SINGLE deterministic helper used everywhere a wire value is emitted as a TS string
-/// literal — inline string-literal-union members ([`ts_type`]), named-enum value members
+/// literal — inline string-literal-union members ([`ts_type_lookup`]), named-enum value members
 /// ([`emit_enum_alias`]), and quoted non-identifier interface property names ([`emit_interface`]).
 /// One path, no fallback (rule 3).
 ///
@@ -163,18 +161,37 @@ pub(crate) fn is_ident(name: &str) -> bool {
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] on a dangling `Named` ref or an inline [`Type::Object`].
+#[cfg(test)]
 pub(crate) fn ts_type(
     schema: &Type,
     nullable: bool,
     graph: &ApiGraph,
     ns: &str,
 ) -> Result<String, CoreError> {
+    ts_type_lookup(schema, nullable, &SchemaLookup::new(graph), ns)
+}
+
+fn ts_type_lookup(
+    schema: &Type,
+    nullable: bool,
+    lookup: &SchemaLookup<'_>,
+    ns: &str,
+) -> Result<String, CoreError> {
+    ts_type_with(schema, nullable, ns, &|id| lookup.by_id(id))
+}
+
+fn ts_type_with<'a>(
+    schema: &Type,
+    nullable: bool,
+    ns: &str,
+    find_schema: &impl Fn(&str) -> Option<&'a crate::graph::Schema>,
+) -> Result<String, CoreError> {
     let base = match schema {
         Type::Primitive(prim) => ts_primitive(prim).to_string(),
         // Every well-known scalar carries on the wire as a string in this dependency-free SDK (a
         // date-time is an RFC-3339 `string`; a uuid/email/uri is a `string`) — A7. No `Date` import.
         Type::WellKnown(_) => "string".to_string(),
-        Type::Array(items) => format!("{}[]", ts_type(items, false, graph, ns)?),
+        Type::Array(items) => format!("{}[]", ts_type_with(items, false, ns, find_schema)?),
         Type::Map { key, value } => {
             if !is_json_object_key(key) {
                 return Err(CoreError::SdkGen {
@@ -186,19 +203,15 @@ pub(crate) fn ts_type(
             let value_type = if matches!(value.as_ref(), Type::Any {}) {
                 "unknown".to_string()
             } else {
-                ts_type(value, false, graph, ns)?
+                ts_type_with(value, false, ns, find_schema)?
             };
             format!("Record<string, {value_type}>")
         }
         Type::Any {} => "Record<string, unknown>".to_string(),
         Type::Named(ref_id) => {
-            let target = graph
-                .schemas
-                .iter()
-                .find(|s| &s.id == ref_id)
-                .ok_or_else(|| CoreError::SdkGen {
-                    message: format!("dangling $ref '{ref_id}' is not among graph.schemas"),
-                })?;
+            let target = find_schema(ref_id).ok_or_else(|| CoreError::SdkGen {
+                message: format!("dangling $ref '{ref_id}' is not among graph.schemas"),
+            })?;
             // Prefix the resolved symbol with the caller's namespace (`""` in models.ts, `"models."`
             // in client.ts) so the reference resolves in BOTH files (rule 3, one path).
             format!("{ns}{}", target.name)
@@ -216,7 +229,7 @@ pub(crate) fn ts_type(
         Type::Union(variants) => {
             let mut parts: Vec<String> = Vec::with_capacity(variants.len());
             for variant in variants {
-                parts.push(ts_type(variant, false, graph, ns)?);
+                parts.push(ts_type_with(variant, false, ns, find_schema)?);
             }
             parts.join(" | ")
         }
@@ -281,6 +294,7 @@ pub(crate) fn emit_models(graph: &ApiGraph, package: &str) -> Result<String, Cor
     UniqueSchemaNames::check(graph, "TypeScript SDK")?;
 
     let directions = schema_directions(graph);
+    let lookup = SchemaLookup::new(graph);
     for (i, schema) in graph.schemas.iter().enumerate() {
         if i > 0 {
             out.push('\n');
@@ -293,10 +307,10 @@ pub(crate) fn emit_models(graph: &ApiGraph, package: &str) -> Result<String, Cor
                 &mut out,
                 &schema.name,
                 fields,
-                graph,
+                &lookup,
                 "",
                 directions_of(&directions, &schema.id),
-                schema_is_multipart_request(graph, &schema.id)?,
+                lookup.schema_is_multipart_request(&schema.id)?,
             )?,
             // A named NON-object/NON-enum schema (e.g. `BookOrError = Book | OutOfStock`, or a
             // scalar/array/map alias) → a plain `type` alias. This is the load-bearing divergence from
@@ -319,7 +333,7 @@ pub(crate) fn emit_models(graph: &ApiGraph, package: &str) -> Result<String, Cor
                 // model, and the alias a caller imports. The binary spelling therefore lives only where
                 // the position is known to be binary (the operation signature, the multipart field),
                 // and never on the shared alias, which would silently mistype every JSON use of it.
-                let alias = ts_type(&schema.body, false, graph, "")?;
+                let alias = ts_type_lookup(&schema.body, false, &lookup, "")?;
                 writeln!(out, "export type {} = {alias};", schema.name).map_err(sink)?;
             }
         }
@@ -331,8 +345,8 @@ pub(crate) fn emit_models(graph: &ApiGraph, package: &str) -> Result<String, Cor
 }
 
 /// Emit one model schema into its own TypeScript file.
-pub(crate) fn emit_model_schema(
-    graph: &ApiGraph,
+pub(crate) fn emit_model_schema_with_lookup(
+    lookup: &SchemaLookup<'_>,
     schema: &crate::graph::Schema,
     models_module: &str,
     directions: SchemaDirections,
@@ -346,10 +360,10 @@ pub(crate) fn emit_model_schema(
                 &mut body,
                 &schema.name,
                 fields,
-                graph,
+                lookup,
                 "models.",
                 directions,
-                schema_is_multipart_request(graph, &schema.id)?,
+                lookup.schema_is_multipart_request(&schema.id)?,
             )?;
         }
         Type::Primitive(_)
@@ -359,7 +373,7 @@ pub(crate) fn emit_model_schema(
         | Type::Named(_)
         | Type::Union(_)
         | Type::Any {} => {
-            let alias = ts_type(&schema.body, false, graph, "models.")?;
+            let alias = ts_type_lookup(&schema.body, false, lookup, "models.")?;
             writeln!(body, "export type {} = {alias};", schema.name).map_err(sink)?;
         }
     }
@@ -435,12 +449,12 @@ fn pascal_identifier(value: &str) -> String {
 /// before casting into these zero-runtime interfaces. The projected contract answers whether the model may leave the
 /// key out → `?:` at the field site (answered from the direction the schema is reached from —
 /// [`SchemaDirections::model_field_is_optional`]); accepting or emitting null independently adds
-/// `| null` inside [`ts_type`]. All four presence×null combinations are representable.
+/// `| null` inside [`ts_type_lookup`]. All four presence×null combinations are representable.
 fn emit_interface(
     out: &mut String,
     name: &str,
     fields: &[Field],
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     ns: &str,
     directions: SchemaDirections,
     multipart_request: bool,
@@ -463,7 +477,7 @@ fn emit_interface(
         } else {
             ts_string_literal(&field.json_name)
         };
-        let hint = ts_field_type(field, graph, ns, directions, multipart_request)?;
+        let hint = ts_field_type(field, lookup, ns, directions, multipart_request)?;
         let opt = if directions.model_field_is_optional(field) {
             "?"
         } else {
@@ -477,14 +491,14 @@ fn emit_interface(
 
 fn ts_field_type(
     field: &Field,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     ns: &str,
     directions: SchemaDirections,
     multipart_request: bool,
 ) -> Result<String, CoreError> {
     let nullable = directions.field_is_nullable(field);
-    if multipart_request && binary_value_shape(&field.schema, graph)? != BinaryValueShape::Other {
-        return ts_multipart_field_type(&field.schema, nullable, graph, ns);
+    if multipart_request && lookup.binary_value_shape(&field.schema)? != BinaryValueShape::Other {
+        return ts_multipart_field_type_lookup(&field.schema, nullable, lookup, ns);
     }
     if matches!(field.schema, Type::Primitive(Prim::String))
         && !field.meta.constraints.enum_values.is_empty()
@@ -502,7 +516,7 @@ fn ts_field_type(
         }
         return Ok(hint);
     }
-    ts_type(&field.schema, nullable, graph, ns)
+    ts_type_lookup(&field.schema, nullable, lookup, ns)
 }
 
 /// Emit `errors.ts`: the typed `ApiError extends Error` carrying status, response metadata, and body.
@@ -1237,11 +1251,8 @@ struct TsOperationRuntime<'a> {
     idempotency_key_header: Option<&'a str>,
 }
 
-fn ts_operation_runtime<'a>(graph: &'a ApiGraph, op: &Operation) -> TsOperationRuntime<'a> {
-    let policy = graph
-        .operation_runtime
-        .iter()
-        .find(|policy| policy.operation_id == op.id);
+fn ts_operation_runtime<'a>(lookup: &SchemaLookup<'a>, op: &Operation) -> TsOperationRuntime<'a> {
+    let policy = lookup.runtime_policy(&op.id);
     TsOperationRuntime {
         idempotent: policy.is_some_and(|policy| policy.idempotent),
         idempotency_key_header: policy.and_then(|policy| policy.idempotency_key_header.as_deref()),
@@ -1269,7 +1280,8 @@ pub(crate) fn emit_operations(
     base_path: &str,
     ops: &[&Operation],
 ) -> Result<String, CoreError> {
-    check_params_type_names(graph, ops)?;
+    let lookup = SchemaLookup::new(graph);
+    check_params_type_names_with(graph, &lookup, ops)?;
     let mut out = String::new();
     for op in ops {
         out.push('\n');
@@ -1277,16 +1289,23 @@ pub(crate) fn emit_operations(
             &mut out,
             op,
             graph,
+            &lookup,
             base_path,
             OperationEmitStyle::ClassMethod,
         )?;
-        emit_pagination_helpers(&mut out, op, graph, OperationEmitStyle::ClassMethod)?;
+        emit_pagination_helpers(
+            &mut out,
+            op,
+            graph,
+            &lookup,
+            OperationEmitStyle::ClassMethod,
+        )?;
     }
     emit_group_getters(&mut out, ops)?;
     // Close the `class Client {` opened by emit_client.
     out.push_str("}\n");
     emit_group_facades(&mut out, ops)?;
-    emit_operation_params_types(&mut out, graph, ops)?;
+    emit_operation_params_types_with(&mut out, graph, &lookup, ops)?;
     emit_ts_wire_helpers(&mut out, ts_wire_helpers_of(ops, graph)?);
     Ok(out)
 }
@@ -1295,19 +1314,21 @@ pub(crate) fn emit_split_operation_surface(
     graph: &ApiGraph,
     ops: &[&Operation],
 ) -> Result<String, CoreError> {
-    check_params_type_names(graph, ops)?;
+    let lookup = SchemaLookup::new(graph);
+    check_params_type_names_with(graph, &lookup, ops)?;
     let mut out = String::new();
     emit_group_getters(&mut out, ops)?;
     out.push_str("}\n");
     emit_group_facades(&mut out, ops)?;
     // The params types live in client.ts under BOTH layouts: they are part of the call shape, next to
     // `RequestOptions`, and index.ts re-exports them from there. Split operation modules import them.
-    emit_operation_params_types(&mut out, graph, ops)?;
+    emit_operation_params_types_with(&mut out, graph, &lookup, ops)?;
     Ok(out)
 }
 
-pub(crate) fn emit_operation_module(
+pub(crate) fn emit_operation_module_with_lookup(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     base_path: &str,
     ops: &[&Operation],
     client_module: &str,
@@ -1320,10 +1341,17 @@ pub(crate) fn emit_operation_module(
             &mut body,
             op,
             graph,
+            lookup,
             base_path,
             OperationEmitStyle::PrototypeFunction,
         )?;
-        emit_pagination_helpers(&mut body, op, graph, OperationEmitStyle::PrototypeFunction)?;
+        emit_pagination_helpers(
+            &mut body,
+            op,
+            graph,
+            lookup,
+            OperationEmitStyle::PrototypeFunction,
+        )?;
     }
     emit_ts_wire_helpers(&mut body, ts_wire_helpers_of(ops, graph)?);
     let model_import = if body.contains("models.") {
@@ -1336,7 +1364,7 @@ pub(crate) fn emit_operation_module(
     // erased at compile time, exactly like the `Client`/`RequestOptions` imports beside them.
     let mut client_types = vec!["Client".to_string(), "RequestOptions".to_string()];
     for op in ops {
-        let shape = ts_operation_shape(op, graph)?;
+        let shape = ts_operation_shape_with_lookup(op, graph, lookup)?;
         if shape.resolved.has_params() {
             client_types.push(operation_params_type_name(op));
         }
@@ -1372,8 +1400,8 @@ fn ts_module_specifier_list(prefix: &str, names: &[String], module: &str) -> Str
     out
 }
 
-pub(crate) fn pagination_method_names(graph: &ApiGraph, op: &Operation) -> Vec<String> {
-    if pagination_policy_for(graph, op).is_none() {
+pub(crate) fn pagination_method_names(lookup: &SchemaLookup<'_>, op: &Operation) -> Vec<String> {
+    if lookup.pagination_policy(&op.id).is_none() {
         return Vec::new();
     }
     let PaginationNames { pages, iterate } = pagination_names(&operation_method_name(op));
@@ -1699,10 +1727,14 @@ pub(crate) fn operation_body_type_name(op: &Operation) -> String {
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] naming the colliding operation and symbol.
-fn check_params_type_names(graph: &ApiGraph, ops: &[&Operation]) -> Result<(), CoreError> {
+fn check_params_type_names_with(
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    ops: &[&Operation],
+) -> Result<(), CoreError> {
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     for op in ops {
-        let shape = ts_operation_shape(op, graph)?;
+        let shape = ts_operation_shape_with_lookup(op, graph, lookup)?;
         let mut names = Vec::new();
         if shape.resolved.has_params() {
             names.push(operation_params_type_name(op));
@@ -1716,7 +1748,7 @@ fn check_params_type_names(graph: &ApiGraph, ops: &[&Operation]) -> Result<(), C
             } else {
                 "request"
             };
-            if graph.schemas.iter().any(|schema| schema.name == name) {
+            if lookup.has_name(&name) {
                 return Err(CoreError::SdkGen {
                     message: format!(
                         "operation '{}' emits TypeScript {label} type '{name}', which collides with an \
@@ -1742,13 +1774,14 @@ fn check_params_type_names(graph: &ApiGraph, ops: &[&Operation]) -> Result<(), C
 ///
 /// Type aliases are hoisted in TypeScript, so declaring them after the `Client` class — next to the
 /// wire helpers the methods also call — keeps `client.ts` in one deterministic write order.
-fn emit_operation_params_types(
+fn emit_operation_params_types_with(
     out: &mut String,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     ops: &[&Operation],
 ) -> Result<(), CoreError> {
     for op in ops {
-        let shape = ts_operation_shape(op, graph)?;
+        let shape = ts_operation_shape_with_lookup(op, graph, lookup)?;
         if shape.body_models.len() > 1 {
             writeln!(out, "\nexport type {} =", operation_body_type_name(op)).map_err(sink)?;
             for (index, body) in shape.body_models.iter().enumerate() {
@@ -1762,7 +1795,7 @@ fn emit_operation_params_types(
                 writeln!(
                     out,
                     "      value: {};",
-                    ts_request_body_arg_type(body, graph)?
+                    ts_request_body_arg_type(body, lookup)?
                 )
                 .map_err(sink)?;
                 let terminator = if index + 1 == shape.body_models.len() {
@@ -1787,7 +1820,9 @@ fn emit_operation_params_types(
                 ts_string_literal(&resolved.key)
             };
             let optional = if resolved.param.required { "" } else { "?" };
-            let ty = ts_type(&resolved.param.schema, false, graph, "models.")?;
+            let ty = ts_type_with(&resolved.param.schema, false, "models.", &|id| {
+                lookup.by_id(id)
+            })?;
             writeln!(out, "  {key}{optional}: {ty};").map_err(sink)?;
         }
         writeln!(out, "}};").map_err(sink)?;
@@ -2017,6 +2052,7 @@ fn emit_operation(
     out: &mut String,
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     base_path: &str,
     style: OperationEmitStyle,
 ) -> Result<(), CoreError> {
@@ -2028,7 +2064,7 @@ fn emit_operation(
         path_params,
         body_models,
         resolved,
-    } = ts_operation_shape(op, graph)?;
+    } = ts_operation_shape_with_lookup(op, graph, lookup)?;
 
     // The templated path tokens must be exactly the declared path params (order-independent set
     // equality), so neither a dangling token nor an unused arg can slip through (twin of WR-03).
@@ -2043,10 +2079,10 @@ fn emit_operation(
             ),
         });
     }
-    check_path_parameters(op, graph)?;
+    lookup.check_path_parameters(op)?;
 
-    let success = success_responses_of(op, graph)?;
-    let error_bodies = error_response_bodies_of(op, graph)?;
+    let success = lookup.success_responses_of(op)?;
+    let error_bodies = lookup.error_response_bodies_of(op)?;
     let auth_alternatives = operation_auth_alternatives(graph, op)?;
     let auth_schemes = flattened_auth_schemes(&auth_alternatives);
     let auth_headers: Vec<OperationApiKeyScheme> = auth_schemes
@@ -2104,8 +2140,14 @@ fn emit_operation(
         )
     };
 
-    let TsOperationArgs { declared: args, .. } =
-        ts_operation_args(op, graph, &path_params, &body_models, &resolved, PARAMS_ARG)?;
+    let TsOperationArgs { declared: args, .. } = ts_operation_args_with_lookup(
+        op,
+        lookup,
+        &path_params,
+        &body_models,
+        &resolved,
+        PARAMS_ARG,
+    )?;
 
     let ret_promise = if return_model.is_some() || success.has_binary_body() {
         format!("Promise<{return_ty}>")
@@ -2147,7 +2189,7 @@ fn emit_operation(
         &resolved.path_idents,
     )?;
     emit_ts_auth_selection(&mut body, &op.id, &auth_alternatives)?;
-    emit_op_query(&mut body, graph, &resolved, &auth_queries)?;
+    emit_op_query(&mut body, lookup, &resolved, &auth_queries)?;
     emit_op_dispatch(
         &mut body,
         &op.method,
@@ -2158,7 +2200,7 @@ fn emit_operation(
         &auth_http,
         &error_bodies,
         op,
-        graph,
+        lookup,
         &resolved,
     )?;
     out.push_str(&body_at_style_depth(&body, style));
@@ -2195,7 +2237,7 @@ fn body_at_style_depth(body: &str, style: OperationEmitStyle) -> String {
 
 /// The per-operation argument facts every emit site needs.
 ///
-/// Resolved ONCE per site by [`ts_operation_shape`] so the method signature, the emitted
+/// Resolved ONCE per site by [`ts_operation_shape_with_lookup`] so the method signature, the emitted
 /// `{Operation}Params` type, and the pagination generators are all derived from the same reading of
 /// the operation (rule 3: one path per fact).
 pub(crate) struct TsOperationShape<'op> {
@@ -2209,9 +2251,10 @@ pub(crate) struct TsOperationShape<'op> {
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] on a dangling request-body `$ref` or an argument-identifier collision.
-pub(crate) fn ts_operation_shape<'op>(
+pub(crate) fn ts_operation_shape_with_lookup<'op>(
     op: &'op Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<TsOperationShape<'op>, CoreError> {
     let path_params: Vec<&Param> = op.params.iter().filter(|p| p.location == "path").collect();
     // Fetch owns cookies and forbidden browser headers through its transport. They are not
@@ -2221,7 +2264,7 @@ pub(crate) fn ts_operation_shape<'op>(
         .iter()
         .filter(|p| p.location != "path" && !fetch_transport_owns_parameter(p))
         .collect();
-    let body_models = request_body_models_of(op, graph)?;
+    let body_models = lookup.request_body_models_of(op, graph)?;
     let resolved = resolve_op_args(op, &path_params, &request_params, !body_models.is_empty())?;
     Ok(TsOperationShape {
         path_params,
@@ -2250,9 +2293,9 @@ pub(crate) struct TsOperationArgs {
 ///
 /// `params_expr` is what `forwarded` passes in the params slot: the caller's own `params` for a
 /// straight forward, or the generator's mutable page-local copy.
-pub(crate) fn ts_operation_args(
+pub(crate) fn ts_operation_args_with_lookup(
     op: &Operation,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     path_params: &[&Param],
     body_models: &[RequestBodyModel],
     resolved: &ResolvedArgs,
@@ -2264,7 +2307,7 @@ pub(crate) fn ts_operation_args(
     // import (the symbols live in models.ts, not in scope here) — pass the `"models."` prefix so a named
     // enum param (e.g. `format: models.BookFormat`) resolves instead of emitting a bare TS2304 name.
     for (p, ident) in path_params.iter().zip(resolved.path_idents.iter()) {
-        let ty = ts_type(&p.schema, false, graph, "models.")?;
+        let ty = ts_type_lookup(&p.schema, false, lookup, "models.")?;
         declared.push(format!("{ident}: {ty}"));
         forwarded.push(ident.clone());
     }
@@ -2273,7 +2316,7 @@ pub(crate) fn ts_operation_args(
         let ty = if body_models.len() > 1 {
             operation_body_type_name(op)
         } else {
-            ts_request_body_arg_type(body, graph)?
+            ts_request_body_arg_type(body, lookup)?
         };
         declared.push(format!("body: {ty}"));
         forwarded.push("body".to_string());
@@ -2286,7 +2329,7 @@ pub(crate) fn ts_operation_args(
         let ty = if body_models.len() > 1 {
             operation_body_type_name(op)
         } else {
-            ts_request_body_arg_type(body, graph)?
+            ts_request_body_arg_type(body, lookup)?
         };
         declared.push(format!("body?: {ty}"));
         forwarded.push("body".to_string());
@@ -2318,9 +2361,10 @@ fn emit_pagination_helpers(
     out: &mut String,
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     style: OperationEmitStyle,
 ) -> Result<(), CoreError> {
-    let Some(policy) = pagination_policy_for(graph, op) else {
+    let Some(policy) = lookup.pagination_policy(&op.id) else {
         return Ok(());
     };
     let method_name = operation_method_name(op);
@@ -2328,14 +2372,14 @@ fn emit_pagination_helpers(
         pages: pages_name,
         iterate: items_name,
     } = pagination_names(&method_name);
-    let info = ts_pagination_info(graph, op, policy)?;
+    let info = ts_pagination_info(lookup, op, policy)?;
     let TsPaginationArgs {
         args,
         page_call_args,
         delegate_call_args,
         params_type,
         binding,
-    } = ts_pagination_args(op, graph, policy)?;
+    } = ts_pagination_args(op, graph, lookup, policy)?;
 
     match style {
         OperationEmitStyle::ClassMethod => {
@@ -2563,20 +2607,21 @@ struct TsPaginationArgs {
 fn ts_pagination_args(
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     policy: &PaginationPolicy,
 ) -> Result<TsPaginationArgs, CoreError> {
     let TsOperationShape {
         path_params,
         body_models,
         resolved,
-    } = ts_operation_shape(op, graph)?;
+    } = ts_operation_shape_with_lookup(op, graph, lookup)?;
     let binding = ts_pagination_binding(op, policy, &resolved)?;
     let TsOperationArgs {
         declared: args,
         forwarded: page_call_args,
-    } = ts_operation_args(
+    } = ts_operation_args_with_lookup(
         op,
-        graph,
+        lookup,
         &path_params,
         &body_models,
         &resolved,
@@ -2585,7 +2630,14 @@ fn ts_pagination_args(
     let TsOperationArgs {
         forwarded: delegate_call_args,
         ..
-    } = ts_operation_args(op, graph, &path_params, &body_models, &resolved, PARAMS_ARG)?;
+    } = ts_operation_args_with_lookup(
+        op,
+        lookup,
+        &path_params,
+        &body_models,
+        &resolved,
+        PARAMS_ARG,
+    )?;
     Ok(TsPaginationArgs {
         args,
         page_call_args,
@@ -2596,22 +2648,20 @@ fn ts_pagination_args(
 }
 
 fn ts_pagination_info(
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     policy: &PaginationPolicy,
 ) -> Result<TsPaginationInfo, CoreError> {
     validate_ts_pagination_params(op, policy)?;
-    let success = success_responses_of(op, graph)?;
+    let success = lookup.success_responses_of(op)?;
     let page_model = success.body_model.ok_or_else(|| CoreError::SdkGen {
         message: format!(
             "pagination policy for operation '{}' requires a JSON success response model",
             op.id
         ),
     })?;
-    let schema = graph
-        .schemas
-        .iter()
-        .find(|schema| schema.name == page_model)
+    let schema = lookup
+        .by_name(&page_model)
         .ok_or_else(|| CoreError::SdkGen {
             message: format!(
                 "pagination policy for operation '{}' references missing response model '{}'",
@@ -2659,7 +2709,7 @@ fn ts_pagination_info(
     };
     Ok(TsPaginationInfo {
         page_type: format!("models.{page_model}"),
-        item_type: ts_type(item_schema, false, graph, "models.")?,
+        item_type: ts_type_lookup(item_schema, false, lookup, "models.")?,
         items_expr: ts_property_access("page", &items.json_name),
         next_cursor_expr,
     })
@@ -2671,13 +2721,6 @@ fn ts_property_access(base: &str, property: &str) -> String {
     } else {
         format!("{base}[{}]", ts_string_literal(property))
     }
-}
-
-fn pagination_policy_for<'a>(graph: &'a ApiGraph, op: &Operation) -> Option<&'a PaginationPolicy> {
-    graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
 }
 
 fn ts_query_param<'a>(op: &'a Operation, param_name: &str) -> Result<&'a Param, CoreError> {
@@ -2989,7 +3032,7 @@ fn emit_op_path(
 /// ones — the same order the previous positional surface produced.
 fn emit_op_query(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     args: &ResolvedArgs,
     auth_queries: &[OperationApiKeyScheme],
 ) -> Result<(), CoreError> {
@@ -3008,7 +3051,7 @@ fn emit_op_query(
     for resolved in &query_params {
         let read = params_read(&resolved.key);
         if resolved.param.required {
-            emit_query_param_value(out, graph, resolved.param, &read, 4, has_allow_reserved)?;
+            emit_query_param_value(out, lookup, resolved.param, &read, 4, has_allow_reserved)?;
         } else {
             writeln!(
                 out,
@@ -3016,7 +3059,7 @@ fn emit_op_query(
                 args.params_probe(&resolved.key)
             )
             .map_err(sink)?;
-            emit_query_param_value(out, graph, resolved.param, &read, 6, has_allow_reserved)?;
+            emit_query_param_value(out, lookup, resolved.param, &read, 6, has_allow_reserved)?;
             writeln!(out, "    }}").map_err(sink)?;
         }
     }
@@ -3078,14 +3121,14 @@ enum TsQueryShape {
 /// params object.
 fn emit_query_param_value(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     param: &Param,
     value_expr: &str,
     indent_width: usize,
     track_pair_index: bool,
 ) -> Result<(), CoreError> {
     // Reject unsupported query shapes early (nested arrays, objects, maps) before emission.
-    let _ = ts_query_shape(&param.schema, graph, &param.name)?;
+    let _ = ts_query_shape(&param.schema, lookup, &param.name)?;
     let spaces = " ".repeat(indent_width);
     let inner = format!("{spaces}  ");
     // Always wrap the call so generated TS stays under Prettier's 80-col printWidth.
@@ -3117,21 +3160,21 @@ fn emit_query_param_value(
 
 fn ts_query_shape(
     schema: &Type,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     param_name: &str,
 ) -> Result<TsQueryShape, CoreError> {
-    ts_query_shape_inner(schema, graph, param_name, &mut BTreeSet::new())
+    ts_query_shape_inner(schema, lookup, param_name, &mut BTreeSet::new())
 }
 
 fn ts_query_shape_inner(
     schema: &Type,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     param_name: &str,
     seen_refs: &mut BTreeSet<String>,
 ) -> Result<TsQueryShape, CoreError> {
     match schema {
         Type::Primitive(_) | Type::WellKnown(_) | Type::Enum(_) => Ok(TsQueryShape::Scalar),
-        Type::Array(item) => match ts_query_shape_inner(item, graph, param_name, seen_refs)? {
+        Type::Array(item) => match ts_query_shape_inner(item, lookup, param_name, seen_refs)? {
             TsQueryShape::Scalar => Ok(TsQueryShape::Array),
             TsQueryShape::Array => Err(unsupported_ts_query_shape(param_name, "nested array")),
         },
@@ -3142,16 +3185,12 @@ fn ts_query_shape_inner(
                     "cyclic named-schema",
                 ));
             }
-            let target = graph
-                .schemas
-                .iter()
-                .find(|schema| &schema.id == ref_id)
-                .ok_or_else(|| CoreError::SdkGen {
-                    message: format!(
-                        "query parameter '{param_name}' references missing schema '{ref_id}'"
-                    ),
-                })?;
-            let shape = ts_query_shape_inner(&target.body, graph, param_name, seen_refs);
+            let target = lookup.by_id(ref_id).ok_or_else(|| CoreError::SdkGen {
+                message: format!(
+                    "query parameter '{param_name}' references missing schema '{ref_id}'"
+                ),
+            })?;
+            let shape = ts_query_shape_inner(&target.body, lookup, param_name, seen_refs);
             seen_refs.remove(ref_id);
             shape
         }
@@ -3255,12 +3294,12 @@ fn ts_static_content_type(content_type: &str) -> &'static str {
 
 fn ts_request_body_arg_type(
     body: &crate::sdk::emit_common::RequestBodyModel,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<String, CoreError> {
     match body.encoding {
         RequestBodyEncoding::Text => Ok("string".to_string()),
         RequestBodyEncoding::Binary => Ok("Blob | ArrayBuffer | Uint8Array".to_string()),
-        RequestBodyEncoding::Multipart => ts_multipart_request_body_arg_type(body, graph),
+        RequestBodyEncoding::Multipart => ts_multipart_request_body_arg_type(body, lookup),
         RequestBodyEncoding::Json | RequestBodyEncoding::FormUrlEncoded => {
             Ok(format!("models.{}", body.model))
         }
@@ -3269,12 +3308,10 @@ fn ts_request_body_arg_type(
 
 fn ts_multipart_request_body_arg_type(
     body: &crate::sdk::emit_common::RequestBodyModel,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<String, CoreError> {
-    let schema = graph
-        .schemas
-        .iter()
-        .find(|schema| schema.id == body.schema_id)
+    let schema = lookup
+        .by_id(&body.schema_id)
         .ok_or_else(|| CoreError::SdkGen {
             message: format!(
                 "multipart request body model '{}' references missing schema '{}'",
@@ -3309,10 +3346,10 @@ fn ts_multipart_request_body_arg_type(
         } else {
             ""
         };
-        let ty = ts_multipart_field_type(
+        let ty = ts_multipart_field_type_lookup(
             &field.schema,
             SchemaDirections::REQUEST.field_is_nullable(field),
-            graph,
+            lookup,
             "models.",
         )?;
         parts.push(format!("{key}{optional}: {ty}"));
@@ -3320,16 +3357,16 @@ fn ts_multipart_request_body_arg_type(
     Ok(format!("{{ {} }}", parts.join("; ")))
 }
 
-fn ts_multipart_field_type(
+fn ts_multipart_field_type_lookup(
     schema: &Type,
     nullable: bool,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     ns: &str,
 ) -> Result<String, CoreError> {
-    let mut ty = match binary_value_shape(schema, graph)? {
+    let mut ty = match lookup.binary_value_shape(schema)? {
         BinaryValueShape::Single => "Blob | ArrayBuffer | Uint8Array".to_string(),
         BinaryValueShape::Repeated => "Array<Blob | ArrayBuffer | Uint8Array>".to_string(),
-        BinaryValueShape::Other => ts_type(schema, false, graph, ns)?,
+        BinaryValueShape::Other => ts_type_lookup(schema, false, lookup, ns)?,
     };
     if nullable {
         ty.push_str(" | null");
@@ -3498,7 +3535,7 @@ fn emit_op_dispatch(
     auth_http: &[(String, HttpAuthScheme)],
     error_bodies: &[ErrorResponseBody],
     op: &Operation,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     args: &ResolvedArgs,
 ) -> Result<(), CoreError> {
     let has_redirect = success
@@ -3591,7 +3628,7 @@ fn emit_op_dispatch(
         }
         writeln!(out, "    }}").map_err(sink)?;
     }
-    let runtime = ts_operation_runtime(graph, op);
+    let runtime = ts_operation_runtime(lookup, op);
     let idempotency_header = runtime.idempotency_key_header.unwrap_or("Idempotency-Key");
     let request_body_arg = emit_ts_request_body_arg(out, request_body, request_bodies)?;
     let body_arg = if request_body.is_present() {
@@ -3726,7 +3763,8 @@ pub(crate) fn emit_index_with_models(
     UniqueSchemaNames::check(graph, "TypeScript SDK")?;
 
     let ops: Vec<&Operation> = graph.operations.iter().collect();
-    check_params_type_names(graph, &ops)?;
+    let lookup = SchemaLookup::new(graph);
+    check_params_type_names_with(graph, &lookup, &ops)?;
 
     let mut out = String::new();
     out.push_str("export { Client } from \"./client\";\n");
@@ -3747,7 +3785,7 @@ pub(crate) fn emit_index_with_models(
     // `RequestOptions`. Sorted, so index.ts stays byte-stable regardless of graph order.
     let mut params_types: Vec<String> = Vec::new();
     for op in &ops {
-        let shape = ts_operation_shape(op, graph)?;
+        let shape = ts_operation_shape_with_lookup(op, graph, &lookup)?;
         if shape.resolved.has_params() {
             params_types.push(operation_params_type_name(op));
         }

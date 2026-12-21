@@ -58,8 +58,8 @@ use crate::graph::{
     ApiGraph, Field, MediaExample, Operation, Param, Prim, Schema, Type, WellKnown,
 };
 use crate::sdk::emit_common::{
-    operation_auth_alternatives, request_body_models_of, success_responses_of, ApiKeyLocation,
-    HttpAuthScheme, OperationAuthScheme, RequestBodyEncoding,
+    operation_auth_alternatives, request_body_models_inner, success_responses_with, ApiKeyLocation,
+    HttpAuthScheme, OperationAuthScheme, RequestBodyEncoding, SchemaLookup,
 };
 use crate::CoreError;
 
@@ -70,10 +70,10 @@ use super::{
 mod declared;
 
 pub use declared::check_declared_examples;
-pub(crate) use declared::reply_media;
+pub(crate) use declared::{check_declared_examples_with_lookup, reply_media};
 use declared::{
     declared_body, docs_policy, examples_for, field_example, param_example, reply_example,
-    request_origin, response_origin, schema_by_id,
+    request_origin, response_origin, schema_by_id, schema_by_name,
 };
 
 /// The most elements or entries one sampled array or map carries.
@@ -695,9 +695,25 @@ fn member_matches(member: &str, value: &Value) -> bool {
 /// reference, or a scalar sample with no wire form — never as a refusal, because printing a graph
 /// defect as a page note would fail open.
 pub fn sample_operation(op: &Operation, graph: &ApiGraph) -> Result<Sampled, CoreError> {
+    sample_operation_inner(op, graph, None)
+}
+
+pub(crate) fn sample_operation_with_lookup<'g>(
+    op: &Operation,
+    graph: &'g ApiGraph,
+    lookup: &SchemaLookup<'g>,
+) -> Result<Sampled, CoreError> {
+    sample_operation_inner(op, graph, Some(lookup))
+}
+
+fn sample_operation_inner<'g>(
+    op: &Operation,
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
+) -> Result<Sampled, CoreError> {
     let mut params = Vec::new();
     for param in &op.params {
-        match sample_param(op, param, graph)? {
+        match sample_param(op, param, graph, lookup)? {
             Ok(sample) => params.push(sample),
             Err(refusal) if param.required || param.location == "path" => {
                 return Ok(Sampled::Refused(refusal));
@@ -706,8 +722,16 @@ pub fn sample_operation(op: &Operation, graph: &ApiGraph) -> Result<Sampled, Cor
             Err(_) => {}
         }
     }
-    let declared = request_body_models_of(op, graph)?;
-    let policy = docs_policy(op, graph);
+    let policy = op
+        .request_body
+        .as_ref()
+        .and_then(|_| docs_policy(op, graph, lookup));
+    let declared = match lookup {
+        Some(lookup) => lookup.request_body_models_of(op, graph)?,
+        None => request_body_models_inner(op, policy, &|id| {
+            graph.schemas.iter().find(|schema| schema.id == id)
+        })?,
+    };
     let mut bodies = Vec::new();
     let mut refused_bodies = Vec::new();
     for (index, model) in declared.iter().enumerate() {
@@ -720,13 +744,13 @@ pub fn sample_operation(op: &Operation, graph: &ApiGraph) -> Result<Sampled, Cor
             refused_bodies.push(refuse(SampleRefusal::NotJson));
             continue;
         }
-        let schema = schema_by_id(graph, &model.schema_id)?;
+        let schema = schema_by_id(graph, lookup, &model.schema_id)?;
         // The body is the first request example declared for its media type when there is one,
         // and is built from its schema when there is none.
         let example = policy
             .and_then(|policy| examples_for(&policy.request_examples, &model.content_type).next());
         let example_input = example.map(|example| (example, request_origin(op, example)));
-        match body_value(graph, Side::Request, schema, "body", example_input)? {
+        match body_value(graph, lookup, Side::Request, schema, "body", example_input)? {
             Ok((value, unmet)) => bodies.push(SampleBody {
                 content_type: model.content_type.clone(),
                 schema_id: model.schema_id.clone(),
@@ -761,7 +785,7 @@ pub fn sample_operation(op: &Operation, graph: &ApiGraph) -> Result<Sampled, Cor
         }
     }
     let auth = sample_auth(op, graph)?;
-    let reply = success_sample(op, graph, false)?;
+    let reply = success_sample_inner(op, graph, lookup, false)?;
     Ok(Sampled::Sample(OperationSample {
         params,
         bodies,
@@ -778,10 +802,11 @@ pub fn sample_operation(op: &Operation, graph: &ApiGraph) -> Result<Sampled, Cor
 /// Only scalars with the default serialization style are sampled: an array, object or
 /// non-default-style parameter has a wire form the plan would have to restate, and restating it is
 /// how a test starts asserting its own encoder instead of the SDK's.
-fn sample_param(
+fn sample_param<'g>(
     op: &Operation,
     param: &Param,
-    graph: &ApiGraph,
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
 ) -> Result<Result<SampleParam, SampleRefusal>, CoreError> {
     // A serialization stated as its location's default is the default: `simple` for a path or
     // header parameter, `form` for a query or cookie one, with `explode` true only for `form`.
@@ -812,14 +837,14 @@ fn sample_param(
         }));
     }
     let subject = format!("{}.{}", param.location, param.name);
-    if let Err(refusal) = scalar_parameter(param, graph, &subject)? {
+    if let Err(refusal) = scalar_parameter(param, graph, lookup, &subject)? {
         return Ok(Err(refusal));
     }
     // The parameter is its declared example when it declares one, and is built from its type and
     // constraints when it declares none.
-    let mut sampler = Sampler::new(graph, Side::Request);
+    let mut sampler = Sampler::new(graph, lookup, Side::Request);
     let outcome = if let Some(text) = &param.example {
-        param_example(graph, op, param, text, &subject)?
+        param_example(graph, lookup, op, param, text, &subject)?
     } else {
         let restriction = Restriction {
             constraints: &param.constraints,
@@ -842,7 +867,7 @@ fn sample_param(
     // `pattern`; a built value records every keyword the graph does not model.
     if param.example.is_none() {
         unmet.extend(
-            unmodelled_keywords(param, graph)
+            unmodelled_keywords(param, graph, lookup)
                 .into_iter()
                 .map(|constraint| UnmetConstraint {
                     subject: subject.clone(),
@@ -886,7 +911,11 @@ const VALIDATION_KEYWORDS: &[&str] = &[
 /// raw schema, so what is left restricts the value without the sampler knowing how. A string enum
 /// that is the parameter's own type, and an exclusive-bound flag with no bound beside it, restrict
 /// nothing more.
-fn unmodelled_keywords(param: &Param, graph: &ApiGraph) -> Vec<&'static str> {
+fn unmodelled_keywords<'g>(
+    param: &Param,
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
+) -> Vec<&'static str> {
     let Some(raw) = param
         .openapi_fields
         .iter()
@@ -895,7 +924,7 @@ fn unmodelled_keywords(param: &Param, graph: &ApiGraph) -> Vec<&'static str> {
     else {
         return Vec::new();
     };
-    let enum_is_the_type = matches!(resolved(&param.schema, graph), Some(Type::Enum(_)));
+    let enum_is_the_type = matches!(resolved(&param.schema, graph, lookup), Some(Type::Enum(_)));
     VALIDATION_KEYWORDS
         .iter()
         .copied()
@@ -909,14 +938,22 @@ fn unmodelled_keywords(param: &Param, graph: &ApiGraph) -> Vec<&'static str> {
 }
 
 /// A type through its named aliases; `None` for a dangling or circular reference.
-fn resolved<'g>(ty: &'g Type, graph: &'g ApiGraph) -> Option<&'g Type> {
+fn resolved<'a>(
+    ty: &'a Type,
+    graph: &'a ApiGraph,
+    lookup: Option<&SchemaLookup<'a>>,
+) -> Option<&'a Type> {
     let mut ty = ty;
     let mut seen = BTreeSet::new();
     while let Type::Named(id) = ty {
         if !seen.insert(id.as_str()) {
             return None;
         }
-        ty = &graph.schemas.iter().find(|schema| &schema.id == id)?.body;
+        ty = &match lookup {
+            Some(lookup) => lookup.by_id(id),
+            None => graph.schemas.iter().find(|schema| &schema.id == id),
+        }?
+        .body;
     }
     Some(ty)
 }
@@ -925,9 +962,10 @@ fn resolved<'g>(ty: &'g Type, graph: &'g ApiGraph) -> Option<&'g Type> {
 ///
 /// That is also why `Param::item_constraints` is never read here: item constraints exist only on an
 /// array or map parameter, and such a parameter is refused before any value is sampled.
-fn scalar_parameter(
+fn scalar_parameter<'g>(
     param: &Param,
-    graph: &ApiGraph,
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
     subject: &str,
 ) -> Result<Result<(), SampleRefusal>, CoreError> {
     let mut ty = &param.schema;
@@ -935,11 +973,7 @@ fn scalar_parameter(
     loop {
         match ty {
             Type::Named(id) => {
-                let schema = graph
-                    .schemas
-                    .iter()
-                    .find(|schema| &schema.id == id)
-                    .ok_or_else(|| dangling(id))?;
+                let schema = schema_by_id(graph, lookup, id)?;
                 if !seen.insert(id.as_str()) {
                     return Ok(Err(SampleRefusal::Recursive {
                         subject: subject.to_string(),
@@ -1013,12 +1047,27 @@ pub(crate) fn credential_of(scheme: &OperationAuthScheme) -> SampleAuth {
 /// # Errors
 ///
 /// Returns the shared helpers' error for contradictory responses, or a dangling success model.
-pub(crate) fn success_sample(
+pub(crate) fn success_sample_with_lookup<'g>(
     op: &Operation,
-    graph: &ApiGraph,
+    graph: &'g ApiGraph,
+    lookup: &SchemaLookup<'g>,
     omit_optional: bool,
 ) -> Result<SuccessOutcome, CoreError> {
-    let success = success_responses_of(op, graph)?;
+    success_sample_inner(op, graph, Some(lookup), omit_optional)
+}
+
+fn success_sample_inner<'g>(
+    op: &Operation,
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
+    omit_optional: bool,
+) -> Result<SuccessOutcome, CoreError> {
+    let success = match lookup {
+        Some(lookup) => lookup.success_responses_of(op)?,
+        None => success_responses_with(op, &|id| {
+            graph.schemas.iter().find(|schema| schema.id == id)
+        })?,
+    };
     if success.has_binary_body() {
         return Ok(SuccessOutcome::NoReply);
     }
@@ -1046,25 +1095,22 @@ pub(crate) fn success_sample(
             example: None,
         }));
     };
-    let schema = graph
-        .schemas
-        .iter()
-        .find(|schema| schema.name == model)
-        .ok_or_else(|| CoreError::SdkGen {
-            message: format!(
-                "operation '{}' success model '{model}' is not a graph schema",
-                op.id
-            ),
-        })?;
+    let schema = schema_by_name(graph, lookup, &model).ok_or_else(|| CoreError::SdkGen {
+        message: format!(
+            "operation '{}' success model '{model}' is not a graph schema",
+            op.id
+        ),
+    })?;
     let subject = format!("response.{status}");
     // The reply is the first response example declared for its status and media type when there
     // is one, and is built from its schema when there is none.
-    let example = reply_example(op, graph, status);
+    let example = reply_example(op, graph, lookup, status);
     let declared = example.map(|example| (example, response_origin(op, status, example)));
-    let (value, mut unmet) = match body_value(graph, Side::Response, schema, &subject, declared)? {
-        Ok(sampled) => sampled,
-        Err(refusal) => return Ok(SuccessOutcome::Refused(refusal)),
-    };
+    let (value, mut unmet) =
+        match body_value(graph, lookup, Side::Response, schema, &subject, declared)? {
+            Ok(sampled) => sampled,
+            Err(refusal) => return Ok(SuccessOutcome::Refused(refusal)),
+        };
     let (value, field) = if omit_optional {
         let (Some(field), Some(object)) = (omitted_field(&schema.body), value.as_object()) else {
             return Ok(SuccessOutcome::NoReply);
@@ -1103,10 +1149,11 @@ pub(crate) fn success_sample(
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] for a dangling error model reference.
-pub(crate) fn error_payload(
+pub(crate) fn error_payload_with_lookup<'g>(
     op: &Operation,
     status: u16,
-    graph: &ApiGraph,
+    graph: &'g ApiGraph,
+    lookup: &SchemaLookup<'g>,
 ) -> Result<Result<String, SampleRefusal>, CoreError> {
     let envelope = || {
         json!({
@@ -1114,7 +1161,7 @@ pub(crate) fn error_payload(
             "slug": "contract_test_error",
         })
     };
-    let value = match error_body_sample(op, status, graph)? {
+    let value = match error_body_sample_with_lookup(op, status, graph, lookup)? {
         Some(Ok((value, _))) => value,
         None => envelope(),
         Some(Err(refusal)) => return Ok(Err(refusal)),
@@ -1128,15 +1175,16 @@ pub(crate) type BodySample = Result<(Value, Vec<UnmetConstraint>), SampleRefusal
 /// The declared body of one error status — its declared example when it declares one, else a value
 /// built from its schema, by the one rule every body follows — with the constraints it leaves
 /// unmet; `None` when the status declares no body. A contract case refuses with it
-/// ([`error_payload`]); a docs typed-error sample prints none at all.
+/// ([`error_payload_with_lookup`]); a docs typed-error sample prints none at all.
 ///
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] for a body that names a schema the graph does not carry.
-pub(crate) fn error_body_sample(
+pub(crate) fn error_body_sample_with_lookup<'g>(
     op: &Operation,
     status: u16,
-    graph: &ApiGraph,
+    graph: &'g ApiGraph,
+    lookup: &SchemaLookup<'g>,
 ) -> Result<Option<BodySample>, CoreError> {
     let Some(body) = op
         .responses
@@ -1146,13 +1194,14 @@ pub(crate) fn error_body_sample(
     else {
         return Ok(None);
     };
-    let schema = schema_by_id(graph, &body.ref_id)?;
+    let schema = schema_by_id(graph, Some(lookup), &body.ref_id)?;
     // A declared example for the status is the body, exactly as a success reply's is.
-    let example = reply_example(op, graph, status);
+    let example = reply_example(op, graph, Some(lookup), status);
     let declared = example.map(|example| (example, response_origin(op, status, example)));
     let subject = format!("error.{status}");
     Ok(Some(body_value(
         graph,
+        Some(lookup),
         Side::Response,
         schema,
         &subject,
@@ -1163,18 +1212,19 @@ pub(crate) fn error_body_sample(
 /// The value of a request body or a reply, and the constraints it leaves unmet: its declared
 /// example (with the text naming where it is declared) when it declares one, and a value built
 /// from its schema when it declares none — the one rule every input follows.
-fn body_value(
-    graph: &ApiGraph,
+fn body_value<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
     side: Side,
-    schema: &Schema,
+    schema: &'g Schema,
     subject: &str,
     declared: Option<(&MediaExample, String)>,
 ) -> Result<Result<(Value, Vec<UnmetConstraint>), SampleRefusal>, CoreError> {
     if let Some((example, origin)) = declared {
-        let value = declared_body(graph, side, example, schema, subject, &origin)?;
+        let value = declared_body(graph, lookup, side, example, schema, subject, &origin)?;
         return Ok(value.map(|value| (value, Vec::new())));
     }
-    let mut sampler = Sampler::new(graph, side);
+    let mut sampler = Sampler::new(graph, lookup, side);
     let value = sampler.root(schema, subject)?;
     Ok(value.map(|value| (value, sampler.unmet)))
 }
@@ -1303,8 +1353,9 @@ impl Restriction<'static> {
 /// The result of sampling one value: the value, a refusal, or a graph error.
 type Outcome = Result<Result<Value, SampleRefusal>, CoreError>;
 
-struct Sampler<'g> {
+struct Sampler<'g, 'l> {
     graph: &'g ApiGraph,
+    lookup: Option<&'l SchemaLookup<'g>>,
     side: Side,
     visiting: BTreeSet<String>,
     /// The constraints the value sampled so far leaves unmet, in the order they were met.
@@ -1314,10 +1365,11 @@ struct Sampler<'g> {
     frames: Vec<(&'g Schema, String)>,
 }
 
-impl<'g> Sampler<'g> {
-    fn new(graph: &'g ApiGraph, side: Side) -> Self {
+impl<'g, 'l> Sampler<'g, 'l> {
+    fn new(graph: &'g ApiGraph, lookup: Option<&'l SchemaLookup<'g>>, side: Side) -> Self {
         Self {
             graph,
+            lookup,
             side,
             visiting: BTreeSet::new(),
             unmet: Vec::new(),
@@ -1354,10 +1406,17 @@ impl<'g> Sampler<'g> {
             .strip_prefix(root.as_str())
             .and_then(|rest| rest.strip_prefix('.'))
             .unwrap_or(path);
-        Ok(
-            field_example(self.graph, self.side, schema, inside, field, text, path)?
-                .map(|value| (value, Vec::new())),
-        )
+        Ok(field_example(
+            self.graph,
+            self.lookup,
+            self.side,
+            schema,
+            inside,
+            field,
+            text,
+            path,
+        )?
+        .map(|value| (value, Vec::new())))
     }
 
     /// Sample one value and hand back the constraints it alone leaves unmet, leaving the sampler's
@@ -1455,12 +1514,7 @@ impl<'g> Sampler<'g> {
         match ty {
             // A reference carries the constraints of the input that names it down to its body.
             Type::Named(id) => {
-                let schema = self
-                    .graph
-                    .schemas
-                    .iter()
-                    .find(|schema| &schema.id == id)
-                    .ok_or_else(|| dangling(id))?;
+                let schema = schema_by_id(self.graph, self.lookup, id)?;
                 if !self.visiting.insert(id.clone()) {
                     return Ok(Err(SampleRefusal::Recursive {
                         subject: subject.to_string(),
@@ -1577,7 +1631,7 @@ impl<'g> Sampler<'g> {
         subject: &str,
         depth: usize,
     ) -> Outcome {
-        let keys = match key_domain(self.graph, key, subject)? {
+        let keys = match key_domain(self.graph, self.lookup, key, subject)? {
             Ok(keys) => keys,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -1687,8 +1741,9 @@ impl<'g> Sampler<'g> {
 }
 
 /// The keys a map's key type admits, through named aliases.
-fn key_domain(
-    graph: &ApiGraph,
+fn key_domain<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
     key: &Type,
     subject: &str,
 ) -> Result<Result<KeyDomain, SampleRefusal>, CoreError> {
@@ -1706,7 +1761,7 @@ fn key_domain(
             }
             Type::Enum(members) => return Ok(Ok(KeyDomain::Members(members.clone()))),
             Type::Named(id) => {
-                let schema = schema_by_id(graph, id)?;
+                let schema = schema_by_id(graph, lookup, id)?;
                 if !seen.insert(id.as_str()) {
                     return Ok(Err(SampleRefusal::MapKey {
                         subject: subject.to_string(),

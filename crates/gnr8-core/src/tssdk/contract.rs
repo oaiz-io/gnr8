@@ -16,11 +16,11 @@ use std::fmt::Write as _;
 use serde_json::Value;
 
 use crate::graph::{ApiGraph, Operation, Type};
-use crate::sdk::emit_common::{success_responses_of, CallInputs, Qualify};
+use crate::sdk::emit_common::{CallInputs, Qualify, SchemaLookup};
 use crate::verify::{CaseOutcome, ContractCase, ContractTestPlan, DecodedField};
 use crate::CoreError;
 
-use super::callsite::{render_call, ts_key, ts_object};
+use super::callsite::{render_call_with_lookup, ts_key, ts_object};
 use super::emit::{is_ident, return_admits_undefined, ts_string_literal};
 use super::ERROR_TYPE;
 
@@ -45,10 +45,11 @@ pub(crate) fn emit_contract_test(
     if plan.is_empty() {
         return Ok(None);
     }
+    let lookup = SchemaLookup::new(graph);
     let mut cases = String::new();
     for case in &plan.cases {
         let op = operation(graph, &case.operation_id)?;
-        cases.push_str(&emit_case(graph, op, case)?);
+        cases.push_str(&emit_case(graph, &lookup, op, case)?);
     }
     let mut out = String::new();
     let _ = write!(
@@ -212,9 +213,15 @@ function assertApiError(caught: unknown, status: number): void {{
     )
 }
 
-fn emit_case(graph: &ApiGraph, op: &Operation, case: &ContractCase) -> Result<String, CoreError> {
-    let site = render_call(
+fn emit_case(
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    op: &Operation,
+    case: &ContractCase,
+) -> Result<String, CoreError> {
+    let site = render_call_with_lookup(
         graph,
+        lookup,
         op,
         &CallInputs {
             params: &case.params,
@@ -246,7 +253,7 @@ fn emit_case(graph: &ApiGraph, op: &Operation, case: &ContractCase) -> Result<St
             writeln!(out, "      void result;").map_err(sink)?;
             emit_wire_assertions(&mut out, case)?;
             if let Some(field) = field {
-                emit_field_assertion(&mut out, graph, op, case, field)?;
+                emit_field_assertion(&mut out, lookup, op, case, field)?;
             }
         }
         CaseOutcome::TypedError { status } | CaseOutcome::Redirect { status } => {
@@ -301,7 +308,7 @@ fn emit_wire_assertions(out: &mut String, case: &ContractCase) -> Result<(), Cor
 
 fn emit_field_assertion(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     case: &ContractCase,
     field: &DecodedField,
@@ -312,12 +319,12 @@ fn emit_field_assertion(
     else {
         return Ok(());
     };
-    if !model_has_field(graph, model, &field.json_name) {
+    if !model_has_field(lookup, model, &field.json_name) {
         return Ok(());
     }
     // A method that can resolve to `undefined` returns `Model | undefined`, so the read below is
     // only well-typed once the case has asserted the reply decoded.
-    if return_admits_undefined(&success_responses_of(op, graph)?) {
+    if return_admits_undefined(&lookup.success_responses_of(op)?) {
         writeln!(out, "      if (result === undefined) {{").map_err(sink)?;
         writeln!(
             out,
@@ -353,11 +360,9 @@ fn emit_field_assertion(
     Ok(())
 }
 
-fn model_has_field(graph: &ApiGraph, model: &str, json_name: &str) -> bool {
-    graph
-        .schemas
-        .iter()
-        .find(|schema| schema.name == model)
+fn model_has_field(lookup: &SchemaLookup<'_>, model: &str, json_name: &str) -> bool {
+    lookup
+        .by_name(model)
         .is_some_and(|schema| match &schema.body {
             Type::Object(fields) => fields.iter().any(|field| field.json_name == json_name),
             _ => false,

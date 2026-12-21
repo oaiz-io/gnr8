@@ -14,8 +14,8 @@ use crate::graph::{
     WellKnown,
 };
 use crate::sdk::emit_common::{
-    media_family, reply_wire_media_type, request_body_models_of, response_media_type, MediaFamily,
-    RequestBodyEncoding,
+    media_family, reply_wire_media_type, response_media_type, MediaFamily, RequestBodyEncoding,
+    SchemaLookup,
 };
 use crate::CoreError;
 
@@ -24,23 +24,42 @@ use super::{
     satisfies, DeclaredLimit, KeyDomain, SampleRefusal, Side, MAX_SAFE_INTEGER, UNCONSTRAINED,
 };
 
-pub(super) fn schema_by_id<'g>(graph: &'g ApiGraph, id: &str) -> Result<&'g Schema, CoreError> {
-    graph
-        .schemas
-        .iter()
-        .find(|schema| schema.id == id)
-        .ok_or_else(|| dangling(id))
+pub(super) fn schema_by_id<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
+    id: &str,
+) -> Result<&'g Schema, CoreError> {
+    match lookup {
+        Some(lookup) => lookup.by_id(id),
+        None => graph.schemas.iter().find(|schema| schema.id == id),
+    }
+    .ok_or_else(|| dangling(id))
+}
+
+pub(super) fn schema_by_name<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
+    name: &str,
+) -> Option<&'g Schema> {
+    match lookup {
+        Some(lookup) => lookup.by_name(name),
+        None => graph.schemas.iter().find(|schema| schema.name == name),
+    }
 }
 
 /// The operation's documentation policy: the first one naming it, as every other reader takes it.
 pub(super) fn docs_policy<'g>(
     op: &Operation,
     graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
 ) -> Option<&'g OperationDocsPolicy> {
-    graph
-        .operation_docs
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
+    match lookup {
+        Some(lookup) => lookup.docs_policy(&op.id),
+        None => graph
+            .operation_docs
+            .iter()
+            .find(|policy| policy.operation_id == op.id),
+    }
 }
 
 /// The declared examples for one media type, in declared order.
@@ -80,10 +99,11 @@ fn is_json_media(content_type: &str) -> bool {
 pub(super) fn reply_example<'g>(
     op: &Operation,
     graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
     status: u16,
 ) -> Option<&'g MediaExample> {
     let media = declared_reply_media(op, status).filter(|media| is_json_media(media))?;
-    let docs = docs_policy(op, graph)?
+    let docs = docs_policy(op, graph, lookup)?
         .responses
         .iter()
         .find(|docs| docs.status == status)?;
@@ -112,8 +132,9 @@ pub(super) fn response_origin(op: &Operation, status: u16, example: &MediaExampl
 ///
 /// Returns [`CoreError::InvalidExample`] naming `origin` and the first value inside the example that
 /// breaks the schema, or the graph's own error for a dangling reference.
-pub(super) fn declared_body(
-    graph: &ApiGraph,
+pub(super) fn declared_body<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
     side: Side,
     example: &MediaExample,
     schema: &Schema,
@@ -123,6 +144,7 @@ pub(super) fn declared_body(
     let mut value = example.value.clone();
     match fit(
         graph,
+        lookup,
         side,
         &schema.body,
         &mut value,
@@ -146,8 +168,13 @@ pub(super) fn declared_body(
 ///
 /// Returns [`CoreError::InvalidExample`] naming the schema, the field and the example when the text
 /// is not a value of the field's type or breaks one of its constraints.
-pub(super) fn field_example(
-    graph: &ApiGraph,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading optional prebuilt SchemaLookup alongside field context"
+)]
+pub(super) fn field_example<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
     side: Side,
     schema: &Schema,
     path: &str,
@@ -162,9 +189,11 @@ pub(super) fn field_example(
         ),
         problem: format!("field `{path}` {reason}"),
     };
-    let mut value = parse_example(graph, text, &field.schema, "field")?.map_err(|r| invalid(&r))?;
+    let mut value =
+        parse_example(graph, lookup, text, &field.schema, "field")?.map_err(|r| invalid(&r))?;
     match fit(
         graph,
+        lookup,
         side,
         &field.schema,
         &mut value,
@@ -185,8 +214,9 @@ pub(super) fn field_example(
 /// Returns [`CoreError::InvalidExample`] naming the operation, the parameter, the example and the
 /// file it is declared in when the text is not a value of the parameter's type or breaks one of its
 /// constraints.
-pub(super) fn param_example(
-    graph: &ApiGraph,
+pub(super) fn param_example<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
     op: &Operation,
     param: &Param,
     text: &str,
@@ -200,9 +230,10 @@ pub(super) fn param_example(
         problem: format!("parameter `{}` {reason}", param.name),
     };
     let mut value =
-        parse_example(graph, text, &param.schema, "parameter")?.map_err(|r| invalid(&r))?;
+        parse_example(graph, lookup, text, &param.schema, "parameter")?.map_err(|r| invalid(&r))?;
     match fit(
         graph,
+        lookup,
         Side::Request,
         &param.schema,
         &mut value,
@@ -221,8 +252,9 @@ pub(super) fn param_example(
 ///
 /// The text is a literal and nothing more: it states a scalar. There is no list or object grammar
 /// inside it, so an input whose type is not a scalar has no example the text can state.
-fn parse_example(
-    graph: &ApiGraph,
+fn parse_example<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
     text: &str,
     ty: &Type,
     what: &str,
@@ -233,7 +265,7 @@ fn parse_example(
         if !seen.insert(id.as_str()) {
             return Ok(Err("refers back to itself".to_string()));
         }
-        ty = &schema_by_id(graph, id)?.body;
+        ty = &schema_by_id(graph, lookup, id)?.body;
     }
     let not_scalar = |kind: &str| {
         Err(format!(
@@ -273,29 +305,45 @@ fn parse_example(
 /// input, and the graph's own error for a dangling reference or a request media type the shared
 /// SDK helpers reject.
 pub fn check_declared_examples(graph: &ApiGraph) -> Result<(), CoreError> {
+    let lookup = SchemaLookup::new(graph);
+    check_declared_examples_with_lookup(graph, &lookup)
+}
+
+pub(crate) fn check_declared_examples_with_lookup<'g>(
+    graph: &'g ApiGraph,
+    lookup: &SchemaLookup<'g>,
+) -> Result<(), CoreError> {
     for schema in &graph.schemas {
-        check_field_examples(graph, schema, &schema.body, "")?;
+        check_field_examples(graph, Some(lookup), schema, &schema.body, "")?;
     }
     for op in &graph.operations {
         for param in &op.params {
             if let Some(text) = &param.example {
                 let subject = format!("{}.{}", param.location, param.name);
                 // Only validity is checked here: a refusal is no error.
-                let _ = param_example(graph, op, param, text, &subject)?;
+                let _ = param_example(graph, Some(lookup), op, param, text, &subject)?;
             }
         }
-        let Some(policy) = docs_policy(op, graph) else {
+        let Some(policy) = docs_policy(op, graph, Some(lookup)) else {
             continue;
         };
-        for model in request_body_models_of(op, graph)? {
+        for model in lookup.request_body_models_of(op, graph)? {
             if model.encoding != RequestBodyEncoding::Json {
                 continue;
             }
-            let schema = schema_by_id(graph, &model.schema_id)?;
+            let schema = schema_by_id(graph, Some(lookup), &model.schema_id)?;
             for example in examples_for(&policy.request_examples, &model.content_type) {
                 let origin = request_origin(op, example);
                 // Only validity is checked here: a refusal is no error.
-                let _ = declared_body(graph, Side::Request, example, schema, "body", &origin)?;
+                let _ = declared_body(
+                    graph,
+                    Some(lookup),
+                    Side::Request,
+                    example,
+                    schema,
+                    "body",
+                    &origin,
+                )?;
             }
         }
         for response in &op.responses {
@@ -309,7 +357,7 @@ pub fn check_declared_examples(graph: &ApiGraph) -> Result<(), CoreError> {
             else {
                 continue;
             };
-            let schema = schema_by_id(graph, &body.ref_id)?;
+            let schema = schema_by_id(graph, Some(lookup), &body.ref_id)?;
             let mut media: Vec<String> = response
                 .content_types
                 .iter()
@@ -323,8 +371,15 @@ pub fn check_declared_examples(graph: &ApiGraph) -> Result<(), CoreError> {
             for content_type in &media {
                 for example in examples_for(&docs.examples, content_type) {
                     let origin = response_origin(op, response.status, example);
-                    let _ =
-                        declared_body(graph, Side::Response, example, schema, &subject, &origin)?;
+                    let _ = declared_body(
+                        graph,
+                        Some(lookup),
+                        Side::Response,
+                        example,
+                        schema,
+                        &subject,
+                        &origin,
+                    )?;
                 }
             }
         }
@@ -334,10 +389,11 @@ pub fn check_declared_examples(graph: &ApiGraph) -> Result<(), CoreError> {
 
 /// Check the field examples of one schema body, through inline objects, array items, map values
 /// and union variants. A reference is checked where its own schema is.
-fn check_field_examples(
-    graph: &ApiGraph,
-    schema: &Schema,
-    ty: &Type,
+fn check_field_examples<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
+    schema: &'g Schema,
+    ty: &'g Type,
     prefix: &str,
 ) -> Result<(), CoreError> {
     match ty {
@@ -351,19 +407,29 @@ fn check_field_examples(
                 if let Some(text) = &field.example {
                     // Whether a scalar is a value of its field does not depend on the side, and a
                     // refusal is no error.
-                    let _ =
-                        field_example(graph, Side::Response, schema, &path, field, text, &path)?;
+                    let _ = field_example(
+                        graph,
+                        lookup,
+                        Side::Response,
+                        schema,
+                        &path,
+                        field,
+                        text,
+                        &path,
+                    )?;
                 }
-                check_field_examples(graph, schema, &field.schema, &path)?;
+                check_field_examples(graph, lookup, schema, &field.schema, &path)?;
             }
         }
-        Type::Array(items) => check_field_examples(graph, schema, items, &format!("{prefix}[]"))?,
+        Type::Array(items) => {
+            check_field_examples(graph, lookup, schema, items, &format!("{prefix}[]"))?;
+        }
         Type::Map { value, .. } => {
-            check_field_examples(graph, schema, value, &format!("{prefix}{{}}"))?;
+            check_field_examples(graph, lookup, schema, value, &format!("{prefix}{{}}"))?;
         }
         Type::Union(variants) => {
             for variant in variants {
-                check_field_examples(graph, schema, variant, prefix)?;
+                check_field_examples(graph, lookup, schema, variant, prefix)?;
             }
         }
         Type::Primitive(_) | Type::WellKnown(_) | Type::Enum(_) | Type::Named(_) | Type::Any {} => {
@@ -416,8 +482,9 @@ impl Children {
 /// except `pattern`, which gnr8 never evaluates. The first mismatch, depth first in value order,
 /// wins; a value that also hits a sampler limit is still a mismatch, so an invalid example is never
 /// reported as a mere refusal.
-fn fit(
-    graph: &ApiGraph,
+fn fit<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
     side: Side,
     ty: &Type,
     value: &mut Value,
@@ -439,8 +506,16 @@ fn fit(
         return Ok(mismatch("is null"));
     }
     if let Type::Named(id) = ty {
-        let schema = schema_by_id(graph, id)?;
-        return fit(graph, side, &schema.body, value, constraints, subject);
+        let schema = schema_by_id(graph, lookup, id)?;
+        return fit(
+            graph,
+            lookup,
+            side,
+            &schema.body,
+            value,
+            constraints,
+            subject,
+        );
     }
     if let Err(reason) = fit_number_width(ty, value) {
         return Ok(mismatch(&reason));
@@ -511,7 +586,7 @@ fn fit(
         {
             Ok(declared(DeclaredLimit::DateTime, value))
         }
-        _ => fit_parts(graph, side, ty, value, constraints, subject),
+        _ => fit_parts(graph, lookup, side, ty, value, constraints, subject),
     }
 }
 
@@ -577,8 +652,9 @@ fn integer_value(integer: i128) -> Value {
 /// Check the parts of one declared composite value: array items, map keys and values, object
 /// fields, and the union variant it is. A part restated as an integer ([`fit`]) is restated in
 /// `value`.
-fn fit_parts(
-    graph: &ApiGraph,
+fn fit_parts<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
     side: Side,
     ty: &Type,
     value: &mut Value,
@@ -594,14 +670,14 @@ fn fit_parts(
         (Type::Array(items), Value::Array(elements)) => {
             for (index, element) in elements.iter_mut().enumerate() {
                 let path = format!("{subject}[{index}]");
-                let outcome = fit(graph, side, items, element, &UNCONSTRAINED, &path)?;
+                let outcome = fit(graph, lookup, side, items, element, &UNCONSTRAINED, &path)?;
                 if let Some(mismatch) = children.take(outcome) {
                     return Ok(mismatch);
                 }
             }
         }
         (Type::Map { key, value: item }, Value::Object(entries)) => {
-            match key_domain(graph, key, subject)? {
+            match key_domain(graph, lookup, key, subject)? {
                 Ok(KeyDomain::Strings) => {}
                 Ok(KeyDomain::Members(members)) => {
                     if let Some(name) = entries.keys().find(|name| !members.contains(name)) {
@@ -616,7 +692,7 @@ fn fit_parts(
             }
             for (name, entry) in entries.iter_mut() {
                 let path = format!("{subject}{{{name}}}");
-                let outcome = fit(graph, side, item, entry, &UNCONSTRAINED, &path)?;
+                let outcome = fit(graph, lookup, side, item, entry, &UNCONSTRAINED, &path)?;
                 if let Some(mismatch) = children.take(outcome) {
                     return Ok(mismatch);
                 }
@@ -634,6 +710,7 @@ fn fit_parts(
             for field in fields {
                 let outcome = fit_field(
                     graph,
+                    lookup,
                     side,
                     field,
                     entries.get_mut(&field.json_name),
@@ -650,7 +727,15 @@ fn fit_parts(
                 // Each variant reads its own copy, so a variant that does not match restates
                 // nothing in the value the matching one keeps.
                 let mut attempt = value.clone();
-                match fit(graph, side, variant, &mut attempt, constraints, subject)? {
+                match fit(
+                    graph,
+                    lookup,
+                    side,
+                    variant,
+                    &mut attempt,
+                    constraints,
+                    subject,
+                )? {
                     Fit::Mismatch { .. } => {}
                     found => {
                         *value = attempt;
@@ -677,8 +762,9 @@ fn fit_parts(
 
 /// Check one field of a declared object: present when required, `null` only when nullable, and a
 /// value of the field otherwise.
-fn fit_field(
-    graph: &ApiGraph,
+fn fit_field<'g>(
+    graph: &'g ApiGraph,
+    lookup: Option<&SchemaLookup<'g>>,
     side: Side,
     field: &Field,
     entry: Option<&mut Value>,
@@ -721,6 +807,7 @@ fn fit_field(
         }
         Some(entry) => fit(
             graph,
+            lookup,
             side,
             &field.schema,
             entry,

@@ -3,12 +3,12 @@
 //! Each emitter turns the router-agnostic [`crate::graph::ApiGraph`] into one idiomatic Go source file
 //! matching the `fixtures/goalservice/expected/sdk/{client,models,errors,operations}.go` shape:
 //!
-//! - [`emit_models`]   — one struct per object [`Schema`], one `type X string` newtype + const block
+//! - [`emit_models_with_lookup`] — one struct per object [`Schema`], one `type X string` newtype + const block
 //!   per enum [`Schema`]; Go field names are exported-CamelCase of the json tag (with Go initialisms),
 //!   json tags and pointer representations carry the direction-selected presence/null contract;
 //!   types otherwise follow TARGET-API.md §4.
 //! - [`emit_client`]   — the functional-options `Client` (`NewClient`, `WithHTTPClient`, `WithAPIKey`).
-//! - [`emit_operations`] — the single generic `operations.go` surface: typed methods on `*Client`,
+//! - [`emit_operations_with_lookup`] — the single generic `operations.go` surface: typed methods on `*Client`,
 //!   `context.Context` first, path params as positional string args, a params struct for query-bearing
 //!   ops, a typed body input; each method marshals the body, builds the request, sets `X-API-Key`,
 //!   decodes accepted statuses into the success model and rejected statuses into an [`APIError`].
@@ -26,18 +26,18 @@ use std::fmt::Write as _;
 
 use super::ERROR_TYPE;
 
-use crate::graph::direction::{directions_of, schema_directions, SchemaDirections};
+#[cfg(test)]
+use crate::graph::direction::schema_directions;
+use crate::graph::direction::{directions_of, SchemaDirections};
 use crate::graph::{
     ApiGraph, Field, Operation, PaginationMode, PaginationPolicy, PaginationTermination, Prim,
     RuntimePolicy, Schema, Type, WellKnown,
 };
 use crate::sdk::emit_common::{
-    binary_value_shape, check_path_parameters, error_response_bodies_of, join_path,
-    operation_auth_alternatives, operation_prose, path_tokens, path_tokens_match,
-    quoted_string_literal, request_body_models_of, schema_is_multipart_request, split_words,
-    success_responses_of, ApiKeyLocation, BinaryValueShape, HttpAuthScheme, OperationApiKeyScheme,
-    OperationAuthScheme, PaginationNames, RequestBodyEncoding, RequestBodyModel, SuccessResponses,
-    UniqueSchemaNames,
+    join_path, operation_auth_alternatives, operation_prose, path_tokens, path_tokens_match,
+    quoted_string_literal, split_words, ApiKeyLocation, BinaryValueShape, HttpAuthScheme,
+    OperationApiKeyScheme, OperationAuthScheme, PaginationNames, RequestBodyEncoding,
+    RequestBodyModel, SchemaLookup, SuccessResponses, UniqueSchemaNames,
 };
 use crate::CoreError;
 
@@ -114,6 +114,7 @@ pub(crate) fn operation_method_name(op: &Operation) -> String {
 ///
 /// Returns [`CoreError::SdkGen`] on a dangling `Named` ref, or a [`Type`] the Go target cannot
 /// represent (e.g. [`Type::Union`] — Go has no sum types).
+#[cfg(test)]
 pub(crate) fn go_type(
     schema: &Type,
     nullable: bool,
@@ -122,17 +123,44 @@ pub(crate) fn go_type(
     go_type_in(schema, nullable, graph, "")
 }
 
-/// [`go_type`], with every generated SDK symbol spelled `{qualifier}{Name}`.
+/// [`go_type_lookup`], with every generated SDK symbol spelled `{qualifier}{Name}`.
 ///
-/// The one Go type speller: SDK emission calls it through [`go_type`] with an empty qualifier, so its
+/// The one Go type speller: SDK emission calls it through [`go_type_lookup`] with an empty qualifier, so its
 /// bytes cannot move, and a consumer's code sample calls it with the package qualifier (`"sdk."`).
 /// Only the `Named` leaf is qualified — composites (`[]T`, `map[K]V`, pointers) reach it by
 /// recursion, and standard-library types (`time.Time`) are never generated symbols.
+#[cfg(test)]
 pub(crate) fn go_type_in(
     schema: &Type,
     nullable: bool,
     graph: &ApiGraph,
     qualifier: &str,
+) -> Result<String, CoreError> {
+    go_type_in_lookup(schema, nullable, &SchemaLookup::new(graph), qualifier)
+}
+
+pub(crate) fn go_type_lookup(
+    schema: &Type,
+    nullable: bool,
+    lookup: &SchemaLookup<'_>,
+) -> Result<String, CoreError> {
+    go_type_in_lookup(schema, nullable, lookup, "")
+}
+
+pub(crate) fn go_type_in_lookup(
+    schema: &Type,
+    nullable: bool,
+    lookup: &SchemaLookup<'_>,
+    qualifier: &str,
+) -> Result<String, CoreError> {
+    go_type_in_with(schema, nullable, qualifier, &|id| lookup.by_id(id))
+}
+
+fn go_type_in_with<'a>(
+    schema: &Type,
+    nullable: bool,
+    qualifier: &str,
+    find_schema: &impl Fn(&str) -> Option<&'a Schema>,
 ) -> Result<String, CoreError> {
     let base = match schema {
         // A base scalar maps to its Go type. Floating-point width is preserved so an OpenAPI number
@@ -143,35 +171,34 @@ pub(crate) fn go_type_in(
         Type::WellKnown(well_known) => go_well_known(well_known).to_string(),
         Type::Array(items) => {
             // Slice elements are never nullable-pointer-wrapped.
-            return Ok(format!("[]{}", go_type_in(items, false, graph, qualifier)?));
+            return Ok(format!(
+                "[]{}",
+                go_type_in_with(items, false, qualifier, find_schema)?
+            ));
         }
         Type::Map { key, value } => {
             let value_type = if matches!(value.as_ref(), Type::Any {}) {
                 "any".to_string()
             } else {
-                go_type_in(value, false, graph, qualifier)?
+                go_type_in_with(value, false, qualifier, find_schema)?
             };
             return Ok(format!(
                 "map[{}]{}",
-                go_type_in(key, false, graph, qualifier)?,
+                go_type_in_with(key, false, qualifier, find_schema)?,
                 value_type
             ));
         }
         Type::Any {} => "map[string]any".to_string(),
         Type::Named(ref_id) => {
-            let target = graph
-                .schemas
-                .iter()
-                .find(|s| &s.id == ref_id)
-                .ok_or_else(|| CoreError::SdkGen {
-                    message: format!("dangling $ref '{ref_id}' is not among graph.schemas"),
-                })?;
+            let target = find_schema(ref_id).ok_or_else(|| CoreError::SdkGen {
+                message: format!("dangling $ref '{ref_id}' is not among graph.schemas"),
+            })?;
             // Both objects and enum newtypes are referenced by their exported Go name; a NULLABLE
             // value ref becomes a pointer.
             return Ok(maybe_pointer(
                 format!("{qualifier}{}", target.name),
                 nullable,
-                is_value_ref(target, graph),
+                is_value_ref(target, find_schema),
             ));
         }
         // An inline (anonymous) object is not emitted as a Go type in this PoC (every object is a
@@ -237,12 +264,16 @@ fn go_well_known(well_known: &WellKnown) -> &'static str {
 /// Enum newtypes and object refs are Go values, as are aliases whose transitive body is a scalar.
 /// Array, map, `any`, and byte-slice aliases already have a native nil representation. The match over
 /// the named schema's neutral body is exhaustive (T-03).
-fn is_value_ref(target: &Schema, graph: &ApiGraph) -> bool {
+fn is_value_ref<'a>(target: &Schema, find_schema: &impl Fn(&str) -> Option<&'a Schema>) -> bool {
     let mut visited = BTreeSet::new();
-    go_type_is_value(&target.body, graph, &mut visited)
+    go_type_is_value(&target.body, find_schema, &mut visited)
 }
 
-fn go_type_is_value(ty: &Type, graph: &ApiGraph, visited: &mut BTreeSet<String>) -> bool {
+fn go_type_is_value<'a>(
+    ty: &Type,
+    find_schema: &impl Fn(&str) -> Option<&'a Schema>,
+    visited: &mut BTreeSet<String>,
+) -> bool {
     match ty {
         Type::Primitive(Prim::Bytes) | Type::Array(_) | Type::Map { .. } | Type::Any {} => false,
         Type::Primitive(_)
@@ -254,11 +285,8 @@ fn go_type_is_value(ty: &Type, graph: &ApiGraph, visited: &mut BTreeSet<String>)
             if !visited.insert(id.clone()) {
                 return true;
             }
-            graph
-                .schemas
-                .iter()
-                .find(|schema| schema.id == *id)
-                .is_none_or(|schema| go_type_is_value(&schema.body, graph, visited))
+            find_schema(id)
+                .is_none_or(|schema| go_type_is_value(&schema.body, find_schema, visited))
         }
     }
 }
@@ -299,16 +327,14 @@ fn field_needs_time(schema: &Type) -> bool {
     }
 }
 
-fn type_needs_time(schema: &Type, graph: &ApiGraph) -> bool {
+fn type_needs_time(schema: &Type, lookup: &SchemaLookup<'_>) -> bool {
     match schema {
         Type::WellKnown(WellKnown::DateTime) => true,
-        Type::Array(items) => type_needs_time(items, graph),
-        Type::Map { key, value } => type_needs_time(key, graph) || type_needs_time(value, graph),
-        Type::Named(ref_id) => graph
-            .schemas
-            .iter()
-            .find(|schema| schema.id == *ref_id)
-            .is_some_and(|schema| type_needs_time(&schema.body, graph)),
+        Type::Array(items) => type_needs_time(items, lookup),
+        Type::Map { key, value } => type_needs_time(key, lookup) || type_needs_time(value, lookup),
+        Type::Named(ref_id) => lookup
+            .by_id(ref_id)
+            .is_some_and(|schema| type_needs_time(&schema.body, lookup)),
         Type::Primitive(_)
         | Type::WellKnown(_)
         | Type::Object(_)
@@ -328,12 +354,23 @@ fn type_needs_time(schema: &Type, graph: &ApiGraph) -> bool {
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] if any field's schema cannot be mapped to a Go type.
+#[cfg(test)]
 pub(crate) fn emit_models(graph: &ApiGraph, package: &str) -> Result<String, CoreError> {
+    let directions = schema_directions(graph);
+    let lookup = SchemaLookup::new(graph);
+    emit_models_with_lookup(graph, &lookup, &directions, package)
+}
+
+pub(crate) fn emit_models_with_lookup(
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
+    package: &str,
+) -> Result<String, CoreError> {
     UniqueSchemaNames::check(graph, "Go SDK")?;
 
     let mut body = String::new();
     let mut needs_time = false;
-    let directions = schema_directions(graph);
 
     let mut first = true;
     for schema in &graph.schemas {
@@ -355,9 +392,9 @@ pub(crate) fn emit_models(graph: &ApiGraph, package: &str) -> Result<String, Cor
                     &mut body,
                     &schema.name,
                     fields,
-                    graph,
-                    schema_is_multipart_request(graph, &schema.id)?,
-                    directions_of(&directions, &schema.id),
+                    lookup,
+                    lookup.schema_is_multipart_request(&schema.id)?,
+                    directions_of(directions, &schema.id),
                 )?;
             }
             Type::Primitive(_)
@@ -366,10 +403,10 @@ pub(crate) fn emit_models(graph: &ApiGraph, package: &str) -> Result<String, Cor
             | Type::Map { .. }
             | Type::Named(_)
             | Type::Any {} => {
-                if type_needs_time(&schema.body, graph) {
+                if type_needs_time(&schema.body, lookup) {
                     needs_time = true;
                 }
-                emit_type_alias(&mut body, &schema.name, &schema.body, graph)?;
+                emit_type_alias(&mut body, &schema.name, &schema.body, lookup)?;
             }
             Type::Union(_) => {
                 return Err(CoreError::SdkGen {
@@ -386,8 +423,8 @@ pub(crate) fn emit_models(graph: &ApiGraph, package: &str) -> Result<String, Cor
     Ok(file(package, &imports, &body))
 }
 
-pub(crate) fn emit_model_schema(
-    graph: &ApiGraph,
+pub(crate) fn emit_model_schema_with_lookup(
+    lookup: &SchemaLookup<'_>,
     package: &str,
     schema: &Schema,
     directions: SchemaDirections,
@@ -406,8 +443,8 @@ pub(crate) fn emit_model_schema(
                 &mut body,
                 &schema.name,
                 fields,
-                graph,
-                schema_is_multipart_request(graph, &schema.id)?,
+                lookup,
+                lookup.schema_is_multipart_request(&schema.id)?,
                 directions,
             )?;
         }
@@ -417,10 +454,10 @@ pub(crate) fn emit_model_schema(
         | Type::Map { .. }
         | Type::Named(_)
         | Type::Any {} => {
-            if type_needs_time(&schema.body, graph) {
+            if type_needs_time(&schema.body, lookup) {
                 needs_time = true;
             }
-            emit_type_alias(&mut body, &schema.name, &schema.body, graph)?;
+            emit_type_alias(&mut body, &schema.name, &schema.body, lookup)?;
         }
         Type::Union(_) => {
             return Err(CoreError::SdkGen {
@@ -440,7 +477,7 @@ fn emit_struct(
     body: &mut String,
     name: &str,
     fields: &[Field],
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     multipart_request: bool,
     directions: SchemaDirections,
 ) -> Result<(), CoreError> {
@@ -451,7 +488,7 @@ fn emit_struct(
             body,
             field.field,
             &field.go_name,
-            graph,
+            lookup,
             multipart_request,
             directions,
         )?;
@@ -498,9 +535,9 @@ fn emit_type_alias(
     body: &mut String,
     name: &str,
     schema: &Type,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<(), CoreError> {
-    let ty = go_type(schema, false, graph)?;
+    let ty = go_type_lookup(schema, false, lookup)?;
     writeln!(body, "type {name} = {ty}").map_err(sink)?;
     Ok(())
 }
@@ -515,30 +552,39 @@ fn emit_struct_field(
     body: &mut String,
     field: &Field,
     go_name: &str,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     multipart_request: bool,
     directions: SchemaDirections,
 ) -> Result<(), CoreError> {
-    let go_ty = go_struct_field_type(field, graph, multipart_request, directions)?;
+    let go_ty = go_struct_field_type_lookup(field, lookup, multipart_request, directions)?;
     let optional = directions.model_field_is_optional(field);
     let tag = json_tag(&field.json_name, optional);
     writeln!(body, "{go_name} {go_ty} {tag}").map_err(sink)?;
     Ok(())
 }
 
-pub(crate) fn go_struct_field_type(
+pub(crate) fn go_struct_field_type_lookup(
     field: &Field,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     multipart_request: bool,
     directions: SchemaDirections,
+) -> Result<String, CoreError> {
+    go_struct_field_type_with(field, multipart_request, directions, &|id| lookup.by_id(id))
+}
+
+fn go_struct_field_type_with<'a>(
+    field: &Field,
+    multipart_request: bool,
+    directions: SchemaDirections,
+    find_schema: &impl Fn(&str) -> Option<&'a Schema>,
 ) -> Result<String, CoreError> {
     let nullable = directions.field_is_nullable(field);
     let optional = directions.model_field_is_optional(field);
     let pointer_representation = nullable || optional;
     let mut go_ty = if multipart_request {
-        go_multipart_field_type(&field.schema, pointer_representation, graph)?
+        go_multipart_field_type(&field.schema, pointer_representation, find_schema)?
     } else {
-        go_type(&field.schema, pointer_representation, graph)?
+        go_type_in_with(&field.schema, pointer_representation, "", find_schema)?
     };
     if optional && nullable {
         go_ty.insert(0, '*');
@@ -546,15 +592,15 @@ pub(crate) fn go_struct_field_type(
     Ok(go_ty)
 }
 
-fn go_multipart_field_type(
+fn go_multipart_field_type<'a>(
     schema: &Type,
     nullable: bool,
-    graph: &ApiGraph,
+    find_schema: &impl Fn(&str) -> Option<&'a Schema>,
 ) -> Result<String, CoreError> {
-    match binary_value_shape(schema, graph)? {
+    match crate::sdk::emit_common::binary_value_shape_with(schema, find_schema)? {
         BinaryValueShape::Single => Ok(maybe_pointer("MultipartFile".to_string(), nullable, true)),
         BinaryValueShape::Repeated => Ok("[]MultipartFile".to_string()),
-        BinaryValueShape::Other => go_type(schema, nullable, graph),
+        BinaryValueShape::Other => go_type_in_with(schema, nullable, "", find_schema),
     }
 }
 
@@ -1306,17 +1352,44 @@ return nil
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] on a dangling body/response `$ref` for any op in the group.
+#[cfg(test)]
 pub(crate) fn emit_operations(
     graph: &ApiGraph,
     package: &str,
     base_path: &str,
     ops: &[&Operation],
 ) -> Result<String, CoreError> {
-    emit_operations_inner(graph, package, base_path, ops, true, true)
+    let lookup = SchemaLookup::new(graph);
+    let directions = schema_directions(graph);
+    emit_operations_inner(
+        graph,
+        &lookup,
+        &directions,
+        package,
+        base_path,
+        ops,
+        true,
+        true,
+    )
 }
 
-pub(crate) fn emit_operations_without_facades(
+pub(crate) fn emit_operations_with_lookup(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
+    package: &str,
+    base_path: &str,
+    ops: &[&Operation],
+) -> Result<String, CoreError> {
+    emit_operations_inner(
+        graph, lookup, directions, package, base_path, ops, true, true,
+    )
+}
+
+pub(crate) fn emit_operations_without_facades_with_lookup(
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
     package: &str,
     base_path: &str,
     ops: &[&Operation],
@@ -1324,6 +1397,8 @@ pub(crate) fn emit_operations_without_facades(
 ) -> Result<String, CoreError> {
     emit_operations_inner(
         graph,
+        lookup,
+        directions,
         package,
         base_path,
         ops,
@@ -1337,10 +1412,11 @@ pub(crate) fn emit_operations_without_facades(
 /// Returns `None` when no operation needs wire or form/multipart helpers.
 pub(crate) fn emit_shared_request_helpers(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     package: &str,
     ops: &[&Operation],
 ) -> Result<Option<String>, CoreError> {
-    let body_encodings = request_body_encodings(ops, graph)?;
+    let body_encodings = request_body_encodings(ops, graph, lookup)?;
     let needs_wire_helpers = ops.iter().any(|op| operation_needs_wire_helpers(op));
     let needs_body_helpers = body_encodings.iter().any(|encoding| {
         matches!(
@@ -1410,8 +1486,11 @@ fn request_body_operation_imports(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_operations_inner(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
     package: &str,
     base_path: &str,
     ops: &[&Operation],
@@ -1419,16 +1498,16 @@ fn emit_operations_inner(
     include_shared_helpers: bool,
 ) -> Result<String, CoreError> {
     let mut body = String::new();
-    let body_encodings = request_body_encodings(ops, graph)?;
+    let body_encodings = request_body_encodings(ops, graph, lookup)?;
     let mut first = true;
     for op in ops {
         if !first {
             writeln!(body).map_err(sink)?;
         }
         first = false;
-        emit_request_body_choice(&mut body, op, graph)?;
-        emit_operation(&mut body, op, graph, base_path)?;
-        emit_pagination_helpers(&mut body, op, graph)?;
+        emit_request_body_choice(&mut body, op, graph, lookup)?;
+        emit_operation(&mut body, op, graph, lookup, base_path)?;
+        emit_pagination_helpers(&mut body, op, graph, lookup, directions)?;
     }
     let needs_wire_helpers = ops.iter().any(|op| operation_needs_wire_helpers(op));
     if include_shared_helpers {
@@ -1447,7 +1526,7 @@ fn emit_operations_inner(
     // Imports the operation bodies themselves name, derived per operation so an encoding whose
     // plumbing lives entirely in the shared helpers contributes nothing here.
     for op in ops {
-        let models = request_body_models_of(op, graph)?;
+        let models = lookup.request_body_models_of(op, graph)?;
         if models.len() > 1 {
             imports.push("fmt");
         }
@@ -1463,7 +1542,7 @@ fn emit_operations_inner(
         .iter()
         .any(|op| op.request_body.is_some() && !op.request_body_required);
     for op in ops {
-        let success = success_responses_of(op, graph)?;
+        let success = lookup.success_responses_of(op)?;
         if success.has_binary_body() {
             needs_io = true;
         }
@@ -1475,7 +1554,7 @@ fn emit_operations_inner(
     if needs_io {
         imports.push("io");
     }
-    imports.extend(query_imports(ops, graph)?);
+    imports.extend(query_imports(ops, lookup)?);
     if include_shared_helpers && needs_wire_helpers {
         imports.extend(WIRE_HELPER_IMPORTS);
     }
@@ -1489,7 +1568,7 @@ fn emit_operations_inner(
     }
     for op in ops {
         for param in op.params.iter().filter(|p| p.location == "path") {
-            if resolves_to_date_time(&param.schema, graph)? {
+            if resolves_to_date_time(&param.schema, lookup)? {
                 imports.push("time");
             }
         }
@@ -1663,8 +1742,9 @@ fn emit_request_body_choice(
     body: &mut String,
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<(), CoreError> {
-    let models = request_body_models_of(op, graph)?;
+    let models = lookup.request_body_models_of(op, graph)?;
     if models.len() < 2 {
         return Ok(());
     }
@@ -1733,6 +1813,7 @@ fn emit_operation(
     body: &mut String,
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     base_path: &str,
 ) -> Result<(), CoreError> {
     let method_name = operation_method_name(op);
@@ -1761,12 +1842,12 @@ fn emit_operation(
 
     // A params struct is emitted (and taken as an arg) only when the op has query params.
     if !request_params.is_empty() {
-        emit_params_struct(body, &method_name, &request_params, graph)?;
+        emit_params_struct(body, &method_name, &request_params, lookup)?;
         writeln!(body).map_err(sink)?;
     }
 
-    let body_models = request_body_models_of(op, graph)?;
-    let success = success_responses_of(op, graph)?;
+    let body_models = lookup.request_body_models_of(op, graph)?;
+    let success = lookup.success_responses_of(op)?;
     let auth_alternatives = operation_auth_alternatives(graph, op)?;
     let auth_schemes = flattened_go_auth_schemes(&auth_alternatives);
     let auth_headers: Vec<OperationApiKeyScheme> = auth_schemes
@@ -1814,7 +1895,7 @@ fn emit_operation(
         args.push(format!(
             "{} {}",
             lower_camel(&p.name),
-            go_type(&p.schema, false, graph)?
+            go_type_lookup(&p.schema, false, lookup)?
         ));
     }
     if !request_params.is_empty() {
@@ -1847,6 +1928,7 @@ fn emit_operation(
         body,
         op,
         graph,
+        lookup,
         base_path,
         &path_params,
         &query_params,
@@ -1890,7 +1972,7 @@ fn go_pagination_reads_items(policy: &PaginationPolicy) -> bool {
 /// Emit the slice expression a pagination helper reads items from, ONCE per helper body.
 ///
 /// A page field that is both optional and nullable is a pointer to the slice
-/// ([`go_struct_field_type`]), and neither `len` nor `range` applies to one. Binding a plain slice
+/// ([`go_struct_field_type_lookup`]), and neither `len` nor `range` applies to one. Binding a plain slice
 /// keeps every read site the same statement it is for a bare `[]T`, and makes an absent-or-null page
 /// terminate the walk exactly as an empty one does. A field at depth zero already IS the slice, so it
 /// is named directly and the generated helper is unchanged.
@@ -1927,8 +2009,10 @@ fn emit_pagination_helpers(
     body: &mut String,
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
 ) -> Result<(), CoreError> {
-    let Some(policy) = pagination_policy_for(graph, op) else {
+    let Some(policy) = lookup.pagination_policy(&op.id) else {
         return Ok(());
     };
     let method_name = operation_method_name(op);
@@ -1936,8 +2020,8 @@ fn emit_pagination_helpers(
         pages: pages_name,
         iterate: items_name,
     } = pagination_names(&method_name);
-    let info = go_pagination_info(graph, op, policy)?;
-    let PaginationArgs { args, call_args } = go_pagination_args(op, graph)?;
+    let info = go_pagination_info_with_lookup(lookup, directions, op, policy)?;
+    let PaginationArgs { args, call_args } = go_pagination_args(op, graph, lookup)?;
 
     writeln!(body).map_err(sink)?;
     writeln!(
@@ -2171,18 +2255,25 @@ struct PaginationArgs {
     call_args: Vec<String>,
 }
 
-fn go_pagination_args(op: &Operation, graph: &ApiGraph) -> Result<PaginationArgs, CoreError> {
+fn go_pagination_args(
+    op: &Operation,
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+) -> Result<PaginationArgs, CoreError> {
     let method_name = operation_method_name(op);
     let ordered_path_params = ordered_path_params(op)?;
     let request_params: Vec<&crate::graph::Param> =
         op.params.iter().filter(|p| p.location != "path").collect();
-    let body_models = request_body_models_of(op, graph)?;
+    let body_models = lookup.request_body_models_of(op, graph)?;
 
     let mut args = vec!["ctx context.Context".to_string()];
     let mut call_args = vec!["ctx".to_string()];
     for p in ordered_path_params {
         let ident = lower_camel(&p.name);
-        args.push(format!("{ident} {}", go_type(&p.schema, false, graph)?));
+        args.push(format!(
+            "{ident} {}",
+            go_type_lookup(&p.schema, false, lookup)?
+        ));
         call_args.push(ident);
     }
     if !request_params.is_empty() {
@@ -2204,23 +2295,22 @@ fn go_pagination_args(op: &Operation, graph: &ApiGraph) -> Result<PaginationArgs
     Ok(PaginationArgs { args, call_args })
 }
 
-pub(super) fn go_pagination_info(
-    graph: &ApiGraph,
+pub(super) fn go_pagination_info_with_lookup(
+    lookup: &SchemaLookup<'_>,
+    all_directions: &BTreeMap<&str, SchemaDirections>,
     op: &Operation,
     policy: &PaginationPolicy,
 ) -> Result<GoPaginationInfo, CoreError> {
     validate_go_pagination_params(op, policy)?;
-    let success = success_responses_of(op, graph)?;
+    let success = lookup.success_responses_of(op)?;
     let page_type = success.body_model.ok_or_else(|| CoreError::SdkGen {
         message: format!(
             "pagination policy for operation '{}' requires a JSON success response model",
             op.id
         ),
     })?;
-    let schema = graph
-        .schemas
-        .iter()
-        .find(|schema| schema.name == page_type)
+    let schema = lookup
+        .by_name(&page_type)
         .ok_or_else(|| CoreError::SdkGen {
             message: format!(
                 "pagination policy for operation '{}' references missing response model '{}'",
@@ -2252,10 +2342,13 @@ pub(super) fn go_pagination_info(
             ),
         });
     };
-    let schema_directions = schema_directions(graph);
-    let directions = directions_of(&schema_directions, &schema.id);
-    let items_pointer_depth =
-        go_pointer_depth(&go_struct_field_type(items, graph, false, directions)?);
+    let directions = directions_of(all_directions, &schema.id);
+    let items_pointer_depth = go_pointer_depth(&go_struct_field_type_with(
+        items,
+        false,
+        directions,
+        &|id| lookup.by_id(id),
+    )?);
     let (next_cursor_field, next_cursor_pointer_depth) = if let Some(next_cursor) =
         policy.next_cursor_field.as_deref()
     {
@@ -2268,15 +2361,19 @@ pub(super) fn go_pagination_info(
                     op.id, next_cursor
                 ),
             })?;
-        let pointer_depth =
-            go_pointer_depth(&go_struct_field_type(field, graph, false, directions)?);
+        let pointer_depth = go_pointer_depth(&go_struct_field_type_with(
+            field,
+            false,
+            directions,
+            &|id| lookup.by_id(id),
+        )?);
         (Some(exported(&field.json_name)), pointer_depth)
     } else {
         (None, 0)
     };
     Ok(GoPaginationInfo {
         page_type,
-        item_type: go_type(item_schema, false, graph)?,
+        item_type: go_type_lookup(item_schema, false, lookup)?,
         item_schema: (**item_schema).clone(),
         items_field: exported(&items.json_name),
         items_pointer_depth,
@@ -2289,13 +2386,6 @@ pub(super) fn go_pagination_info(
 /// can spell the same number of indirections.
 pub(crate) fn go_pointer_depth(go_type: &str) -> usize {
     go_type.bytes().take_while(|byte| *byte == b'*').count()
-}
-
-fn pagination_policy_for<'a>(graph: &'a ApiGraph, op: &Operation) -> Option<&'a PaginationPolicy> {
-    graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
 }
 
 fn go_query_param<'a>(
@@ -2508,6 +2598,7 @@ fn emit_request_dispatch(
     body: &mut String,
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     base_path: &str,
     path_params: &[&str],
     query_params: &[&crate::graph::Param],
@@ -2519,7 +2610,7 @@ fn emit_request_dispatch(
     auth_queries: &[OperationApiKeyScheme],
     auth_http: &[(String, HttpAuthScheme)],
 ) -> Result<(), CoreError> {
-    let body_models = request_body_models_of(op, graph)?;
+    let body_models = lookup.request_body_models_of(op, graph)?;
     let has_body = !body_models.is_empty();
     let has_decode = success.body_model.is_some();
     let has_binary = success.has_binary_body();
@@ -2536,7 +2627,7 @@ fn emit_request_dispatch(
     }
 
     // URL construction: baseURL + absolute path with path params interpolated.
-    emit_url(body, op, graph, base_path, path_params)?;
+    emit_url(body, op, lookup, base_path, path_params)?;
     emit_go_auth_selection(body, &op.id, auth_alternatives)?;
 
     // Request build.
@@ -2590,7 +2681,7 @@ fn emit_request_dispatch(
             // a string at the call site (the conversion is the identity for string fields, keeping the
             // all-string fixture byte-identical). The required path reads the value directly; the
             // optional path dereferences the pointer inside the nil-guard.
-            let value_ty = go_type(&p.schema, false, graph)?;
+            let value_ty = go_type_lookup(&p.schema, false, lookup)?;
             let accessor = if p.required {
                 format!("params.{field}")
             } else {
@@ -2620,7 +2711,7 @@ fn emit_request_dispatch(
                 }
                 writeln!(body, "}}").map_err(sink)?;
             } else {
-                let expr = query_string_expr(&p.schema, &value_ty, &accessor, graph)?;
+                let expr = query_string_expr(&p.schema, &value_ty, &accessor, lookup)?;
                 writeln!(body, "q.Set(\"{}\", {expr})", p.name).map_err(sink)?;
                 if p.allow_reserved {
                     writeln!(
@@ -2676,7 +2767,7 @@ fn emit_request_dispatch(
         writeln!(body, "req.URL.RawQuery = encodeWireQuery(q, {reserved})").map_err(sink)?;
     }
 
-    emit_header_and_cookie_params(body, header_params, cookie_params, graph)?;
+    emit_header_and_cookie_params(body, header_params, cookie_params, lookup)?;
 
     // Auth headers.
     for header in auth_headers {
@@ -2751,7 +2842,7 @@ fn emit_request_dispatch(
         writeln!(body, "}}").map_err(sink)?;
     }
 
-    let runtime = go_operation_runtime(graph, op);
+    let runtime = go_operation_runtime(lookup, op);
     let idempotency_header = runtime.idempotency_key_header.unwrap_or("Idempotency-Key");
     // Execute.
     writeln!(body, "resp, err := c.do(req, runtimeRequestOptions{{").map_err(sink)?;
@@ -2797,7 +2888,7 @@ fn emit_request_dispatch(
         )
         .map_err(sink)?;
     }
-    emit_error_decode(body, op, graph)?;
+    emit_error_decode(body, op, lookup)?;
     writeln!(body, "}}").map_err(sink)?;
 
     // 2xx → read binary success bodies or decode JSON only for statuses that declare that body.
@@ -2943,21 +3034,17 @@ struct GoOperationRuntime<'a> {
     idempotency_key_header: Option<&'a str>,
 }
 
-fn go_operation_runtime<'a>(graph: &'a ApiGraph, op: &Operation) -> GoOperationRuntime<'a> {
-    graph
-        .operation_runtime
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
-        .map_or(
-            GoOperationRuntime {
-                idempotent: false,
-                idempotency_key_header: None,
-            },
-            |policy| GoOperationRuntime {
-                idempotent: policy.idempotent,
-                idempotency_key_header: policy.idempotency_key_header.as_deref(),
-            },
-        )
+fn go_operation_runtime<'a>(lookup: &SchemaLookup<'a>, op: &Operation) -> GoOperationRuntime<'a> {
+    lookup.runtime_policy(&op.id).map_or(
+        GoOperationRuntime {
+            idempotent: false,
+            idempotency_key_header: None,
+        },
+        |policy| GoOperationRuntime {
+            idempotent: policy.idempotent,
+            idempotency_key_header: policy.idempotency_key_header.as_deref(),
+        },
+    )
 }
 
 fn go_status_match(expr: &str, statuses: &[u16]) -> String {
@@ -2973,8 +3060,12 @@ fn go_status_match(expr: &str, statuses: &[u16]) -> String {
 
 /// Emit the non-2xx error-decode block: read raw bytes once, parse generic JSON once, decode any
 /// explicit status error schema, then return a populated `*APIError`.
-fn emit_error_decode(body: &mut String, op: &Operation, graph: &ApiGraph) -> Result<(), CoreError> {
-    let error_bodies = error_response_bodies_of(op, graph)?;
+fn emit_error_decode(
+    body: &mut String,
+    op: &Operation,
+    lookup: &SchemaLookup<'_>,
+) -> Result<(), CoreError> {
+    let error_bodies = lookup.error_response_bodies_of(op)?;
     writeln!(body, "rawBody, _ := io.ReadAll(resp.Body)").map_err(sink)?;
     writeln!(body, "var jsonBody any").map_err(sink)?;
     writeln!(body, "if len(rawBody) > 0 {{").map_err(sink)?;
@@ -3028,10 +3119,10 @@ fn query_string_expr(
     schema: &Type,
     value_ty: &str,
     accessor: &str,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<String, CoreError> {
     if matches!(schema, Type::Named(_))
-        && type_resolves_to_enum(schema, graph, &mut BTreeSet::new())?
+        && type_resolves_to_enum(schema, lookup, &mut BTreeSet::new())?
     {
         return Ok(format!("string({accessor})"));
     }
@@ -3053,7 +3144,7 @@ fn query_string_expr(
 
 fn type_resolves_to_enum(
     schema: &Type,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     visited: &mut BTreeSet<String>,
 ) -> Result<bool, CoreError> {
     match schema {
@@ -3066,14 +3157,10 @@ fn type_resolves_to_enum(
                     ),
                 });
             }
-            let target = graph
-                .schemas
-                .iter()
-                .find(|schema| &schema.id == ref_id)
-                .ok_or_else(|| CoreError::SdkGen {
-                    message: format!("dangling $ref '{ref_id}' is not among graph.schemas"),
-                })?;
-            let result = type_resolves_to_enum(&target.body, graph, visited);
+            let target = lookup.by_id(ref_id).ok_or_else(|| CoreError::SdkGen {
+                message: format!("dangling $ref '{ref_id}' is not among graph.schemas"),
+            })?;
+            let result = type_resolves_to_enum(&target.body, lookup, visited);
             visited.remove(ref_id);
             result
         }
@@ -3106,11 +3193,14 @@ fn query_extra_import(value_ty: &str) -> Option<&'static str> {
 /// Scans every query param of every operation in the file; returns the sorted, de-duplicated set of
 /// imports beyond the always-present request-plumbing set. For the all-string fixture this is empty,
 /// so the import block (and the whole file) stays byte-identical (WR-02).
-fn query_imports(ops: &[&Operation], graph: &ApiGraph) -> Result<Vec<&'static str>, CoreError> {
+fn query_imports(
+    ops: &[&Operation],
+    lookup: &SchemaLookup<'_>,
+) -> Result<Vec<&'static str>, CoreError> {
     let mut extra: BTreeSet<&'static str> = BTreeSet::new();
     for op in ops {
         for p in op.params.iter().filter(|p| p.location != "path") {
-            let value_ty = go_type(&p.schema, false, graph)?;
+            let value_ty = go_type_lookup(&p.schema, false, lookup)?;
             if let Some(imp) = query_extra_import(&value_ty) {
                 extra.insert(imp);
             }
@@ -3152,13 +3242,13 @@ fn emit_header_and_cookie_params(
     body: &mut String,
     header_params: &[&crate::graph::Param],
     cookie_params: &[&crate::graph::Param],
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<(), CoreError> {
     for param in header_params {
-        emit_non_query_parameter(body, param, graph, "header")?;
+        emit_non_query_parameter(body, param, lookup, "header")?;
     }
     for param in cookie_params {
-        emit_non_query_parameter(body, param, graph, "cookie")?;
+        emit_non_query_parameter(body, param, lookup, "cookie")?;
     }
     Ok(())
 }
@@ -3166,7 +3256,7 @@ fn emit_header_and_cookie_params(
 fn emit_non_query_parameter(
     body: &mut String,
     param: &crate::graph::Param,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     location: &str,
 ) -> Result<(), CoreError> {
     let field = exported(&param.name);
@@ -3196,8 +3286,8 @@ fn emit_non_query_parameter(
         }
         writeln!(body, "}}").map_err(sink)?;
     } else {
-        let value_type = go_type(&param.schema, false, graph)?;
-        let value = query_string_expr(&param.schema, &value_type, &accessor, graph)?;
+        let value_type = go_type_lookup(&param.schema, false, lookup)?;
+        let value = query_string_expr(&param.schema, &value_type, &accessor, lookup)?;
         if location == "header" {
             writeln!(
                 body,
@@ -3309,10 +3399,11 @@ return fmt.Sprint(value)
 fn request_body_encodings(
     ops: &[&Operation],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<Vec<RequestBodyEncoding>, CoreError> {
     let mut encodings = Vec::new();
     for op in ops {
-        for body in request_body_models_of(op, graph)? {
+        for body in lookup.request_body_models_of(op, graph)? {
             encodings.push(body.encoding);
         }
     }
@@ -3607,7 +3698,7 @@ return err
 fn emit_url(
     body: &mut String,
     op: &Operation,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     base_path: &str,
     path_params: &[&str],
 ) -> Result<(), CoreError> {
@@ -3624,7 +3715,7 @@ fn emit_url(
             ),
         });
     }
-    check_path_parameters(op, graph)?;
+    lookup.check_path_parameters(op)?;
 
     if tokens.is_empty() {
         writeln!(body, "reqURL := c.baseURL + \"{abs}\"").map_err(sink)?;
@@ -3639,7 +3730,7 @@ fn emit_url(
         let placeholder = format!("{{{token}}}");
         format_str = format_str.replace(&placeholder, "%s");
         // WR-04: percent-encode the value so it cannot inject extra path/query segments.
-        args.push(path_segment_expr(op, token, graph)?);
+        args.push(path_segment_expr(op, token, lookup)?);
     }
     writeln!(
         body,
@@ -3653,7 +3744,11 @@ fn emit_url(
 /// The escaped text of one path segment: the argument as the wire spells it — a `date-time` in
 /// RFC 3339, the format the client sends a `date-time` query or header value in; any other value as
 /// `fmt.Sprint` prints it — percent-encoded by `wireEscape`, the rule the page prints the path with.
-fn path_segment_expr(op: &Operation, token: &str, graph: &ApiGraph) -> Result<String, CoreError> {
+fn path_segment_expr(
+    op: &Operation,
+    token: &str,
+    lookup: &SchemaLookup<'_>,
+) -> Result<String, CoreError> {
     let param = op
         .params
         .iter()
@@ -3665,7 +3760,7 @@ fn path_segment_expr(op: &Operation, token: &str, graph: &ApiGraph) -> Result<St
             ),
         })?;
     let ident = lower_camel(token);
-    let text = match resolve_path_alias(&param.schema, graph)? {
+    let text = match resolve_path_alias(&param.schema, lookup)? {
         Type::WellKnown(WellKnown::DateTime) => format!("{ident}.Format(time.RFC3339Nano)"),
         Type::Primitive(Prim::Float { bits }) => {
             format!(
@@ -3679,15 +3774,18 @@ fn path_segment_expr(op: &Operation, token: &str, graph: &ApiGraph) -> Result<St
 }
 
 /// Whether `schema`, through any chain of named aliases, is a `date-time` — a `time.Time` in Go.
-fn resolves_to_date_time(schema: &Type, graph: &ApiGraph) -> Result<bool, CoreError> {
+fn resolves_to_date_time(schema: &Type, lookup: &SchemaLookup<'_>) -> Result<bool, CoreError> {
     Ok(matches!(
-        resolve_path_alias(schema, graph)?,
+        resolve_path_alias(schema, lookup)?,
         Type::WellKnown(WellKnown::DateTime)
     ))
 }
 
 /// The type `schema` names through any chain of named aliases.
-fn resolve_path_alias<'g>(schema: &'g Type, graph: &'g ApiGraph) -> Result<&'g Type, CoreError> {
+fn resolve_path_alias<'g>(
+    schema: &'g Type,
+    lookup: &SchemaLookup<'g>,
+) -> Result<&'g Type, CoreError> {
     let mut current = schema;
     let mut visited = BTreeSet::new();
     while let Type::Named(ref_id) = current {
@@ -3698,10 +3796,8 @@ fn resolve_path_alias<'g>(schema: &'g Type, graph: &'g ApiGraph) -> Result<&'g T
                 ),
             });
         }
-        current = &graph
-            .schemas
-            .iter()
-            .find(|schema| &schema.id == ref_id)
+        current = &lookup
+            .by_id(ref_id)
             .ok_or_else(|| CoreError::SdkGen {
                 message: format!("dangling $ref '{ref_id}' is not among graph.schemas"),
             })?
@@ -3715,7 +3811,7 @@ fn emit_params_struct(
     body: &mut String,
     method_name: &str,
     query_params: &[&crate::graph::Param],
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<(), CoreError> {
     writeln!(
         body,
@@ -3729,7 +3825,7 @@ fn emit_params_struct(
         // fields, an OPTIONAL query param is always a pointer so the SDK can distinguish "unset" from
         // "empty string" when encoding the query (matches expected/sdk ListGoalsParams: `Cursor
         // *string`, required `Aggregation string`). Use the value Go type, then pointer-wrap when optional.
-        let value_ty = go_type(&p.schema, false, graph)?;
+        let value_ty = go_type_lookup(&p.schema, false, lookup)?;
         let go_ty = if p.required {
             value_ty
         } else {

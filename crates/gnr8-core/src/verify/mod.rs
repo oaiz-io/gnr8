@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::graph::{ApiGraph, Operation, Type};
 use crate::sdk::emit_common::{
-    media_family, reply_wire_media_type, request_body_models_of, response_media_type, MediaFamily,
+    media_family, reply_wire_media_type, response_media_type, MediaFamily, SchemaLookup,
 };
 use crate::CoreError;
 
@@ -31,8 +31,11 @@ pub use sample::{
     check_declared_examples, sample_operation, satisfies, DeclaredLimit, OperationSample,
     RefusedBody, SampleRefusal, Sampled, SuccessOutcome, SuccessSample, UnmetConstraint, Violation,
 };
-pub(crate) use sample::{credential_of, error_body_sample, reply_media};
-use sample::{error_payload, success_sample};
+pub(crate) use sample::{
+    check_declared_examples_with_lookup, credential_of, error_body_sample_with_lookup, reply_media,
+    sample_operation_with_lookup,
+};
+use sample::{error_payload_with_lookup, success_sample_with_lookup};
 
 /// The largest number of cases one target's contract test may carry.
 pub const CONTRACT_TEST_CASE_CAP: usize = 24;
@@ -339,12 +342,13 @@ impl SampleBody {
     ///
     /// Returns [`CoreError::SdkGen`] when the selection is not among the operation's declared
     /// representations, or the declarations themselves are rejected.
-    pub(crate) fn declared_content_type(
+    pub(crate) fn declared_content_type_with_lookup(
         &self,
         op: &Operation,
         graph: &ApiGraph,
+        lookup: &SchemaLookup<'_>,
     ) -> Result<String, CoreError> {
-        let declared = request_body_models_of(op, graph)?;
+        let declared = lookup.request_body_models_of(op, graph)?;
         declared
             .get(self.selection)
             .map(|model| model.content_type.clone())
@@ -566,7 +570,8 @@ impl ContractTestPlan {
 /// [`CoreError::InvalidExample`] for a declared example that is not a value of its input
 /// ([`check_declared_examples`]).
 pub fn plan_contract_tests(graph: &ApiGraph) -> Result<ContractTestPlan, CoreError> {
-    check_declared_examples(graph)?;
+    let lookup = SchemaLookup::new(graph);
+    check_declared_examples_with_lookup(graph, &lookup)?;
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut refused: Vec<RefusedSample> = Vec::new();
     for op in &graph.operations {
@@ -575,7 +580,7 @@ pub fn plan_contract_tests(graph: &ApiGraph) -> Result<ContractTestPlan, CoreErr
             scope,
             reason,
         };
-        match sample_operation(op, graph)? {
+        match sample_operation_with_lookup(op, graph, &lookup)? {
             // A refused required input: the planner skips the operation, exactly as the docs page
             // prints the refusal instead of a call — and counts it.
             Sampled::Refused(reason) => refused.push(refuse(RefusedScope::Operation, reason)),
@@ -601,7 +606,7 @@ pub fn plan_contract_tests(graph: &ApiGraph) -> Result<ContractTestPlan, CoreErr
                 if let SuccessOutcome::Refused(reason) = &sample.reply {
                     refused.push(refuse(RefusedScope::SuccessReply, reason.clone()));
                 }
-                let candidate = Candidate::build(op, graph, sample)?;
+                let candidate = Candidate::build(op, graph, &lookup, sample)?;
                 // A sampled reply with no wire form drives no case — counted, never lost.
                 if let Some(reason) = &candidate.reply_refusal {
                     refused.push(refuse(RefusedScope::SuccessReply, reason.clone()));
@@ -616,8 +621,12 @@ pub fn plan_contract_tests(graph: &ApiGraph) -> Result<ContractTestPlan, CoreErr
         let mut selected = match class {
             ContractCaseClass::RequestShape => request_shape_cases(&candidates),
             ContractCaseClass::BodySelection => body_selection_cases(&candidates),
-            ContractCaseClass::ResponseDecode => response_decode_cases(&candidates, graph)?,
-            ContractCaseClass::TypedError => typed_error_cases(&candidates, graph, &mut refused)?,
+            ContractCaseClass::ResponseDecode => {
+                response_decode_cases(&candidates, graph, &lookup)?
+            }
+            ContractCaseClass::TypedError => {
+                typed_error_cases(&candidates, graph, &lookup, &mut refused)?
+            }
             ContractCaseClass::Auth => auth_cases(&candidates),
             ContractCaseClass::RedirectPolicy => redirect_cases(&candidates),
         };
@@ -659,9 +668,10 @@ impl<'op> Candidate<'op> {
     fn build(
         op: &'op Operation,
         graph: &ApiGraph,
+        lookup: &SchemaLookup<'_>,
         sample: OperationSample,
     ) -> Result<Self, CoreError> {
-        let declared = request_body_models_of(op, graph)?;
+        let declared = lookup.request_body_models_of(op, graph)?;
         let absolute_path = absolute_path(&graph.base_path, &op.path, &sample.params);
         let (reply_wire, reply_refusal) = match &sample.reply {
             SuccessOutcome::Sample(success) => match success_reply(op, success) {
@@ -803,6 +813,7 @@ fn body_selection_cases(candidates: &[Candidate<'_>]) -> Vec<ContractCase> {
 fn response_decode_cases(
     candidates: &[Candidate<'_>],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<Vec<ContractCase>, CoreError> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut cases = Vec::new();
@@ -830,7 +841,9 @@ fn response_decode_cases(
                 field: success.field.clone(),
             },
         ));
-        if let SuccessOutcome::Sample(absent) = success_sample(candidate.op, graph, true)? {
+        if let SuccessOutcome::Sample(absent) =
+            success_sample_with_lookup(candidate.op, graph, lookup, true)?
+        {
             // The present reply of the same schema and media type had a wire form, so this one has
             // one too; the arm is unreachable rather than a lost case.
             let Ok(reply) = success_reply(candidate.op, &absent) else {
@@ -851,9 +864,10 @@ fn response_decode_cases(
     Ok(cases)
 }
 
-fn typed_error_cases(
+fn typed_error_cases<'g>(
     candidates: &[Candidate<'_>],
-    graph: &ApiGraph,
+    graph: &'g ApiGraph,
+    lookup: &SchemaLookup<'g>,
     refused: &mut Vec<RefusedSample>,
 ) -> Result<Vec<ContractCase>, CoreError> {
     let mut seen: BTreeSet<u16> = BTreeSet::new();
@@ -883,7 +897,7 @@ fn typed_error_cases(
             }
             // A declared error model with no sample skips this case and leaves the status
             // unclaimed, so a later operation that declares it can still supply one.
-            let payload = match error_payload(candidate.op, status, graph)? {
+            let payload = match error_payload_with_lookup(candidate.op, status, graph, lookup)? {
                 Ok(payload) => payload,
                 Err(reason) => {
                     pending.push(RefusedSample {

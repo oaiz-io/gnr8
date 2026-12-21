@@ -6,7 +6,7 @@
 //! schema's payload position. Nullability never changes presence.
 
 use super::{ApiGraph, Diagnostic, Field, Param, Type};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// The HTTP positions a component schema is reached from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -94,11 +94,10 @@ impl SchemaDirections {
 /// from that schema's own body, which is how a type shared between a request DTO and a response DTO
 /// comes out marked as both.
 pub(crate) fn schema_directions(graph: &ApiGraph) -> BTreeMap<&str, SchemaDirections> {
-    let bodies: BTreeMap<&str, &Type> = graph
-        .schemas
-        .iter()
-        .map(|schema| (schema.id.as_str(), &schema.body))
-        .collect();
+    let mut bodies: HashMap<&str, &Type> = HashMap::with_capacity(graph.schemas.len());
+    for schema in &graph.schemas {
+        bodies.insert(schema.id.as_str(), &schema.body);
+    }
     let mut request_roots: Vec<&str> = Vec::new();
     let mut response_roots: Vec<&str> = Vec::new();
     for op in &graph.operations {
@@ -126,8 +125,8 @@ pub(crate) fn schema_directions(graph: &ApiGraph) -> BTreeMap<&str, SchemaDirect
             super::SchemaUse::Output => response_roots.push(root.schema_id.as_str()),
         }
     }
-    let by_request = reachable_schemas(request_roots, &bodies);
-    let by_response = reachable_schemas(response_roots, &bodies);
+    let by_request = reachable_schemas_fast(request_roots, &bodies);
+    let by_response = reachable_schemas_fast(response_roots, &bodies);
     bodies
         .keys()
         .map(|id| {
@@ -142,22 +141,73 @@ pub(crate) fn schema_directions(graph: &ApiGraph) -> BTreeMap<&str, SchemaDirect
         .collect()
 }
 
-/// Map every component schema to the consumers that transitively reach it.
+/// Dense index and `$ref` adjacency list over one [`ApiGraph`]'s schemas.
 ///
-/// This uses the same roots and reference walk as [`schema_directions`]. Keeping the walk here means
-/// change gating cannot disagree with the generation projection about what one schema reaches.
-pub(crate) fn schema_consumers(graph: &ApiGraph) -> SchemaConsumers<'_> {
-    let bodies: BTreeMap<&str, &Type> = graph
-        .schemas
-        .iter()
-        .map(|schema| (schema.id.as_str(), &schema.body))
-        .collect();
-    let mut operations: BTreeMap<&str, BTreeSet<usize>> = bodies
-        .keys()
-        .map(|schema_id| (*schema_id, BTreeSet::new()))
-        .collect();
-    for (index, operation) in graph.operations.iter().enumerate() {
-        let mut roots = Vec::new();
+/// Collapses duplicate schema ids with last-write-wins semantics so multi-source reachability walks
+/// run in `O(V + E)` without re-traversing schema ASTs or string maps.
+pub(crate) struct SchemaAdjacency<'a> {
+    id_to_index: HashMap<&'a str, usize>,
+    ids: Vec<&'a str>,
+    adj: Vec<Vec<usize>>,
+}
+
+impl<'a> SchemaAdjacency<'a> {
+    pub(crate) fn build(graph: &'a ApiGraph) -> Self {
+        let mut id_to_index: HashMap<&str, usize> = HashMap::with_capacity(graph.schemas.len());
+        let mut ids: Vec<&str> = Vec::with_capacity(graph.schemas.len());
+        let mut bodies: Vec<&Type> = Vec::with_capacity(graph.schemas.len());
+        for schema in &graph.schemas {
+            let id = schema.id.as_str();
+            if let Some(&slot) = id_to_index.get(id) {
+                bodies[slot] = &schema.body;
+            } else {
+                let slot = ids.len();
+                id_to_index.insert(id, slot);
+                ids.push(id);
+                bodies.push(&schema.body);
+            }
+        }
+
+        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(ids.len());
+        let mut raw_refs: Vec<&str> = Vec::new();
+        for body in &bodies {
+            raw_refs.clear();
+            collect_named_refs(body, &mut raw_refs);
+            let mut neighbors = Vec::with_capacity(raw_refs.len());
+            for target in &raw_refs {
+                if let Some(&slot) = id_to_index.get(target) {
+                    neighbors.push(slot);
+                }
+            }
+            adj.push(neighbors);
+        }
+
+        Self {
+            id_to_index,
+            ids,
+            adj,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub(crate) fn id_at(&self, slot: usize) -> &'a str {
+        self.ids[slot]
+    }
+
+    pub(crate) fn slot_of(&self, id: &str) -> Option<usize> {
+        self.id_to_index.get(id).copied()
+    }
+
+    /// Append every component schema root referenced directly by `operation` (request bodies,
+    /// parameters, response bodies, and response headers).
+    pub(crate) fn append_operation_roots(
+        &self,
+        operation: &'a crate::graph::Operation,
+        roots: &mut Vec<&'a str>,
+    ) {
         if let Some(body) = &operation.request_body {
             roots.push(body.ref_id.as_str());
         }
@@ -165,30 +215,124 @@ pub(crate) fn schema_consumers(graph: &ApiGraph) -> SchemaConsumers<'_> {
             roots.push(variant.body.ref_id.as_str());
         }
         for param in &operation.params {
-            collect_parameter_refs(param, &bodies, &mut roots);
+            collect_parameter_refs(param, &self.id_to_index, roots);
         }
         for response in &operation.responses {
             if let Some(body) = &response.body {
                 roots.push(body.ref_id.as_str());
             }
             for header in &response.headers {
-                collect_named_refs(&header.schema, &mut roots);
-            }
-        }
-        for schema_id in reachable_schemas(roots, &bodies) {
-            if let Some(consumers) = operations.get_mut(schema_id) {
-                consumers.insert(index);
+                collect_named_refs(&header.schema, roots);
             }
         }
     }
-    let non_http = reachable_schemas(
-        graph
-            .schema_uses
-            .iter()
-            .map(|root| root.schema_id.as_str())
-            .collect(),
-        &bodies,
-    );
+
+    pub(crate) fn reachable_mask_from_ids<'b>(
+        &self,
+        roots: impl IntoIterator<Item = &'b str>,
+    ) -> Vec<bool> {
+        let mut visited = vec![false; self.ids.len()];
+        let mut stack = Vec::new();
+        for root in roots {
+            if let Some(&slot) = self.id_to_index.get(root) {
+                if !visited[slot] {
+                    visited[slot] = true;
+                    stack.push(slot);
+                }
+            }
+        }
+        self.flood(&mut visited, &mut stack);
+        visited
+    }
+
+    pub(crate) fn reachable_mask_from_slots(
+        &self,
+        slots: impl IntoIterator<Item = usize>,
+    ) -> Vec<bool> {
+        let mut visited = vec![false; self.ids.len()];
+        let mut stack = Vec::new();
+        for slot in slots {
+            if slot < visited.len() && !visited[slot] {
+                visited[slot] = true;
+                stack.push(slot);
+            }
+        }
+        self.flood(&mut visited, &mut stack);
+        visited
+    }
+
+    fn flood(&self, visited: &mut [bool], stack: &mut Vec<usize>) {
+        while let Some(slot) = stack.pop() {
+            for &next in &self.adj[slot] {
+                if !visited[next] {
+                    visited[next] = true;
+                    stack.push(next);
+                }
+            }
+        }
+    }
+}
+
+/// Map every component schema to the consumers that transitively reach it.
+///
+/// This uses the same roots and reference walk as [`schema_directions`]. Keeping the walk here means
+/// change gating cannot disagree with the generation projection about what one schema reaches.
+pub(crate) fn schema_consumers(graph: &ApiGraph) -> SchemaConsumers<'_> {
+    let graph_adj = SchemaAdjacency::build(graph);
+    let mut ops_by_schema: Vec<Vec<usize>> = vec![Vec::new(); graph_adj.ids.len()];
+    let mut visited: Vec<u32> = vec![0; graph_adj.ids.len()];
+    let mut stamp: u32 = 0;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut roots: Vec<&str> = Vec::new();
+
+    for (op_index, operation) in graph.operations.iter().enumerate() {
+        roots.clear();
+        graph_adj.append_operation_roots(operation, &mut roots);
+        if roots.is_empty() {
+            continue;
+        }
+        if stamp == u32::MAX {
+            visited.fill(0);
+            stamp = 1;
+        } else {
+            stamp += 1;
+        }
+        stack.clear();
+        for root in &roots {
+            if let Some(&slot) = graph_adj.id_to_index.get(root) {
+                if visited[slot] != stamp {
+                    visited[slot] = stamp;
+                    stack.push(slot);
+                }
+            }
+        }
+        while let Some(slot) = stack.pop() {
+            ops_by_schema[slot].push(op_index);
+            for &next in &graph_adj.adj[slot] {
+                if visited[next] != stamp {
+                    visited[next] = stamp;
+                    stack.push(next);
+                }
+            }
+        }
+    }
+
+    let operations: BTreeMap<&str, BTreeSet<usize>> = graph_adj
+        .ids
+        .iter()
+        .copied()
+        .zip(ops_by_schema)
+        .map(|(id, ops)| (id, ops.into_iter().collect()))
+        .collect();
+
+    let non_http_mask =
+        graph_adj.reachable_mask_from_ids(graph.schema_uses.iter().map(|r| r.schema_id.as_str()));
+    let non_http: BTreeSet<&str> = non_http_mask
+        .into_iter()
+        .enumerate()
+        .filter_map(|(slot, reached)| reached.then_some(graph_adj.ids[slot]))
+        .collect();
+
     SchemaConsumers {
         operations,
         non_http,
@@ -200,12 +344,14 @@ pub(crate) fn schemas_reached_from<'a>(
     graph: &'a ApiGraph,
     roots: Vec<&'a str>,
 ) -> BTreeSet<&'a str> {
-    let bodies: BTreeMap<&str, &Type> = graph
-        .schemas
-        .iter()
-        .map(|schema| (schema.id.as_str(), &schema.body))
-        .collect();
-    reachable_schemas(roots, &bodies)
+    if roots.is_empty() {
+        return BTreeSet::new();
+    }
+    let mut bodies: HashMap<&str, &Type> = HashMap::with_capacity(graph.schemas.len());
+    for schema in &graph.schemas {
+        bodies.insert(schema.id.as_str(), &schema.body);
+    }
+    reachable_schemas_fast(roots, &bodies).into_iter().collect()
 }
 
 /// The diagnostic a source raises for a field whose explicit `null` code gnr8 does not read decides
@@ -279,11 +425,11 @@ pub(crate) fn directions_of(
 ///
 /// A root naming no known schema is skipped: a dangling `$ref` is the lowering's error to report, and
 /// reporting it twice from two places would give one defect two messages.
-fn reachable_schemas<'a>(
+fn reachable_schemas_fast<'a>(
     mut queue: Vec<&'a str>,
-    bodies: &BTreeMap<&'a str, &'a Type>,
-) -> BTreeSet<&'a str> {
-    let mut reached = BTreeSet::new();
+    bodies: &HashMap<&'a str, &'a Type>,
+) -> HashSet<&'a str> {
+    let mut reached = HashSet::new();
     while let Some(id) = queue.pop() {
         let Some(body) = bodies.get(id).copied() else {
             continue;
@@ -296,27 +442,31 @@ fn reachable_schemas<'a>(
     reached
 }
 
-/// Push every component schema id `ty` references. The match is exhaustive (no `_ =>` arm) so a new
-/// [`Type`] variant fails to compile here until its reachability is stated (T-03).
-fn collect_named_refs<'a>(ty: &'a Type, out: &mut Vec<&'a str>) {
-    match ty {
-        Type::Named(ref_id) => out.push(ref_id.as_str()),
-        Type::Object(fields) => {
-            for field in fields {
-                collect_named_refs(&field.schema, out);
+/// Push every component schema id `ty` references (iterative to stay stack-safe on deeply nested
+/// container types). The match is exhaustive (no `_ =>` arm) so a new [`Type`] variant fails to
+/// compile here until its reachability is stated (T-03).
+pub(crate) fn collect_named_refs<'a>(ty: &'a Type, out: &mut Vec<&'a str>) {
+    let mut stack = vec![ty];
+    while let Some(current) = stack.pop() {
+        match current {
+            Type::Named(ref_id) => out.push(ref_id.as_str()),
+            Type::Object(fields) => {
+                for field in fields.iter().rev() {
+                    stack.push(&field.schema);
+                }
             }
-        }
-        Type::Array(items) => collect_named_refs(items, out),
-        Type::Map { key, value } => {
-            collect_named_refs(key, out);
-            collect_named_refs(value, out);
-        }
-        Type::Union(variants) => {
-            for variant in variants {
-                collect_named_refs(variant, out);
+            Type::Array(items) => stack.push(items),
+            Type::Map { key, value } => {
+                stack.push(value);
+                stack.push(key);
             }
+            Type::Union(variants) => {
+                for variant in variants.iter().rev() {
+                    stack.push(variant);
+                }
+            }
+            Type::Primitive(_) | Type::WellKnown(_) | Type::Enum(_) | Type::Any {} => {}
         }
-        Type::Primitive(_) | Type::WellKnown(_) | Type::Enum(_) | Type::Any {} => {}
     }
 }
 
@@ -327,25 +477,25 @@ fn collect_named_refs<'a>(ty: &'a Type, out: &mut Vec<&'a str>) {
 /// is data, not an `OpenAPI` Reference Object, and must not turn an otherwise consumerless schema into
 /// an operation-scoped schema. Visit only the typed schema and the exact schema-bearing positions of
 /// the preserved Parameter/Content Objects.
-fn collect_parameter_refs<'a>(
+fn collect_parameter_refs<'a, V>(
     parameter: &'a Param,
-    bodies: &BTreeMap<&'a str, &'a Type>,
+    known_ids: &HashMap<&'a str, V>,
     out: &mut Vec<&'a str>,
 ) {
     collect_named_refs(&parameter.schema, out);
     if let Some(content) = &parameter.openapi_content {
-        collect_content_schema_refs(content, bodies, out);
+        collect_content_schema_refs(content, known_ids, out);
     }
     for (name, value) in &parameter.openapi_fields {
         if name == "schema" {
-            collect_json_schema_refs(value, bodies, out);
+            collect_json_schema_refs(value, known_ids, out);
         }
     }
 }
 
-fn collect_content_schema_refs<'a>(
+fn collect_content_schema_refs<'a, V>(
     value: &serde_json::Value,
-    bodies: &BTreeMap<&'a str, &'a Type>,
+    known_ids: &HashMap<&'a str, V>,
     out: &mut Vec<&'a str>,
 ) {
     let Some(content) = value.as_object() else {
@@ -353,7 +503,7 @@ fn collect_content_schema_refs<'a>(
     };
     for media in content.values() {
         if let Some(schema) = media.get("schema") {
-            collect_json_schema_refs(schema, bodies, out);
+            collect_json_schema_refs(schema, known_ids, out);
         }
     }
 }
@@ -363,9 +513,9 @@ fn collect_content_schema_refs<'a>(
 /// Map keys under `properties`/`$defs` are identifiers, so a property literally named `example` or
 /// `$ref` remains intact while its schema value is walked. Unknown keywords and `x-*` payloads stay
 /// opaque instead of acquiring structural meaning by accident.
-fn collect_json_schema_refs<'a>(
+fn collect_json_schema_refs<'a, V>(
     value: &serde_json::Value,
-    bodies: &BTreeMap<&'a str, &'a Type>,
+    known_ids: &HashMap<&'a str, V>,
     out: &mut Vec<&'a str>,
 ) {
     match value {
@@ -374,7 +524,7 @@ fn collect_json_schema_refs<'a>(
                 .get("$ref")
                 .and_then(serde_json::Value::as_str)
                 .and_then(super::split_local_component_ref)
-                .and_then(|(name, _)| bodies.get_key_value(name.as_str()))
+                .and_then(|(name, _)| known_ids.get_key_value(name.as_str()))
             {
                 out.push(id);
             }
@@ -393,13 +543,13 @@ fn collect_json_schema_refs<'a>(
                 "unevaluatedProperties",
             ] {
                 if let Some(child) = schema.get(keyword) {
-                    collect_json_schema_refs(child, bodies, out);
+                    collect_json_schema_refs(child, known_ids, out);
                 }
             }
             for keyword in ["allOf", "anyOf", "oneOf", "prefixItems"] {
                 if let Some(children) = schema.get(keyword).and_then(serde_json::Value::as_array) {
                     for child in children {
-                        collect_json_schema_refs(child, bodies, out);
+                        collect_json_schema_refs(child, known_ids, out);
                     }
                 }
             }
@@ -413,7 +563,7 @@ fn collect_json_schema_refs<'a>(
             ] {
                 if let Some(children) = schema.get(keyword).and_then(serde_json::Value::as_object) {
                     for child in children.values() {
-                        collect_json_schema_refs(child, bodies, out);
+                        collect_json_schema_refs(child, known_ids, out);
                     }
                 }
             }
@@ -422,7 +572,7 @@ fn collect_json_schema_refs<'a>(
             // Draft-04 tuple validation allowed an array in `items`; strings in legacy
             // `dependencies` are harmless leaves here.
             for item in items {
-                collect_json_schema_refs(item, bodies, out);
+                collect_json_schema_refs(item, known_ids, out);
             }
         }
         serde_json::Value::Null

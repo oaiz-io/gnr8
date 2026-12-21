@@ -5,14 +5,14 @@
 //! formatter; `black`/`autopep8` are third-party — AGENTS.md rule 2): every emitter produces
 //! already-correct, significant-whitespace Python directly.
 //!
-//! - [`emit_models`]   — one Pydantic v2 `BaseModel` per object [`Schema`] by default (or one
-//!   `@dataclass` in dataclass mode), plus one `class X(str, enum.Enum)` per named enum [`Schema`];
-//!   Python types follow [`py_type`].
+//! - [`emit_models_with_style`] — one Pydantic v2 `BaseModel` per object `Schema` by default (or one
+//!   `@dataclass` in dataclass mode), plus one `class X(str, enum.Enum)` per named enum `Schema`;
+//!   Python types follow [`py_type_lookup`].
 //! - [`emit_client`]   — the injectable `urllib.request.OpenerDirector`-backed `Client` (Task 3).
 //! - [`emit_errors`]   — the typed `ApiError(Exception)` (Task 3).
-//! - [`emit_operations`] / [`emit_init`] — the per-operation methods + the re-export surface (Task 3).
+//! - [`emit_operations_with_style_and_lookup`] / `emit_init` — the per-operation methods + the re-export surface (Task 3).
 //!
-//! THE LOAD-BEARING DIVERGENCE from the Go twin lives in [`py_type`]: where `go_type` returns an error
+//! THE LOAD-BEARING DIVERGENCE from the Go twin lives in [`py_type_lookup`]: where `go_type` returns an error
 //! for [`Type::Union`], inline [`Type::Enum`], and inline [`Type::Object`] (Go has no sum types and the
 //! Go target only emits named DTOs), Python *can* express sum/inline types, so `py_type` MUST map a
 //! union to `Union[..]` and an inline enum to `Literal[..]`. The match over [`Type`] stays exhaustive —
@@ -35,12 +35,10 @@ use crate::graph::{
 };
 use crate::sdk::emit_common::PaginationNames;
 use crate::sdk::emit_common::{
-    binary_value_shape, check_path_parameters, error_response_bodies_of, is_json_object_key,
-    join_path, operation_auth_alternatives, operation_prose, path_tokens, path_tokens_match,
-    quoted_string_literal, request_body_models_of, schema_is_multipart_request, split_words,
-    success_responses_of, ApiKeyLocation, BinaryValueShape, HttpAuthScheme, OperationApiKeyScheme,
-    OperationAuthScheme, RequestBodyEncoding, RequestBodyModel, SuccessResponses,
-    UniqueSchemaNames,
+    is_json_object_key, join_path, operation_auth_alternatives, operation_prose, path_tokens,
+    path_tokens_match, quoted_string_literal, split_words, ApiKeyLocation, BinaryValueShape,
+    HttpAuthScheme, OperationApiKeyScheme, OperationAuthScheme, RequestBodyEncoding,
+    RequestBodyModel, SchemaLookup, SuccessResponses, UniqueSchemaNames,
 };
 use crate::sdk::model_style::PyModelStyle;
 use crate::CoreError;
@@ -81,7 +79,7 @@ fn import_block(sections: &[Vec<String>]) -> String {
 /// `order_by_type` order (the SCREAMING `TYPE_CHECKING` constant first, then the capitalized names
 /// alphabetically). Returns `None` when the file references no `typing` name (so no line is emitted and
 /// no unused import lands — F401). `Dict`/`List` are deliberately absent: those map to the PEP 585
-/// builtins `dict`/`list` (see [`py_type`]), which need no import.
+/// builtins `dict`/`list` (see [`py_type_lookup`]), which need no import.
 fn typing_import_line(m: &ModelImports) -> Option<String> {
     let mut names: Vec<&str> = Vec::new();
     if m.type_checking {
@@ -289,7 +287,7 @@ const PY_KEYWORDS: &[&str] = &[
     "with", "yield",
 ];
 
-/// Builtin identifiers emitted by [`py_type`] in model annotations.
+/// Builtin identifiers emitted by [`py_type_lookup`] in model annotations.
 ///
 /// A class field binds its name in the class namespace. Reusing one of these names can therefore
 /// change how Pydantic or `typing.get_type_hints` resolves the field's own postponed annotation (for
@@ -465,12 +463,12 @@ fn pydantic_field_rhs(field: &Field, ident: &str, has_default: bool) -> String {
 /// Keep nullability in the type hint while using the default solely for key absence.
 fn optional_default_hint(
     field: &Field,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     directions: SchemaDirections,
     multipart_file_schema: bool,
 ) -> Result<String, CoreError> {
     let nullable = directions.field_is_nullable(field);
-    let hint = py_model_field_type(&field.schema, nullable, graph, multipart_file_schema)?;
+    let hint = py_model_field_type(&field.schema, nullable, lookup, multipart_file_schema)?;
     if nullable {
         Ok(hint)
     } else {
@@ -481,13 +479,13 @@ fn optional_default_hint(
 fn pydantic_default_suffix(
     field: &Field,
     ident: &str,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     directions: SchemaDirections,
     multipart_file_schema: bool,
 ) -> Result<String, CoreError> {
     Ok(format!(
         "{}{}",
-        optional_default_hint(field, graph, directions, multipart_file_schema)?,
+        optional_default_hint(field, lookup, directions, multipart_file_schema)?,
         pydantic_field_rhs(field, ident, true)
     ))
 }
@@ -495,7 +493,7 @@ fn pydantic_default_suffix(
 fn pydantic_required_suffix(
     field: &Field,
     ident: &str,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     directions: SchemaDirections,
     multipart_file_schema: bool,
 ) -> Result<String, CoreError> {
@@ -504,7 +502,7 @@ fn pydantic_required_suffix(
         py_model_field_type(
             &field.schema,
             directions.field_is_nullable(field),
-            graph,
+            lookup,
             multipart_file_schema,
         )?,
         pydantic_field_rhs(field, ident, false)
@@ -528,10 +526,27 @@ fn pydantic_required_suffix(
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] on a dangling `Named` ref or an inline [`Type::Object`].
+#[cfg(test)]
 pub(crate) fn py_type(
     schema: &Type,
     nullable: bool,
     graph: &ApiGraph,
+) -> Result<String, CoreError> {
+    py_type_lookup(schema, nullable, &SchemaLookup::new(graph))
+}
+
+fn py_type_lookup(
+    schema: &Type,
+    nullable: bool,
+    lookup: &SchemaLookup<'_>,
+) -> Result<String, CoreError> {
+    py_type_with(schema, nullable, &|id| lookup.by_id(id))
+}
+
+fn py_type_with<'a>(
+    schema: &Type,
+    nullable: bool,
+    find_schema: &impl Fn(&str) -> Option<&'a crate::graph::Schema>,
 ) -> Result<String, CoreError> {
     let base = match schema {
         Type::Primitive(prim) => py_primitive(prim).to_string(),
@@ -543,7 +558,7 @@ pub(crate) fn py_type(
         // spelling `ruff` UP006/UP035 require, and import-free. `from __future__ import annotations`
         // keeps every annotation a lazy string, and Pydantic's runtime resolution of `list`/`dict`
         // subscription works on Python 3.9+ (PEP 585), so this stays 3.9-safe.
-        Type::Array(items) => format!("list[{}]", py_type(items, false, graph)?),
+        Type::Array(items) => format!("list[{}]", py_type_with(items, false, find_schema)?),
         Type::Map { key, value } => {
             if !is_json_object_key(key) {
                 return Err(CoreError::SdkGen {
@@ -555,19 +570,15 @@ pub(crate) fn py_type(
             let value_type = if matches!(value.as_ref(), Type::Any {}) {
                 "Any".to_string()
             } else {
-                py_type(value, false, graph)?
+                py_type_with(value, false, find_schema)?
             };
             format!("dict[str, {value_type}]")
         }
         Type::Any {} => "dict[str, Any]".to_string(),
         Type::Named(ref_id) => {
-            let target = graph
-                .schemas
-                .iter()
-                .find(|s| &s.id == ref_id)
-                .ok_or_else(|| CoreError::SdkGen {
-                    message: format!("dangling $ref '{ref_id}' is not among graph.schemas"),
-                })?;
+            let target = find_schema(ref_id).ok_or_else(|| CoreError::SdkGen {
+                message: format!("dangling $ref '{ref_id}' is not among graph.schemas"),
+            })?;
             target.name.clone()
         }
         // An inline enum stays inline as a `Literal[..]` (members in graph-sorted order) — the case the
@@ -580,7 +591,7 @@ pub(crate) fn py_type(
         Type::Union(variants) => {
             let mut parts: Vec<String> = Vec::with_capacity(variants.len());
             for variant in variants {
-                parts.push(py_type(variant, false, graph)?);
+                parts.push(py_type_with(variant, false, find_schema)?);
             }
             format!("Union[{}]", parts.join(", "))
         }
@@ -605,11 +616,11 @@ pub(crate) fn py_type(
 ///
 /// Other aliases retain their existing whole-expression forward reference. Binary payload aliases are
 /// values callers can pass directly and therefore must not bind their public export to a string.
-fn py_alias_type(schema: &Type, graph: &ApiGraph) -> Result<String, CoreError> {
+fn py_alias_type(schema: &Type, lookup: &SchemaLookup<'_>) -> Result<String, CoreError> {
     if matches!(schema, Type::Primitive(Prim::Bytes)) {
         Ok("bytes".to_string())
     } else {
-        Ok(py_string_literal(&py_type(schema, false, graph)?))
+        Ok(py_string_literal(&py_type_lookup(schema, false, lookup)?))
     }
 }
 
@@ -621,17 +632,17 @@ fn py_alias_type(schema: &Type, graph: &ApiGraph) -> Result<String, CoreError> {
 fn py_model_field_type(
     schema: &Type,
     nullable: bool,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     multipart_file_schema: bool,
 ) -> Result<String, CoreError> {
     let base = if multipart_file_schema {
-        match binary_value_shape(schema, graph)? {
+        match lookup.binary_value_shape(schema)? {
             BinaryValueShape::Single => "MultipartFile".to_string(),
             BinaryValueShape::Repeated => "list[MultipartFile]".to_string(),
-            BinaryValueShape::Other => py_type(schema, false, graph)?,
+            BinaryValueShape::Other => py_type_lookup(schema, false, lookup)?,
         }
     } else {
-        py_type(schema, false, graph)?
+        py_type_lookup(schema, false, lookup)?
     };
     if nullable {
         Ok(format!("Optional[{base}]"))
@@ -640,18 +651,18 @@ fn py_model_field_type(
     }
 }
 
-fn is_multipart_file_schema(graph: &ApiGraph, schema_id: &str) -> Result<bool, CoreError> {
-    if !schema_is_multipart_request(graph, schema_id)? {
+fn is_multipart_file_schema(lookup: &SchemaLookup<'_>, schema_id: &str) -> Result<bool, CoreError> {
+    if !lookup.schema_is_multipart_request(schema_id)? {
         return Ok(false);
     }
-    let Some(schema) = graph.schemas.iter().find(|schema| schema.id == schema_id) else {
+    let Some(schema) = lookup.by_id(schema_id) else {
         return Ok(false);
     };
     let Type::Object(fields) = &schema.body else {
         return Ok(false);
     };
     for field in fields {
-        if binary_value_shape(&field.schema, graph)? != BinaryValueShape::Other {
+        if lookup.binary_value_shape(&field.schema)? != BinaryValueShape::Other {
             return Ok(true);
         }
     }
@@ -696,12 +707,13 @@ pub(crate) fn emit_models_with_style(
     UniqueSchemaNames::check(graph, "Python SDK")?;
 
     let directions = schema_directions(graph);
+    let lookup = SchemaLookup::new(graph);
     let mut schema_refs = Vec::with_capacity(graph.schemas.len());
     for schema in &graph.schemas {
         schema_refs.push((
             schema,
             directions_of(&directions, &schema.id),
-            is_multipart_file_schema(graph, &schema.id)?,
+            is_multipart_file_schema(&lookup, &schema.id)?,
         ));
     }
     let imports = compute_model_imports(&schema_refs, false)?;
@@ -725,7 +737,7 @@ pub(crate) fn emit_models_with_style(
                     &mut out,
                     &schema.name,
                     fields,
-                    graph,
+                    &lookup,
                     model_style,
                     *schema_directions,
                     *multipart_file_schema,
@@ -743,7 +755,7 @@ pub(crate) fn emit_models_with_style(
             | Type::Named(_)
             | Type::Union(_)
             | Type::Any {} => {
-                let alias = py_alias_type(&schema.body, graph)?;
+                let alias = py_alias_type(&schema.body, &lookup)?;
                 writeln!(out, "{} = {alias}", schema.name).map_err(sink)?;
             }
         }
@@ -763,8 +775,9 @@ fn top_level_separator(first: bool, is_def: bool) -> &'static str {
 }
 
 /// Emit one model schema into its own Python module.
-pub(crate) fn emit_model_schema(
-    graph: &ApiGraph,
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_model_schema_with_lookup(
+    lookup: &SchemaLookup<'_>,
     schema: &crate::graph::Schema,
     model_style: PyModelStyle,
     dep_modules: &BTreeMap<String, String>,
@@ -775,10 +788,10 @@ pub(crate) fn emit_model_schema(
     // Forward-ref imports are needed only for an object model's field types. Other aliases are
     // either the builtin `bytes` type or an opaque string literal.
     let deps = match &schema.body {
-        Type::Object(_) => model_dependencies(&schema.body, graph, &schema.name),
+        Type::Object(_) => model_dependencies(&schema.body, lookup, &schema.name),
         _ => Vec::new(),
     };
-    let multipart_file_schema = is_multipart_file_schema(graph, &schema.id)?;
+    let multipart_file_schema = is_multipart_file_schema(lookup, &schema.id)?;
     let imports = compute_model_imports(
         &[(schema, directions, multipart_file_schema)],
         !deps.is_empty(),
@@ -812,7 +825,7 @@ pub(crate) fn emit_model_schema(
                 &mut out,
                 &schema.name,
                 fields,
-                graph,
+                lookup,
                 model_style,
                 directions,
                 multipart_file_schema,
@@ -826,7 +839,7 @@ pub(crate) fn emit_model_schema(
         | Type::Named(_)
         | Type::Union(_)
         | Type::Any {} => {
-            let alias = py_alias_type(&schema.body, graph)?;
+            let alias = py_alias_type(&schema.body, lookup)?;
             writeln!(out, "{} = {alias}", schema.name).map_err(sink)?;
         }
     }
@@ -858,9 +871,9 @@ pub(crate) fn emit_models_init(imports: &[(String, String)]) -> String {
     out
 }
 
-fn model_dependencies(body: &Type, graph: &ApiGraph, self_name: &str) -> Vec<String> {
+fn model_dependencies(body: &Type, lookup: &SchemaLookup<'_>, self_name: &str) -> Vec<String> {
     let mut deps = Vec::new();
-    collect_model_dependencies(body, graph, self_name, &mut deps);
+    collect_model_dependencies(body, lookup, self_name, &mut deps);
     deps.sort();
     deps.dedup();
     deps
@@ -868,28 +881,28 @@ fn model_dependencies(body: &Type, graph: &ApiGraph, self_name: &str) -> Vec<Str
 
 fn collect_model_dependencies(
     schema: &Type,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     self_name: &str,
     out: &mut Vec<String>,
 ) {
     match schema {
         Type::Named(ref_id) => {
-            if let Some(target) = graph.schemas.iter().find(|s| &s.id == ref_id) {
+            if let Some(target) = lookup.by_id(ref_id) {
                 if target.name != self_name {
                     out.push(target.name.clone());
                 }
             }
         }
-        Type::Array(items) => collect_model_dependencies(items, graph, self_name, out),
-        Type::Map { value, .. } => collect_model_dependencies(value, graph, self_name, out),
+        Type::Array(items) => collect_model_dependencies(items, lookup, self_name, out),
+        Type::Map { value, .. } => collect_model_dependencies(value, lookup, self_name, out),
         Type::Union(variants) => {
             for variant in variants {
-                collect_model_dependencies(variant, graph, self_name, out);
+                collect_model_dependencies(variant, lookup, self_name, out);
             }
         }
         Type::Object(fields) => {
             for field in fields {
-                collect_model_dependencies(&field.schema, graph, self_name, out);
+                collect_model_dependencies(&field.schema, lookup, self_name, out);
             }
         }
         Type::Primitive(_) | Type::WellKnown(_) | Type::Enum(_) | Type::Any {} => {}
@@ -948,9 +961,9 @@ fn enum_member_ident(value: &str) -> String {
 }
 
 /// Resolve a [`Type::Named`] ref to the schema it points at (used to decide nested-decode strategy).
-fn resolve_named<'g>(schema: &Type, graph: &'g ApiGraph) -> Option<&'g crate::graph::Schema> {
+fn resolve_named<'g>(schema: &Type, lookup: &SchemaLookup<'g>) -> Option<&'g crate::graph::Schema> {
     match schema {
-        Type::Named(ref_id) => graph.schemas.iter().find(|s| &s.id == ref_id),
+        Type::Named(ref_id) => lookup.by_id(ref_id),
         _ => None,
     }
 }
@@ -987,23 +1000,23 @@ enum NestedModels<'g> {
 /// alias of a list of models holds models exactly as the list it names does.
 fn nested_models<'g>(
     schema: &Type,
-    graph: &'g ApiGraph,
+    lookup: &SchemaLookup<'g>,
     model_style: PyModelStyle,
 ) -> Option<NestedModels<'g>> {
-    nested_models_within(schema, graph, model_style, &mut Vec::new())
+    nested_models_within(schema, lookup, model_style, &mut Vec::new())
 }
 
 /// `aliases` is the chain of aliases being read, so an alias that reaches itself without passing
 /// through a model holds no model rather than recursing forever.
 fn nested_models_within<'g>(
     schema: &Type,
-    graph: &'g ApiGraph,
+    lookup: &SchemaLookup<'g>,
     model_style: PyModelStyle,
     aliases: &mut Vec<&'g str>,
 ) -> Option<NestedModels<'g>> {
     match schema {
         Type::Named(_) => {
-            let target = resolve_named(schema, graph)?;
+            let target = resolve_named(schema, lookup)?;
             if matches!(target.body, Type::Object(_)) {
                 return Some(NestedModels::Model(&target.name));
             }
@@ -1011,13 +1024,13 @@ fn nested_models_within<'g>(
                 return None;
             }
             aliases.push(&target.id);
-            let shape = nested_models_within(&target.body, graph, model_style, aliases);
+            let shape = nested_models_within(&target.body, lookup, model_style, aliases);
             aliases.pop();
             shape
         }
-        Type::Array(items) => nested_models_within(items, graph, model_style, aliases)
+        Type::Array(items) => nested_models_within(items, lookup, model_style, aliases)
             .map(|items| NestedModels::List(Box::new(items))),
-        Type::Map { value, .. } => nested_models_within(value, graph, model_style, aliases)
+        Type::Map { value, .. } => nested_models_within(value, lookup, model_style, aliases)
             .map(|values| NestedModels::Map(Box::new(values))),
         // Every model-bearing variant has to BE a model: a container variant would need its own
         // comprehension, which no single expression can select between, so a union carrying one is
@@ -1028,7 +1041,7 @@ fn nested_models_within<'g>(
                 let shapes: Vec<NestedModels<'g>> = variants
                     .iter()
                     .filter_map(|variant| {
-                        nested_models_within(variant, graph, model_style, aliases)
+                        nested_models_within(variant, lookup, model_style, aliases)
                     })
                     .collect();
                 (!shapes.is_empty()
@@ -1050,8 +1063,8 @@ fn nested_models_within<'g>(
 /// field's advertised type: each model [`nested_models`] finds is rebuilt through its own
 /// `from_dict`, and a field holding none passes the value through unchanged (an enum's str mixin
 /// accepts the raw value). [`encode_expr`] renders the encode half from the same walk.
-fn decode_expr(schema: &Type, graph: &ApiGraph, value_var: &str) -> String {
-    nested_models(schema, graph, PyModelStyle::Dataclass).map_or_else(
+fn decode_expr(schema: &Type, lookup: &SchemaLookup<'_>, value_var: &str) -> String {
+    nested_models(schema, lookup, PyModelStyle::Dataclass).map_or_else(
         || value_var.to_string(),
         |shape| decode_nested(&shape, value_var, 0),
     )
@@ -1087,11 +1100,11 @@ fn decode_nested(shape: &NestedModels<'_>, value_var: &str, depth: usize) -> Str
 /// names, and what keeps `to_dict` from calling `to_dict` on a value `from_dict` left as JSON.
 fn encode_expr(
     schema: &Type,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     value_var: &str,
     model_style: PyModelStyle,
 ) -> Option<String> {
-    nested_models(schema, graph, model_style).map(|shape| encode_nested(&shape, value_var, 0))
+    nested_models(schema, lookup, model_style).map(|shape| encode_nested(&shape, value_var, 0))
 }
 
 /// `depth` scopes the comprehension bindings, so a container nested in a container does not iterate
@@ -1144,7 +1157,7 @@ fn emit_model_class(
     out: &mut String,
     name: &str,
     fields: &[Field],
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     model_style: PyModelStyle,
     directions: SchemaDirections,
     multipart_file_schema: bool,
@@ -1152,13 +1165,13 @@ fn emit_model_class(
 ) -> Result<(), CoreError> {
     match model_style {
         PyModelStyle::Pydantic => {
-            emit_pydantic_model(out, name, fields, graph, directions, multipart_file_schema)
+            emit_pydantic_model(out, name, fields, lookup, directions, multipart_file_schema)
         }
         PyModelStyle::Dataclass => emit_dataclass(
             out,
             name,
             fields,
-            graph,
+            lookup,
             directions,
             multipart_file_schema,
             model_modules,
@@ -1171,7 +1184,7 @@ fn emit_pydantic_model(
     out: &mut String,
     name: &str,
     fields: &[Field],
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     directions: SchemaDirections,
     multipart_file_schema: bool,
 ) -> Result<(), CoreError> {
@@ -1202,7 +1215,7 @@ fn emit_pydantic_model(
             pydantic_default_suffix(
                 field,
                 &emission.ident,
-                graph,
+                lookup,
                 directions,
                 multipart_file_schema,
             )?
@@ -1210,7 +1223,7 @@ fn emit_pydantic_model(
             pydantic_required_suffix(
                 field,
                 &emission.ident,
-                graph,
+                lookup,
                 directions,
                 multipart_file_schema,
             )?
@@ -1227,7 +1240,7 @@ fn emit_pydantic_model(
     writeln!(out, "        return cls.model_validate(_data)").map_err(sink)?;
     writeln!(out).map_err(sink)?;
     writeln!(out, "    def to_dict(self) -> dict[str, Any]:").map_err(sink)?;
-    emit_pydantic_to_dict_body(out, &emissions, graph, directions, multipart_file_schema)?;
+    emit_pydantic_to_dict_body(out, &emissions, lookup, directions, multipart_file_schema)?;
     Ok(())
 }
 
@@ -1254,7 +1267,7 @@ fn emit_pydantic_model(
 fn emit_pydantic_to_dict_body(
     out: &mut String,
     fields: &[PyFieldEmission<'_>],
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     directions: SchemaDirections,
     multipart_file_schema: bool,
 ) -> Result<(), CoreError> {
@@ -1263,7 +1276,7 @@ fn emit_pydantic_to_dict_body(
     let mut is_file = vec![false; fields.len()];
     if multipart_file_schema {
         for (slot, emission) in is_file.iter_mut().zip(fields) {
-            *slot = binary_value_shape(&emission.field.schema, graph)? != BinaryValueShape::Other;
+            *slot = lookup.binary_value_shape(&emission.field.schema)? != BinaryValueShape::Other;
         }
     }
     let file_fields: Vec<&PyFieldEmission<'_>> = fields
@@ -1275,7 +1288,7 @@ fn emit_pydantic_to_dict_body(
         .iter()
         .zip(&is_file)
         .filter(|(_, is_file)| !**is_file)
-        .filter_map(|(field, _)| ToDictRepair::of(field, graph, directions))
+        .filter_map(|(field, _)| ToDictRepair::of(field, lookup, directions))
         .collect();
     if repairs.is_empty() && file_fields.is_empty() {
         writeln!(out, "        return {DUMP}").map_err(sink)?;
@@ -1392,12 +1405,12 @@ enum NullRestore {
 impl<'a> ToDictRepair<'a> {
     fn of(
         field: &'a PyFieldEmission<'a>,
-        graph: &ApiGraph,
+        lookup: &SchemaLookup<'_>,
         directions: SchemaDirections,
     ) -> Option<Self> {
         let encode = encode_expr(
             &field.field.schema,
-            graph,
+            lookup,
             &format!("self.{}", field.ident),
             PyModelStyle::Pydantic,
         );
@@ -1422,7 +1435,7 @@ fn emit_dataclass(
     out: &mut String,
     name: &str,
     fields: &[Field],
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     directions: SchemaDirections,
     multipart_file_schema: bool,
     model_modules: Option<&BTreeMap<String, String>>,
@@ -1457,7 +1470,7 @@ fn emit_dataclass(
         let hint = py_model_field_type(
             &field.schema,
             directions.field_is_nullable(field),
-            graph,
+            lookup,
             multipart_file_schema,
         )?;
         writeln!(out, "    {}: {hint}", emission.ident).map_err(sink)?;
@@ -1471,7 +1484,7 @@ fn emit_dataclass(
         // an already-Optional hint again is avoided by py_type carrying nullable, so only widen when the
         // value is not itself nullable.
         let nullable = directions.field_is_nullable(field);
-        let hint = py_model_field_type(&field.schema, nullable, graph, multipart_file_schema)?;
+        let hint = py_model_field_type(&field.schema, nullable, lookup, multipart_file_schema)?;
         if defaults_to_unset(field, directions) {
             // Optional AND nullable: `None` is the `null` the field may carry, so leaving the
             // field out takes the separate `UNSET` default.
@@ -1485,8 +1498,8 @@ fn emit_dataclass(
         };
         writeln!(out, "    {}: {defaulted_hint} = None", emission.ident).map_err(sink)?;
     }
-    emit_dataclass_from_dict(out, name, &emissions, graph, directions, model_modules)?;
-    emit_dataclass_to_dict(out, &emissions, graph, directions)
+    emit_dataclass_from_dict(out, name, &emissions, lookup, directions, model_modules)?;
+    emit_dataclass_to_dict(out, &emissions, lookup, directions)
 }
 
 /// Emit a dataclass's `from_dict`. `model_modules` is [`emit_model_class`]'s.
@@ -1494,7 +1507,7 @@ fn emit_dataclass_from_dict(
     out: &mut String,
     name: &str,
     emissions: &[PyFieldEmission<'_>],
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     directions: SchemaDirections,
     model_modules: Option<&BTreeMap<String, String>>,
 ) -> Result<(), CoreError> {
@@ -1516,7 +1529,7 @@ fn emit_dataclass_from_dict(
         // module level only for type checkers. `from_dict` names it at run time, so it imports it
         // here, when it runs: every model module is loaded by then, so two models that hold each
         // other import without a cycle.
-        for model in decoded_models(emissions, graph, name) {
+        for model in decoded_models(emissions, lookup, name) {
             let module = model_modules.get(model).ok_or_else(|| CoreError::SdkGen {
                 message: format!(
                     "schema '{name}' decodes model {model:?}, but no Python module was generated for it"
@@ -1534,7 +1547,7 @@ fn emit_dataclass_from_dict(
             // Optional and nullable: an absent key is `UNSET`, a `null` is `None`, so the model
             // sends back exactly what it read.
             let accessor = format!("_data[\"{wire}\"]");
-            let decoded = decode_expr(&field.schema, graph, &accessor);
+            let decoded = decode_expr(&field.schema, lookup, &accessor);
             if decoded == accessor {
                 write_keyword_argument(
                     out,
@@ -1558,7 +1571,7 @@ fn emit_dataclass_from_dict(
         } else if directions.model_field_is_optional(field) {
             // Omittable: only decode when present (and non-null), else keep the None default. The
             // conditional expression evaluates the decode lazily so a nested model still recurses.
-            let decoded_present = decode_expr(&field.schema, graph, &format!("_data[\"{wire}\"]"));
+            let decoded_present = decode_expr(&field.schema, lookup, &format!("_data[\"{wire}\"]"));
             write_keyword_argument(
                 out,
                 ident,
@@ -1570,7 +1583,7 @@ fn emit_dataclass_from_dict(
             )?;
         } else {
             let accessor = format!("_data[\"{wire}\"]");
-            let decoded = decode_expr(&field.schema, graph, &accessor);
+            let decoded = decode_expr(&field.schema, lookup, &accessor);
             if directions.field_is_nullable(field) && decoded != accessor {
                 // Required-but-nullable: the key is always present (a missing one is a real protocol
                 // error → KeyError), but the value may be `null` and THIS decode dereferences it — a
@@ -1627,7 +1640,7 @@ fn write_keyword_argument(
 /// `from_dict` ([`decode_expr`]), sorted and once each.
 fn decoded_models<'g>(
     emissions: &[PyFieldEmission<'_>],
-    graph: &'g ApiGraph,
+    lookup: &SchemaLookup<'g>,
     self_name: &str,
 ) -> BTreeSet<&'g str> {
     fn collect<'g>(shape: &NestedModels<'g>, out: &mut BTreeSet<&'g str>) {
@@ -1641,7 +1654,8 @@ fn decoded_models<'g>(
     }
     let mut models = BTreeSet::new();
     for emission in emissions {
-        if let Some(shape) = nested_models(&emission.field.schema, graph, PyModelStyle::Dataclass) {
+        if let Some(shape) = nested_models(&emission.field.schema, lookup, PyModelStyle::Dataclass)
+        {
             collect(&shape, &mut models);
         }
     }
@@ -1660,14 +1674,14 @@ fn decoded_models<'g>(
 fn emit_dataclass_to_dict(
     out: &mut String,
     emissions: &[PyFieldEmission<'_>],
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     directions: SchemaDirections,
 ) -> Result<(), CoreError> {
     let encoded = |emission: &PyFieldEmission<'_>| {
         let attribute = format!("self.{}", emission.ident);
         encode_expr(
             &emission.field.schema,
-            graph,
+            lookup,
             &attribute,
             PyModelStyle::Dataclass,
         )
@@ -1714,7 +1728,7 @@ fn emit_dataclass_to_dict(
         }
         let value = encode_expr(
             &emission.field.schema,
-            graph,
+            lookup,
             &attribute,
             PyModelStyle::Dataclass,
         )
@@ -1954,21 +1968,17 @@ struct PyOperationRuntime<'a> {
     idempotency_key_header: Option<&'a str>,
 }
 
-fn py_operation_runtime<'a>(graph: &'a ApiGraph, op: &Operation) -> PyOperationRuntime<'a> {
-    graph
-        .operation_runtime
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
-        .map_or(
-            PyOperationRuntime {
-                idempotent: false,
-                idempotency_key_header: None,
-            },
-            |policy| PyOperationRuntime {
-                idempotent: policy.idempotent,
-                idempotency_key_header: policy.idempotency_key_header.as_deref(),
-            },
-        )
+fn py_operation_runtime<'a>(lookup: &SchemaLookup<'a>, op: &Operation) -> PyOperationRuntime<'a> {
+    lookup.runtime_policy(&op.id).map_or(
+        PyOperationRuntime {
+            idempotent: false,
+            idempotency_key_header: None,
+        },
+        |policy| PyOperationRuntime {
+            idempotent: policy.idempotent,
+            idempotency_key_header: policy.idempotency_key_header.as_deref(),
+        },
+    )
 }
 
 /// The set of model class names `client.py` references (each operation's request-body model and typed
@@ -1982,25 +1992,26 @@ fn py_operation_runtime<'a>(graph: &'a ApiGraph, op: &Operation) -> PyOperationR
 /// resolvers the operation emitter uses).
 pub(crate) fn client_referenced_models(
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     ops: &[&Operation],
 ) -> Result<Vec<String>, CoreError> {
     let mut names: Vec<String> = Vec::new();
     for op in ops {
-        for body in request_body_models_of(op, graph)? {
+        for body in lookup.request_body_models_of(op, graph)? {
             names.push(body.model);
         }
-        let success = success_responses_of(op, graph)?;
+        let success = lookup.success_responses_of(op)?;
         if let (Some(model), false) = (success.body_model, success.text_body) {
             names.push(model);
         }
-        if let Some(item_model) = pagination_item_model_name(graph, op) {
+        if let Some(item_model) = pagination_item_model_name(lookup, op) {
             names.push(item_model.to_string());
         }
-        for error_body in error_response_bodies_of(op, graph)? {
+        for error_body in lookup.error_response_bodies_of(op)? {
             names.push(error_body.model);
         }
         for param in &op.params {
-            collect_python_type_models(&param.schema, graph, &mut names)?;
+            collect_python_type_models(&param.schema, lookup, &mut names)?;
         }
     }
     names.sort();
@@ -2031,9 +2042,10 @@ pub(crate) fn operations_need_parameter_unions(ops: &[&Operation]) -> bool {
 pub(crate) fn operations_have_multiple_request_bodies(
     ops: &[&Operation],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<bool, CoreError> {
     for op in ops {
-        if request_body_models_of(op, graph)?.len() > 1 {
+        if lookup.request_body_models_of(op, graph)?.len() > 1 {
             return Ok(true);
         }
     }
@@ -2067,30 +2079,24 @@ fn type_contains_inline_enum(schema: &Type) -> bool {
 
 fn collect_python_type_models(
     schema: &Type,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     names: &mut Vec<String>,
 ) -> Result<(), CoreError> {
     match schema {
         Type::Named(ref_id) => {
-            let target = graph
-                .schemas
-                .iter()
-                .find(|candidate| &candidate.id == ref_id)
-                .ok_or_else(|| CoreError::SdkGen {
-                    message: format!(
-                        "dangling parameter $ref '{ref_id}' is not among graph.schemas"
-                    ),
-                })?;
+            let target = lookup.by_id(ref_id).ok_or_else(|| CoreError::SdkGen {
+                message: format!("dangling parameter $ref '{ref_id}' is not among graph.schemas"),
+            })?;
             names.push(target.name.clone());
         }
-        Type::Array(items) => collect_python_type_models(items, graph, names)?,
+        Type::Array(items) => collect_python_type_models(items, lookup, names)?,
         Type::Map { key, value } => {
-            collect_python_type_models(key, graph, names)?;
-            collect_python_type_models(value, graph, names)?;
+            collect_python_type_models(key, lookup, names)?;
+            collect_python_type_models(value, lookup, names)?;
         }
         Type::Union(variants) => {
             for variant in variants {
-                collect_python_type_models(variant, graph, names)?;
+                collect_python_type_models(variant, lookup, names)?;
             }
         }
         Type::Primitive(_)
@@ -2102,14 +2108,11 @@ fn collect_python_type_models(
     Ok(())
 }
 
-fn pagination_item_model_name<'a>(graph: &'a ApiGraph, op: &Operation) -> Option<&'a str> {
-    let policy = pagination_policy_for(graph, op)?;
-    let success = success_responses_of(op, graph).ok()?;
+fn pagination_item_model_name<'a>(lookup: &SchemaLookup<'a>, op: &Operation) -> Option<&'a str> {
+    let policy = lookup.pagination_policy(&op.id)?;
+    let success = lookup.success_responses_of(op).ok()?;
     let page_model = success.body_model?;
-    let schema = graph
-        .schemas
-        .iter()
-        .find(|schema| schema.name == page_model)?;
+    let schema = lookup.by_name(&page_model)?;
     let Type::Object(fields) = &schema.body else {
         return None;
     };
@@ -2122,11 +2125,7 @@ fn pagination_item_model_name<'a>(graph: &'a ApiGraph, op: &Operation) -> Option
     let Type::Named(ref_id) = item_schema.as_ref() else {
         return None;
     };
-    graph
-        .schemas
-        .iter()
-        .find(|schema| &schema.id == ref_id)
-        .map(|schema| schema.name.as_str())
+    lookup.by_id(ref_id).map(|schema| schema.name.as_str())
 }
 
 /// Emit `client.py` with a configurable model package import path and the explicit set of model names to
@@ -2882,8 +2881,21 @@ pub(crate) fn emit_operations(
     emit_operations_with_style(graph, package, base_path, ops, PyModelStyle::default())
 }
 
+#[cfg(test)]
 pub(crate) fn emit_operations_with_style(
     graph: &ApiGraph,
+    package: &str,
+    base_path: &str,
+    ops: &[&Operation],
+    model_style: PyModelStyle,
+) -> Result<String, CoreError> {
+    let lookup = SchemaLookup::new(graph);
+    emit_operations_with_style_and_lookup(graph, &lookup, package, base_path, ops, model_style)
+}
+
+pub(crate) fn emit_operations_with_style_and_lookup(
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     _package: &str,
     base_path: &str,
     ops: &[&Operation],
@@ -2892,14 +2904,14 @@ pub(crate) fn emit_operations_with_style(
     let mut out = String::new();
     for op in ops {
         out.push('\n');
-        emit_operation(&mut out, op, graph, base_path, model_style)?;
-        emit_pagination_helpers(&mut out, op, graph, model_style)?;
+        emit_operation(&mut out, op, graph, lookup, base_path, model_style)?;
+        emit_pagination_helpers(&mut out, op, graph, lookup, model_style)?;
     }
     Ok(out)
 }
 
-pub(crate) fn pagination_method_names(graph: &ApiGraph, op: &Operation) -> Vec<String> {
-    if pagination_policy_for(graph, op).is_none() {
+pub(crate) fn pagination_method_names(lookup: &SchemaLookup<'_>, op: &Operation) -> Vec<String> {
+    if lookup.pagination_policy(&op.id).is_none() {
         return Vec::new();
     }
     let PaginationNames { pages, iterate } = pagination_names(&operation_method_name(op));
@@ -3001,13 +3013,14 @@ fn resolve_op_args<'op>(
 ///
 /// Returns [`CoreError::SdkGen`] on an argument-identifier collision, exactly as signature emission
 /// does.
-pub(crate) fn resolve_op_args_for(
+pub(crate) fn resolve_op_args_for_with_lookup(
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<std::collections::BTreeMap<String, String>, CoreError> {
     let path_params: Vec<&Param> = op.params.iter().filter(|p| p.location == "path").collect();
     let request_params: Vec<&Param> = op.params.iter().filter(|p| p.location != "path").collect();
-    let has_body = !request_body_models_of(op, graph)?.is_empty();
+    let has_body = !lookup.request_body_models_of(op, graph)?.is_empty();
     let resolved = resolve_op_args(op, &path_params, &request_params, has_body)?;
     let mut out = std::collections::BTreeMap::new();
     for (param, ident) in path_params.iter().zip(resolved.path_idents.iter()) {
@@ -3192,6 +3205,7 @@ fn emit_operation(
     out: &mut String,
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     base_path: &str,
     model_style: PyModelStyle,
 ) -> Result<(), CoreError> {
@@ -3216,11 +3230,11 @@ fn emit_operation(
             ),
         });
     }
-    check_path_parameters(op, graph)?;
+    lookup.check_path_parameters(op)?;
 
-    let body_models = request_body_models_of(op, graph)?;
-    let success = success_responses_of(op, graph)?;
-    let error_bodies = error_response_bodies_of(op, graph)?;
+    let body_models = lookup.request_body_models_of(op, graph)?;
+    let success = lookup.success_responses_of(op)?;
+    let error_bodies = lookup.error_response_bodies_of(op)?;
     let auth_alternatives = operation_auth_alternatives(graph, op)?;
     let auth_schemes = flattened_py_auth_schemes(&auth_alternatives);
     let auth_headers: Vec<OperationApiKeyScheme> = auth_schemes
@@ -3294,7 +3308,7 @@ fn emit_operation(
     for (param, ident) in path_params.iter().zip(path_idents.iter()) {
         args.push(format!(
             "{ident}: {}",
-            py_type(&param.schema, false, graph)?
+            py_type_lookup(&param.schema, false, lookup)?
         ));
     }
     if let Some(_body) = body_models.first().filter(|body| body.required) {
@@ -3303,7 +3317,7 @@ fn emit_operation(
     for (param, ident) in required_query.iter().zip(required_query_idents.iter()) {
         args.push(format!(
             "{ident}: {}",
-            py_type(&param.schema, false, graph)?
+            py_type_lookup(&param.schema, false, lookup)?
         ));
     }
     if let Some(_body) = body_models.first().filter(|body| !body.required) {
@@ -3315,7 +3329,7 @@ fn emit_operation(
     for (param, ident) in optional_query.iter().zip(optional_query_idents.iter()) {
         args.push(format!(
             "{ident}: Optional[{}] = None",
-            py_type(&param.schema, false, graph)?
+            py_type_lookup(&param.schema, false, lookup)?
         ));
     }
     args.push("request_options: Optional[RequestOptions] = None".to_string());
@@ -3512,7 +3526,7 @@ fn emit_operation(
             .join(", ");
         do_args.push(format!("sensitive_headers=({sensitive_headers},)"));
     }
-    let runtime = py_operation_runtime(graph, op);
+    let runtime = py_operation_runtime(lookup, op);
     do_args.push(format!("operation_id={}", quoted_string_literal(&op.id)));
     do_args.push(format!("path_template={}", quoted_string_literal(&op.path)));
     do_args.push("request_options=request_options".to_string());
@@ -3591,7 +3605,7 @@ fn emit_operation(
             writeln!(
                 out,
                 "            return {}",
-                py_decode_expr(model, graph, model_style)
+                py_decode_expr(model, lookup, model_style)
             )
             .map_err(sink)?;
         }
@@ -3615,11 +3629,9 @@ fn emit_operation(
 /// value — the same answer the TypeScript target gives for the same graph. Calling `model_validate`
 /// on an alias raised `AttributeError` at runtime; the SDK compiled and the operation could not be
 /// called at all.
-fn py_decode_expr(model: &str, graph: &ApiGraph, model_style: PyModelStyle) -> String {
-    let is_object = graph
-        .schemas
-        .iter()
-        .find(|schema| schema.name == model)
+fn py_decode_expr(model: &str, lookup: &SchemaLookup<'_>, model_style: PyModelStyle) -> String {
+    let is_object = lookup
+        .by_name(model)
         .is_some_and(|schema| matches!(schema.body, Type::Object(_)));
     if !is_object {
         return "_data".to_string();
@@ -3767,9 +3779,10 @@ fn emit_pagination_helpers(
     out: &mut String,
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     model_style: PyModelStyle,
 ) -> Result<(), CoreError> {
-    let Some(policy) = pagination_policy_for(graph, op) else {
+    let Some(policy) = lookup.pagination_policy(&op.id) else {
         return Ok(());
     };
     let method_name = operation_method_name(op);
@@ -3777,8 +3790,8 @@ fn emit_pagination_helpers(
         pages: pages_name,
         iterate: items_name,
     } = pagination_names(&method_name);
-    let info = py_pagination_info(graph, op, policy, model_style)?;
-    let (args, call_args) = py_pagination_args(op, graph)?;
+    let info = py_pagination_info(lookup, op, policy, model_style)?;
+    let (args, call_args) = py_pagination_args(op, graph, lookup)?;
 
     writeln!(out).map_err(sink)?;
     writeln!(
@@ -3910,10 +3923,11 @@ fn emit_pagination_initialization(
 fn py_pagination_args(
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<(Vec<String>, Vec<String>), CoreError> {
     let path_params: Vec<&Param> = op.params.iter().filter(|p| p.location == "path").collect();
     let request_params: Vec<&Param> = op.params.iter().filter(|p| p.location != "path").collect();
-    let body_models = request_body_models_of(op, graph)?;
+    let body_models = lookup.request_body_models_of(op, graph)?;
     let ResolvedArgs {
         path_idents,
         required_query,
@@ -3927,7 +3941,7 @@ fn py_pagination_args(
     for (param, ident) in path_params.iter().zip(path_idents.iter()) {
         args.push(format!(
             "{ident}: {}",
-            py_type(&param.schema, false, graph)?
+            py_type_lookup(&param.schema, false, lookup)?
         ));
         call_args.push(format!("{ident}={ident}"));
     }
@@ -3936,7 +3950,7 @@ fn py_pagination_args(
         call_args.push("body=body".to_string());
     }
     for (param, ident) in required_query.iter().zip(required_query_idents.iter()) {
-        let hint = py_type(&param.schema, false, graph)?;
+        let hint = py_type_lookup(&param.schema, false, lookup)?;
         args.push(format!("{ident}: {hint}"));
         call_args.push(format!("{ident}={ident}"));
     }
@@ -3948,7 +3962,7 @@ fn py_pagination_args(
         call_args.push("body=body".to_string());
     }
     for (param, ident) in optional_query.iter().zip(optional_query_idents.iter()) {
-        let hint = py_type(&param.schema, false, graph)?;
+        let hint = py_type_lookup(&param.schema, false, lookup)?;
         args.push(format!("{ident}: Optional[{hint}] = None"));
         call_args.push(format!("{ident}={ident}"));
     }
@@ -3958,23 +3972,21 @@ fn py_pagination_args(
 }
 
 fn py_pagination_info(
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     policy: &PaginationPolicy,
     model_style: PyModelStyle,
 ) -> Result<PyPaginationInfo, CoreError> {
     validate_numeric_pagination_params(op, policy)?;
-    let success = success_responses_of(op, graph)?;
+    let success = lookup.success_responses_of(op)?;
     let page_model = success.body_model.ok_or_else(|| CoreError::SdkGen {
         message: format!(
             "pagination policy for operation '{}' requires a JSON success response model",
             op.id
         ),
     })?;
-    let schema = graph
-        .schemas
-        .iter()
-        .find(|schema| schema.name == page_model)
+    let schema = lookup
+        .by_name(&page_model)
         .ok_or_else(|| CoreError::SdkGen {
             message: format!(
                 "pagination policy for operation '{}' references missing response model '{}'",
@@ -4022,7 +4034,7 @@ fn py_pagination_info(
     };
     Ok(PyPaginationInfo {
         page_model,
-        item_type: py_type(item_schema, false, graph)?,
+        item_type: py_type_lookup(item_schema, false, lookup)?,
         items_ident: py_field_ident(fields, items, model_style)?,
         next_cursor_ident,
     })
@@ -4043,13 +4055,6 @@ pub(crate) fn py_field_ident(
                 field.json_name
             ),
         })
-}
-
-fn pagination_policy_for<'a>(graph: &'a ApiGraph, op: &Operation) -> Option<&'a PaginationPolicy> {
-    graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
 }
 
 fn py_query_ident(op: &Operation, param_name: &str) -> Result<String, CoreError> {

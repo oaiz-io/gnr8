@@ -6,12 +6,12 @@
 //! the models [`Models`] selects. A diagnostic about a left-out operation or schema leaves with it.
 //! Security schemes stay declared: a declaration exposes no operation.
 
-use super::direction::{schema_consumers, schemas_reached_from};
+use super::direction::{schemas_reached_from, SchemaAdjacency};
 use super::{ApiGraph, EffectiveOperationTags};
 use crate::sdk::builtins::{operation_selector_matches, OperationSelector};
 use crate::CoreError;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// The id suffixes the generation projection gives the two halves of a schema it splits.
 const SPLIT_ID_SUFFIXES: [&str; 2] = ["::input", "::output"];
@@ -53,34 +53,10 @@ pub(crate) fn target_view<'a>(
     if selectors.is_empty() && matches!(models, Models::All) {
         return Ok(Cow::Borrowed(graph));
     }
-    let base_path = graph.base_path.as_str();
-    for selector in selectors {
-        if !graph
-            .operations
-            .iter()
-            .any(|op| operation_selector_matches(selector, op, base_path))
-        {
-            return Err(CoreError::Config {
-                message: format!(
-                    "{target} excludes operations matching {selector:?}, but no operation matches; \
-                     remove the exclusion if those operations are gone"
-                ),
-            });
-        }
-    }
-    let excluded: BTreeSet<usize> = graph
-        .operations
-        .iter()
-        .enumerate()
-        .filter(|(_, op)| {
-            selectors
-                .iter()
-                .any(|selector| operation_selector_matches(selector, op, base_path))
-        })
-        .map(|(index, _)| index)
-        .collect();
+    let excluded = excluded_operation_indices(graph, selectors, target)?;
 
-    let dropped = dropped_schemas(graph, &excluded, models, target)?;
+    let adj = SchemaAdjacency::build(graph);
+    let dropped = dropped_schemas(graph, &adj, &excluded, models, target)?;
     if excluded.is_empty() && dropped.is_empty() {
         return Ok(Cow::Borrowed(graph));
     }
@@ -100,6 +76,12 @@ pub(crate) fn target_view<'a>(
         };
         into.extend(tags.resolve(op).iter().map(String::as_str));
     }
+
+    let left_out_stats = if view_needs_diagnostic_schema_filter(graph) {
+        Some(left_out_schema_stats(graph, &dropped))
+    } else {
+        None
+    };
 
     let mut view = graph.clone();
     view.operations
@@ -122,10 +104,13 @@ pub(crate) fn target_view<'a>(
             .operation
             .as_deref()
             .is_some_and(|id| excluded_ids.contains(id))
-            && !diagnostic
-                .schema
-                .as_deref()
-                .is_some_and(|id| left_out(graph, &dropped, id))
+            && !diagnostic.schema.as_deref().is_some_and(|id| {
+                left_out_stats.as_ref().is_some_and(|stats| {
+                    stats
+                        .get(id)
+                        .is_some_and(|&(total, dropped_count)| total > 0 && total == dropped_count)
+                })
+            })
     });
     // A group only the excluded operations carried describes nothing in this view.
     view.group_docs.retain(|group| {
@@ -134,59 +119,140 @@ pub(crate) fn target_view<'a>(
     Ok(Cow::Owned(view))
 }
 
-/// The ids of the schemas a view leaves out, given the indexes of the operations it excludes.
+/// Validate `selectors` against `graph` and return the sorted indexes of excluded operations.
+fn excluded_operation_indices(
+    graph: &ApiGraph,
+    selectors: &[OperationSelector],
+    target: &str,
+) -> Result<BTreeSet<usize>, CoreError> {
+    if selectors.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let base_path = graph.base_path.as_str();
+    for selector in selectors {
+        if !graph
+            .operations
+            .iter()
+            .any(|op| operation_selector_matches(selector, op, base_path))
+        {
+            return Err(CoreError::Config {
+                message: format!(
+                    "{target} excludes operations matching {selector:?}, but no operation matches; \
+                     remove the exclusion if those operations are gone"
+                ),
+            });
+        }
+    }
+    Ok(graph
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| {
+            selectors
+                .iter()
+                .any(|selector| operation_selector_matches(selector, op, base_path))
+        })
+        .map(|(index, _)| index)
+        .collect())
+}
+
+/// The schema ids left out by `models` compared against `Models::All`, without cloning `graph`.
+pub(crate) fn unreached_schema_ids(
+    graph: &ApiGraph,
+    selectors: &[OperationSelector],
+    models: Models<'_>,
+    target: &str,
+) -> Result<Vec<String>, CoreError> {
+    let excluded = excluded_operation_indices(graph, selectors, target)?;
+    if matches!(models, Models::All) {
+        return Ok(Vec::new());
+    }
+    let adj = SchemaAdjacency::build(graph);
+    let dropped_reached = dropped_schemas(graph, &adj, &excluded, models, target)?;
+    if dropped_reached.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dropped_all = dropped_schemas(graph, &adj, &excluded, Models::All, target)?;
+    Ok(graph
+        .schemas
+        .iter()
+        .map(|schema| schema.id.as_str())
+        .filter(|id| dropped_reached.contains(id) && !dropped_all.contains(id))
+        .map(str::to_string)
+        .collect())
+}
+
+/// The ids of the schemas a view leaves out, given the indexes of the operations it excludes,
+/// computed via `O(V + E)` multi-source reachability over `adj`.
 fn dropped_schemas<'a>(
     graph: &'a ApiGraph,
+    adj: &SchemaAdjacency<'a>,
     excluded: &BTreeSet<usize>,
     models: Models<'_>,
     target: &str,
 ) -> Result<BTreeSet<&'a str>, CoreError> {
-    let consumers = schema_consumers(graph);
     Ok(match models {
         Models::All => {
-            let mut dropped: BTreeSet<&str> = consumers
-                .operations
-                .iter()
-                .filter(|(id, operations)| {
-                    !operations.is_empty()
-                        && operations.is_subset(excluded)
-                        && !consumers.non_http.contains(*id)
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            // A schema no operation reaches is kept as it is, and so is everything it references.
-            let unconsumed: Vec<&str> = consumers
-                .operations
-                .iter()
-                .filter(|(id, operations)| {
-                    operations.is_empty() && !consumers.non_http.contains(*id)
-                })
-                .map(|(id, _)| *id)
-                .collect();
-            for id in schemas_reached_from(graph, unconsumed) {
-                dropped.remove(id);
+            if excluded.is_empty() || adj.len() == 0 {
+                return Ok(BTreeSet::new());
             }
-            dropped
+            let mut kept_roots = Vec::new();
+            let mut excluded_roots = Vec::new();
+            for (index, operation) in graph.operations.iter().enumerate() {
+                if excluded.contains(&index) {
+                    adj.append_operation_roots(operation, &mut excluded_roots);
+                } else {
+                    adj.append_operation_roots(operation, &mut kept_roots);
+                }
+            }
+            let by_excluded = adj.reachable_mask_from_ids(excluded_roots);
+            let by_kept = adj.reachable_mask_from_ids(kept_roots);
+            let by_non_http =
+                adj.reachable_mask_from_ids(graph.schema_uses.iter().map(|r| r.schema_id.as_str()));
+
+            let mut dropped_mask = vec![false; adj.len()];
+            let mut any_dropped = false;
+            for slot in 0..adj.len() {
+                if by_excluded[slot] && !by_kept[slot] && !by_non_http[slot] {
+                    dropped_mask[slot] = true;
+                    any_dropped = true;
+                }
+            }
+            if !any_dropped {
+                return Ok(BTreeSet::new());
+            }
+
+            // A schema no operation reaches is kept as it is, and so is everything it references.
+            let unconsumed_slots = (0..adj.len())
+                .filter(|&slot| !by_excluded[slot] && !by_kept[slot] && !by_non_http[slot]);
+            let by_unconsumed = adj.reachable_mask_from_slots(unconsumed_slots);
+            (0..adj.len())
+                .filter(|&slot| dropped_mask[slot] && !by_unconsumed[slot])
+                .map(|slot| adj.id_at(slot))
+                .collect()
         }
         Models::Reached { roots, registered } => {
-            let mut kept: Vec<&str> = consumers
-                .operations
-                .iter()
-                .filter(|(_, operations)| operations.iter().any(|op| !excluded.contains(op)))
-                .map(|(id, _)| *id)
-                .collect();
+            let mut seeds = Vec::new();
+            for (index, operation) in graph.operations.iter().enumerate() {
+                if !excluded.contains(&index) {
+                    adj.append_operation_roots(operation, &mut seeds);
+                }
+            }
             if registered {
-                kept.extend(consumers.non_http.iter().copied());
+                seeds.extend(graph.schema_uses.iter().map(|r| r.schema_id.as_str()));
             }
-            for root in roots {
-                kept.extend(model_root(graph, root, target)?);
+            if !roots.is_empty() {
+                let index = ModelRootIndex::build(graph);
+                for root in roots {
+                    seeds.extend(index.resolve(root, target)?);
+                }
             }
-            let kept = schemas_reached_from(graph, kept);
+            let kept = adj.reachable_mask_from_ids(seeds);
             graph
                 .schemas
                 .iter()
                 .map(|schema| schema.id.as_str())
-                .filter(|id| !kept.contains(id))
+                .filter(|id| !adj.slot_of(id).is_some_and(|slot| kept[slot]))
                 .collect()
         }
     })
@@ -204,50 +270,73 @@ pub(crate) fn schemas_rooted_at<'a>(
     roots: &[String],
     target: &str,
 ) -> Result<BTreeSet<&'a str>, CoreError> {
+    if roots.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let index = ModelRootIndex::build(graph);
     let mut seeds = Vec::new();
     for root in roots {
-        seeds.extend(model_root(graph, root, target)?);
+        seeds.extend(index.resolve(root, target)?);
     }
     Ok(schemas_reached_from(graph, seeds))
 }
 
-/// The ids of the schemas a declared model root names.
-///
-/// A root matches a schema by its id or bare name. The generation projection splits a schema whose
-/// input and output contracts differ into two, so a root naming the source schema matches both.
-/// A root that matches nothing, or schemas from more than one source schema, is an error.
-fn model_root<'a>(
-    graph: &'a ApiGraph,
-    root: &str,
-    target: &str,
-) -> Result<Vec<&'a str>, CoreError> {
-    let mut sources = BTreeSet::new();
-    let mut ids = Vec::new();
-    for schema in &graph.schemas {
-        let source = unsplit_id(&schema.id);
-        if schema.id == root
-            || schema.name == root
-            || source == root
-            || (source != schema.id && unsplit_name(&schema.name) == root)
-        {
-            sources.insert(source);
-            ids.push(schema.id.as_str());
+/// O(1) lookup index for declared model roots, preserving exact directional-alias and
+/// ambiguous-name semantics.
+struct ModelRootIndex<'a> {
+    /// Maps each matchable key (schema id, bare name, unsplit source id, or unsplit name) to the
+    /// `(source_id, schema_id)` entries matching it, in `graph.schemas` order.
+    by_key: HashMap<&'a str, Vec<(&'a str, &'a str)>>,
+}
+
+impl<'a> ModelRootIndex<'a> {
+    fn build(graph: &'a ApiGraph) -> Self {
+        let mut by_key: HashMap<&'a str, Vec<(&'a str, &'a str)>> =
+            HashMap::with_capacity(graph.schemas.len() * 2);
+        for schema in &graph.schemas {
+            let id = schema.id.as_str();
+            let name = schema.name.as_str();
+            let source = unsplit_id(id);
+            let unsplit_n = (source != id).then(|| unsplit_name(name));
+            let mut keys: [&str; 4] = [id, name, source, unsplit_n.unwrap_or(id)];
+            let mut count = 0usize;
+            for candidate in keys {
+                if !keys[..count].contains(&candidate) {
+                    keys[count] = candidate;
+                    count += 1;
+                }
+            }
+            for &key in &keys[..count] {
+                by_key.entry(key).or_default().push((source, id));
+            }
         }
+        Self { by_key }
     }
-    match sources.len() {
-        1 => Ok(ids),
-        0 => Err(CoreError::Config {
-            message: format!(
-                "{target} declares model root {root:?}, but no schema has that id or name; \
-                 remove the root if the schema is gone"
-            ),
-        }),
-        many => Err(CoreError::Config {
-            message: format!(
-                "{target} declares model root {root:?}, which matches {many} schemas; use the full \
-                 schema id"
-            ),
-        }),
+
+    fn resolve(&self, root: &str, target: &str) -> Result<Vec<&'a str>, CoreError> {
+        let Some(entries) = self.by_key.get(root) else {
+            return Err(CoreError::Config {
+                message: format!(
+                    "{target} declares model root {root:?}, but no schema has that id or name; \
+                     remove the root if the schema is gone"
+                ),
+            });
+        };
+        let mut sources = BTreeSet::new();
+        let mut ids = Vec::with_capacity(entries.len());
+        for &(source, id) in entries {
+            sources.insert(source);
+            ids.push(id);
+        }
+        match sources.len() {
+            1 => Ok(ids),
+            many => Err(CoreError::Config {
+                message: format!(
+                    "{target} declares model root {root:?}, which matches {many} schemas; use the full \
+                     schema id"
+                ),
+            }),
+        }
     }
 }
 
@@ -267,16 +356,34 @@ fn unsplit_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-/// Whether a diagnostic about schema `id` describes only schemas the view leaves out. A diagnostic
-/// raised before projection names a split schema by its source id, and leaves only when both halves
-/// do.
-fn left_out(graph: &ApiGraph, dropped: &BTreeSet<&str>, id: &str) -> bool {
-    let mut named = graph
-        .schemas
+fn view_needs_diagnostic_schema_filter(graph: &ApiGraph) -> bool {
+    graph
+        .diagnostics
         .iter()
-        .filter(|schema| schema.id == id || unsplit_id(&schema.id) == id)
-        .peekable();
-    named.peek().is_some() && named.all(|schema| dropped.contains(schema.id.as_str()))
+        .any(|diagnostic| diagnostic.schema.is_some())
+}
+
+/// Count `(total, dropped)` schemas for every schema id and unsplit source id so diagnostic
+/// filtering answers `left_out` in O(1) per diagnostic instead of scanning all schemas.
+fn left_out_schema_stats<'a>(
+    graph: &'a ApiGraph,
+    dropped: &BTreeSet<&str>,
+) -> HashMap<&'a str, (usize, usize)> {
+    let mut stats: HashMap<&'a str, (usize, usize)> = HashMap::with_capacity(graph.schemas.len());
+    for schema in &graph.schemas {
+        let id = schema.id.as_str();
+        let is_dropped = usize::from(dropped.contains(id));
+        let entry = stats.entry(id).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += is_dropped;
+        let source = unsplit_id(id);
+        if source != id {
+            let entry = stats.entry(source).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += is_dropped;
+        }
+    }
+    stats
 }
 
 #[cfg(test)]

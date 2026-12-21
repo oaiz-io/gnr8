@@ -2,20 +2,24 @@
 //!
 //! These are the pure, byte-identical pieces of `gosdk::emit`/`pysdk::emit`/`tssdk::emit`: identifier
 //! tokenization ([`split_words`]), path joining ([`join_path`]) and templating ([`path_tokens`] +
-//! [`path_tokens_match`]), and graph-walking model/response resolvers ([`success_responses_of`],
-//! [`request_body_models_of`]).
+//! [`path_tokens_match`]), and graph-walking model/response resolvers ([`SchemaLookup::success_responses_of`],
+//! [`SchemaLookup::request_body_models_of`]).
 //! They contain NO per-language formatting — the casers (`exported`/`snake`/`camel`/…) and the type
 //! mappers (`go_type`/`py_type`/`ts_type`) stay in each emitter, where they genuinely diverge. One
 //! definition per fact (AGENTS.md rule 3).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 
 use gnr8::facts::LiteralValue;
 use gnr8::sdk::SdkCli;
 
 use crate::graph::direction::SchemaDirections;
-use crate::graph::{intersect_enum_values, ApiGraph, Field, Operation, Param, Prim, Schema, Type};
+use crate::graph::{
+    intersect_enum_values, ApiGraph, Field, Operation, OperationDocsPolicy, OperationRuntimePolicy,
+    PaginationPolicy, Param, Prim, Schema, Type,
+};
 use crate::sdk::layout::SdkFileLayout;
 use crate::CoreError;
 
@@ -104,7 +108,7 @@ pub(crate) fn file_stem(name: &str) -> String {
 /// Convert an identifier into kebab-case over [`split_words`].
 ///
 /// Unlike [`kebab_stem`], this does not inject a `value`/`value_` prefix: a command or flag name
-/// that would be empty must fail at [`check_cli_names`], not silently become `value-...`.
+/// that would be empty must fail at [`check_cli_names_with_lookup`], not silently become `value-...`.
 pub(crate) fn kebab(name: &str) -> String {
     split_words(name)
         .iter()
@@ -193,6 +197,7 @@ pub(crate) fn body_field_flags(
     cli: &SdkCli,
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<Vec<BodyFieldFlag>, CoreError> {
     let Some(command) = cli.spec_command(&op.id) else {
         return Ok(Vec::new());
@@ -200,7 +205,7 @@ pub(crate) fn body_field_flags(
     if !command.body_fields {
         return Ok(Vec::new());
     }
-    let bodies = request_body_models_of(op, graph)?;
+    let bodies = lookup.request_body_models_of(op, graph)?;
     let Some(body) = bodies.first() else {
         return Err(CoreError::SdkGen {
             message: format!(
@@ -209,11 +214,11 @@ pub(crate) fn body_field_flags(
             ),
         });
     };
-    scalar_object_fields(graph, &Type::Named(body.schema_id.clone()), 0)
+    scalar_object_fields(lookup, &Type::Named(body.schema_id.clone()), 0)
 }
 
 fn scalar_object_fields(
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     ty: &Type,
     depth: usize,
 ) -> Result<Vec<BodyFieldFlag>, CoreError> {
@@ -222,15 +227,15 @@ fn scalar_object_fields(
     }
     match ty {
         Type::Named(id) => {
-            let Some(schema) = graph.schemas.iter().find(|schema| &schema.id == id) else {
+            let Some(schema) = lookup.by_id(id) else {
                 return Ok(Vec::new());
             };
-            scalar_object_fields(graph, &schema.body, depth + 1)
+            scalar_object_fields(lookup, &schema.body, depth + 1)
         }
         Type::Object(fields) => {
             let mut out = Vec::new();
             for field in fields {
-                if !is_scalar_flag_schema(graph, &field.schema, 0) {
+                if !is_scalar_flag_schema(lookup, &field.schema, 0) {
                     continue;
                 }
                 out.push(BodyFieldFlag {
@@ -246,18 +251,16 @@ fn scalar_object_fields(
     }
 }
 
-fn is_scalar_flag_schema(graph: &ApiGraph, ty: &Type, depth: usize) -> bool {
+fn is_scalar_flag_schema(lookup: &SchemaLookup<'_>, ty: &Type, depth: usize) -> bool {
     if depth > 8 {
         return false;
     }
     match ty {
         Type::Primitive(_) | Type::WellKnown(_) | Type::Enum(_) => true,
-        Type::Named(id) => graph
-            .schemas
-            .iter()
-            .find(|schema| &schema.id == id)
-            .is_some_and(|schema| is_scalar_flag_schema(graph, &schema.body, depth + 1)),
-        Type::Array(inner) => is_scalar_flag_schema(graph, inner, depth + 1),
+        Type::Named(id) => lookup
+            .by_id(id)
+            .is_some_and(|schema| is_scalar_flag_schema(lookup, &schema.body, depth + 1)),
+        Type::Array(inner) => is_scalar_flag_schema(lookup, inner, depth + 1),
         Type::Object(_) | Type::Map { .. } | Type::Union(_) | Type::Any {} => false,
     }
 }
@@ -300,6 +303,7 @@ pub(crate) fn body_help(
     cli: &SdkCli,
     op: &Operation,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<Option<BodyHelp>, CoreError> {
     let fixed_body = cli
         .spec_command(&op.id)
@@ -307,21 +311,21 @@ pub(crate) fn body_help(
     if fixed_body.is_some() {
         return Ok(None);
     }
-    let bodies = request_body_models_of(op, graph)?;
+    let bodies = lookup.request_body_models_of(op, graph)?;
     let Some(body) = bodies.first() else {
         return Ok(None);
     };
-    let flagged: BTreeSet<String> = body_field_flags(cli, op, graph)?
+    let flagged: BTreeSet<String> = body_field_flags(cli, op, graph, lookup)?
         .into_iter()
         .map(|field| field.json_name)
         .collect();
-    let root = Type::Named(body.schema_id.clone());
+    let find_schema = |id: &str| lookup.by_id(id);
     let mut walk = BodyHelpWalk {
-        graph,
+        find_schema: &find_schema,
         visited: BTreeMap::new(),
         fields: Vec::new(),
     };
-    if let Some(shape) = walk.object_shape(&root)? {
+    if let Some(shape) = walk.named_object_shape(&body.schema_id)? {
         let prefix = if shape.arrays.is_empty() {
             String::new()
         } else {
@@ -344,22 +348,25 @@ struct ObjectShape<'a> {
     schema_id: Option<&'a str>,
 }
 
-struct BodyHelpWalk<'a> {
-    graph: &'a ApiGraph,
+struct BodyHelpWalk<'a, 'f, F> {
+    find_schema: &'f F,
     /// Named object schemas already listed, keyed to the path that lists them.
     visited: BTreeMap<&'a str, String>,
     fields: Vec<BodyHelpField>,
 }
 
-impl<'a> BodyHelpWalk<'a> {
+impl<'a, F: Fn(&str) -> Option<&'a Schema>> BodyHelpWalk<'a, '_, F> {
     fn schema(&self, id: &str) -> Result<&'a Schema, CoreError> {
-        self.graph
-            .schemas
-            .iter()
-            .find(|schema| schema.id == id)
-            .ok_or_else(|| CoreError::SdkGen {
-                message: format!("request body references dangling $ref '{id}'"),
-            })
+        (self.find_schema)(id).ok_or_else(|| CoreError::SdkGen {
+            message: format!("request body references dangling $ref '{id}'"),
+        })
+    }
+
+    fn named_object_shape(&self, id: &str) -> Result<Option<ObjectShape<'a>>, CoreError> {
+        let schema = self.schema(id)?;
+        let mut seen = BTreeSet::new();
+        seen.insert(schema.id.as_str());
+        self.object_shape_from(&schema.body, Some(schema.id.as_str()), seen)
     }
 
     fn push_fields(
@@ -416,9 +423,16 @@ impl<'a> BodyHelpWalk<'a> {
 
     /// The object `ty` holds, through arrays and named aliases, or `None` for any other shape.
     fn object_shape(&self, ty: &'a Type) -> Result<Option<ObjectShape<'a>>, CoreError> {
+        self.object_shape_from(ty, None, BTreeSet::new())
+    }
+
+    fn object_shape_from(
+        &self,
+        ty: &'a Type,
+        mut schema_id: Option<&'a str>,
+        mut seen: BTreeSet<&'a str>,
+    ) -> Result<Option<ObjectShape<'a>>, CoreError> {
         let mut arrays = String::new();
-        let mut schema_id = None;
-        let mut seen = BTreeSet::new();
         let mut current = ty;
         loop {
             match current {
@@ -532,26 +546,26 @@ impl<'a> BodyHelpWalk<'a> {
 /// View declared for this operation's success body, if any.
 pub(crate) fn command_view<'a>(
     cli: &'a SdkCli,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
 ) -> Option<&'a gnr8::sdk::CliView> {
-    let name = row_schema_name(graph, op)?;
+    let name = row_schema_name(lookup, op)?;
     cli.views.iter().find(|view| view.schema == name)
 }
 
 /// The name of the schema one printed row of this command is: the item schema of a list or page,
 /// otherwise the success body's own schema. A view is declared for the thing a row shows.
-fn row_schema_name<'a>(graph: &'a ApiGraph, op: &Operation) -> Option<&'a str> {
-    let schema = success_schema(graph, op)?;
+fn row_schema_name<'a>(lookup: &SchemaLookup<'a>, op: &Operation) -> Option<&'a str> {
+    let schema = success_schema(lookup, op)?;
     let items = match (
-        cli_result_shape(graph, op),
-        resolve_alias(graph, &schema.body, 0),
+        cli_result_shape(lookup, op),
+        resolve_alias(lookup, &schema.body, 0),
     ) {
         (CliResultShape::Object, _) => return Some(schema.name.as_str()),
         (CliResultShape::List, Type::Array(inner)) => inner.as_ref(),
         (CliResultShape::Page(key), Type::Object(fields)) => {
             let field = fields.iter().find(|field| field.json_name == key)?;
-            let Type::Array(inner) = resolve_alias(graph, &field.schema, 0) else {
+            let Type::Array(inner) = resolve_alias(lookup, &field.schema, 0) else {
                 return None;
             };
             inner.as_ref()
@@ -561,11 +575,7 @@ fn row_schema_name<'a>(graph: &'a ApiGraph, op: &Operation) -> Option<&'a str> {
     let Type::Named(id) = items else {
         return None;
     };
-    graph
-        .schemas
-        .iter()
-        .find(|schema| &schema.id == id)
-        .map(|schema| schema.name.as_str())
+    lookup.by_id(id).map(|schema| schema.name.as_str())
 }
 
 /// Runnable examples declared on this command's spec.
@@ -589,7 +599,7 @@ pub(crate) fn command_docs_url<'a>(cli: &'a SdkCli, op: &Operation) -> Option<&'
 /// Output note: spec override, else schema name plus view preview fields.
 pub(crate) fn command_output_note(
     cli: &SdkCli,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
 ) -> Option<String> {
     if let Some(note) = cli
@@ -598,8 +608,8 @@ pub(crate) fn command_output_note(
     {
         return Some(note);
     }
-    let name = success_schema(graph, op)?.name.as_str();
-    if let Some(view) = command_view(cli, graph, op) {
+    let name = success_schema(lookup, op)?.name.as_str();
+    if let Some(view) = command_view(cli, lookup, op) {
         if !view.preview.is_empty() {
             return Some(format!("{}: {}", view.schema, view.preview.join(", ")));
         }
@@ -616,6 +626,7 @@ pub(crate) fn help_spec_json(
     ops: &[&Operation],
     graph: &ApiGraph,
 ) -> Result<String, CoreError> {
+    let lookup = SchemaLookup::new(graph);
     let mut commands = Vec::new();
     for op in ops {
         let mut object = serde_json::Map::new();
@@ -651,14 +662,14 @@ pub(crate) fn help_spec_json(
                 serde_json::Value::String(url.to_string()),
             );
         }
-        if let Some(note) = command_output_note(cli, graph, op) {
+        if let Some(note) = command_output_note(cli, &lookup, op) {
             object.insert("output".to_string(), serde_json::Value::String(note));
         }
         object.insert(
             "flags".to_string(),
-            serde_json::Value::Array(command_flag_specs(cli, graph, op)?),
+            serde_json::Value::Array(command_flag_specs(cli, graph, op, &lookup)?),
         );
-        if let Some(body) = body_help(cli, op, graph)? {
+        if let Some(body) = body_help(cli, op, graph, &lookup)? {
             object.insert("body".to_string(), body_spec(&body));
         }
         commands.push(serde_json::Value::Object(object));
@@ -676,17 +687,18 @@ fn command_flag_specs(
     cli: &SdkCli,
     graph: &ApiGraph,
     op: &Operation,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<Vec<serde_json::Value>, CoreError> {
     let mut flags = Vec::new();
-    let paging = paging_param_names(graph, op);
+    let paging = paging_param_names(lookup, op);
     for param in &op.params {
         if is_positional_param(cli, op, &param.name) || paging.contains(param.name.as_str()) {
             continue;
         }
-        flags.push(param_flag_spec(graph, param));
+        flags.push(param_flag_spec(lookup, param));
     }
-    for field in body_field_flags(cli, op, graph)? {
-        let (type_name, members) = json_flag_type(graph, &field.schema);
+    for field in body_field_flags(cli, op, graph, lookup)? {
+        let (type_name, members) = json_flag_type(lookup, &field.schema);
         flags.push(flag_spec(
             &field.flag,
             false,
@@ -696,18 +708,10 @@ fn command_flag_specs(
             None,
         ));
     }
-    if graph
-        .pagination
-        .iter()
-        .any(|policy| policy.operation_id == op.id)
-    {
+    if lookup.pagination_policy(&op.id).is_some() {
         flags.push(flag_spec("limit", false, LIMIT_HELP, "integer", &[], None));
         flags.push(flag_spec("all", false, ALL_HELP, "boolean", &[], None));
-        if graph
-            .pagination
-            .iter()
-            .any(|policy| policy.operation_id == op.id && policy.cursor_param.is_some())
-        {
+        if lookup.pagination_has_cursor(&op.id) {
             flags.push(flag_spec("cursor", false, CURSOR_HELP, "string", &[], None));
         }
     }
@@ -753,7 +757,7 @@ fn command_flag_specs(
         };
         flags.push(flag_spec(name, false, help, kind, &members, None));
     }
-    let bodies = request_body_models_of(op, graph)?;
+    let bodies = lookup.request_body_models_of(op, graph)?;
     let fixed_body = cli
         .spec_command(&op.id)
         .and_then(|command| command.fixed_body.as_deref());
@@ -889,8 +893,8 @@ pub(crate) fn body_help_rows(body: &BodyHelp) -> Vec<String> {
         .collect()
 }
 
-fn param_flag_spec(graph: &ApiGraph, param: &Param) -> serde_json::Value {
-    let (type_name, enum_values) = json_flag_type(graph, &param.schema);
+fn param_flag_spec(lookup: &SchemaLookup<'_>, param: &Param) -> serde_json::Value {
+    let (type_name, enum_values) = json_flag_type(lookup, &param.schema);
     let enum_values = if enum_values.is_empty() {
         param.constraints.enum_values.clone()
     } else {
@@ -907,20 +911,16 @@ fn param_flag_spec(graph: &ApiGraph, param: &Param) -> serde_json::Value {
     )
 }
 
-fn json_flag_type(graph: &ApiGraph, ty: &Type) -> (&'static str, Vec<String>) {
+fn json_flag_type(lookup: &SchemaLookup<'_>, ty: &Type) -> (&'static str, Vec<String>) {
     match ty {
         Type::Primitive(Prim::Bool) => ("boolean", Vec::new()),
         Type::Primitive(Prim::Int { .. }) => ("integer", Vec::new()),
         Type::Primitive(Prim::Float { .. }) => ("number", Vec::new()),
         Type::Enum(members) => ("string", members.clone()),
         Type::Array(_) => ("array", Vec::new()),
-        Type::Named(id) => graph
-            .schemas
-            .iter()
-            .find(|schema| &schema.id == id)
-            .map_or(("string", Vec::new()), |schema| {
-                json_flag_type(graph, &schema.body)
-            }),
+        Type::Named(id) => lookup.by_id(id).map_or(("string", Vec::new()), |schema| {
+            json_flag_type(lookup, &schema.body)
+        }),
         _ => ("string", Vec::new()),
     }
 }
@@ -1078,24 +1078,24 @@ pub(crate) fn pager_env_var(program: &str) -> String {
 /// A named schema or inline object contributes its wire names. An array contributes the item's
 /// keys. Anything else has no fields to list — `--fields help` then says so, rather than inventing
 /// names from the Go or Python type.
-pub(crate) fn response_field_names(graph: &ApiGraph, op: &Operation) -> Vec<String> {
-    let Some(schema) = success_schema(graph, op) else {
+pub(crate) fn response_field_names(lookup: &SchemaLookup<'_>, op: &Operation) -> Vec<String> {
+    let Some(schema) = success_schema(lookup, op) else {
         return Vec::new();
     };
-    object_json_names(graph, &schema.body, 1)
+    object_json_names(lookup, &schema.body, 1)
 }
 
 /// The schema of an operation's one typed JSON success body.
 ///
 /// [`SuccessResponses::body_model`] carries the schema's *name* (the SDK model it decodes into),
 /// not its id, so it is resolved by name here. A `text/*` reply has none: it is returned as text.
-fn success_schema<'a>(graph: &'a ApiGraph, op: &Operation) -> Option<&'a Schema> {
-    let success = success_responses_of(op, graph).ok()?;
+fn success_schema<'a>(lookup: &SchemaLookup<'a>, op: &Operation) -> Option<&'a Schema> {
+    let success = lookup.success_responses_of(op).ok()?;
     if success.text_body {
         return None;
     }
     let model = success.body_model?;
-    graph.schemas.iter().find(|schema| schema.name == model)
+    lookup.by_name(&model)
 }
 
 /// How a generated CLI reads one operation's success body: as a list of items, or as one value.
@@ -1115,24 +1115,20 @@ pub(crate) enum CliResultShape {
 /// only field is an array has nothing but its items to describe, so it is a page keyed by that
 /// field — a policy, where one exists, names that same field. Every other object is one resource:
 /// the generated program never guesses a list from the shape of a response it received.
-pub(crate) fn cli_result_shape(graph: &ApiGraph, op: &Operation) -> CliResultShape {
-    let Some(schema) = success_schema(graph, op) else {
+pub(crate) fn cli_result_shape(lookup: &SchemaLookup<'_>, op: &Operation) -> CliResultShape {
+    let Some(schema) = success_schema(lookup, op) else {
         return CliResultShape::Object;
     };
-    let body = resolve_alias(graph, &schema.body, 0);
+    let body = resolve_alias(lookup, &schema.body, 0);
     if matches!(body, Type::Array(_)) {
         return CliResultShape::List;
     }
-    if let Some(policy) = graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
-    {
+    if let Some(policy) = lookup.pagination_policy(&op.id) {
         return CliResultShape::Page(policy.items_field.clone());
     }
     if let Type::Object(fields) = body {
         if let [only] = fields.as_slice() {
-            if matches!(resolve_alias(graph, &only.schema, 0), Type::Array(_)) {
+            if matches!(resolve_alias(lookup, &only.schema, 0), Type::Array(_)) {
                 return CliResultShape::Page(only.json_name.clone());
             }
         }
@@ -1141,13 +1137,13 @@ pub(crate) fn cli_result_shape(graph: &ApiGraph, op: &Operation) -> CliResultSha
 }
 
 /// Follow named references to the type they stand for, bounded against a cyclic alias.
-fn resolve_alias<'a>(graph: &'a ApiGraph, ty: &'a Type, depth: usize) -> &'a Type {
+fn resolve_alias<'a>(lookup: &SchemaLookup<'a>, ty: &'a Type, depth: usize) -> &'a Type {
     if depth > 8 {
         return ty;
     }
     if let Type::Named(id) = ty {
-        if let Some(schema) = graph.schemas.iter().find(|schema| &schema.id == id) {
-            return resolve_alias(graph, &schema.body, depth + 1);
+        if let Some(schema) = lookup.by_id(id) {
+            return resolve_alias(lookup, &schema.body, depth + 1);
         }
     }
     ty
@@ -1157,32 +1153,32 @@ fn resolve_alias<'a>(graph: &'a ApiGraph, ty: &'a Type, depth: usize) -> &'a Typ
 ///
 /// Only a cursor `PaginationPolicy` with both a request cursor parameter and a response
 /// next-cursor field produces one, so a "Next page" hint never names a flag the command lacks.
-pub(crate) fn cli_next_cursor_field<'a>(graph: &'a ApiGraph, op: &Operation) -> Option<&'a str> {
-    let policy = graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)?;
+pub(crate) fn cli_next_cursor_field<'a>(
+    lookup: &SchemaLookup<'a>,
+    op: &Operation,
+) -> Option<&'a str> {
+    let policy = lookup.pagination_policy(&op.id)?;
     policy.cursor_param.as_ref()?;
     policy.next_cursor_field.as_deref()
 }
 
-fn object_json_names(graph: &ApiGraph, ty: &Type, depth: usize) -> Vec<String> {
+fn object_json_names(lookup: &SchemaLookup<'_>, ty: &Type, depth: usize) -> Vec<String> {
     if depth > 8 {
         return Vec::new();
     }
     match ty {
         Type::Named(id) => {
-            let Some(schema) = graph.schemas.iter().find(|schema| &schema.id == id) else {
+            let Some(schema) = lookup.by_id(id) else {
                 return Vec::new();
             };
-            object_json_names(graph, &schema.body, depth + 1)
+            object_json_names(lookup, &schema.body, depth + 1)
         }
         Type::Object(fields) => fields.iter().map(|field| field.json_name.clone()).collect(),
-        Type::Array(inner) => object_json_names(graph, inner, depth + 1),
+        Type::Array(inner) => object_json_names(lookup, inner, depth + 1),
         Type::Union(members) => members
             .iter()
             .find_map(|member| {
-                let names = object_json_names(graph, member, depth + 1);
+                let names = object_json_names(lookup, member, depth + 1);
                 (!names.is_empty()).then_some(names)
             })
             .unwrap_or_default(),
@@ -1224,20 +1220,20 @@ pub(crate) fn parameter_flag_help(param: &Param) -> String {
 /// is bound on the root parser, which is not a command, so it is not reserved here. `--format`,
 /// `--json`, `--fields`, `--output`, `--quiet`, `--debug`, `--yes` and `--no-input` are globals
 /// every generated command binds.
-fn reserved_flags_for(op: &Operation, graph: &ApiGraph) -> Result<BTreeSet<String>, CoreError> {
+fn reserved_flags_for(
+    op: &Operation,
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+) -> Result<BTreeSet<String>, CoreError> {
     let mut reserved: BTreeSet<String> = ALWAYS_RESERVED_FLAGS
         .iter()
         .map(|flag| (*flag).to_string())
         .collect();
-    if !request_body_models_of(op, graph)?.is_empty() {
+    if !lookup.request_body_models_of(op, graph)?.is_empty() {
         reserved.insert("body".to_string());
         reserved.insert("body-file".to_string());
     }
-    if graph
-        .pagination
-        .iter()
-        .any(|policy| policy.operation_id == op.id)
-    {
+    if lookup.pagination_policy(&op.id).is_some() {
         reserved.insert("limit".to_string());
         reserved.insert("all".to_string());
         reserved.insert("cursor".to_string());
@@ -1663,6 +1659,215 @@ fn unknown_security_scheme_error(op: &Operation, scheme_id: &str) -> CoreError {
     }
 }
 
+/// O(1) lookup index over one immutable [`ApiGraph`]'s schemas and per-operation policies.
+///
+/// Built once per target/emitter pass so per-schema and per-operation emission avoids quadratic
+/// `graph.schemas.iter().find(...)` and policy scans while keeping exact first-match lookup
+/// semantics on any graph (sorted or unsorted). Secondary maps (multipart request-body anchors,
+/// docs, pagination, and runtime policies) populate lazily on first use and hold owned keys +
+/// indices so `SchemaLookup<'a>` stays covariant in `'a`.
+pub(crate) struct SchemaLookup<'a> {
+    graph: &'a ApiGraph,
+    by_id: HashMap<&'a str, &'a Schema>,
+    by_name: HashMap<&'a str, &'a Schema>,
+    request_body_ops: OnceLock<HashMap<Box<str>, Vec<usize>>>,
+    operation_docs: OnceLock<HashMap<Box<str>, usize>>,
+    pagination: OnceLock<HashMap<Box<str>, (usize, bool)>>,
+    operation_runtime: OnceLock<HashMap<Box<str>, usize>>,
+}
+
+impl<'a> SchemaLookup<'a> {
+    pub(crate) fn new(graph: &'a ApiGraph) -> Self {
+        let mut by_id = HashMap::with_capacity(graph.schemas.len());
+        let mut by_name = HashMap::with_capacity(graph.schemas.len());
+        for schema in &graph.schemas {
+            by_id.entry(schema.id.as_str()).or_insert(schema);
+            by_name.entry(schema.name.as_str()).or_insert(schema);
+        }
+        Self {
+            graph,
+            by_id,
+            by_name,
+            request_body_ops: OnceLock::new(),
+            operation_docs: OnceLock::new(),
+            pagination: OnceLock::new(),
+            operation_runtime: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn by_id(&self, id: &str) -> Option<&'a Schema> {
+        self.by_id.get(id).copied()
+    }
+
+    pub(crate) fn by_name(&self, name: &str) -> Option<&'a Schema> {
+        self.by_name.get(name).copied()
+    }
+
+    pub(crate) fn has_name(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    pub(crate) fn docs_policy(&self, operation_id: &str) -> Option<&'a OperationDocsPolicy> {
+        let map = self.operation_docs.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.graph.operation_docs.len());
+            for (idx, policy) in self.graph.operation_docs.iter().enumerate() {
+                map.entry(policy.operation_id.as_str().into())
+                    .or_insert(idx);
+            }
+            map
+        });
+        map.get(operation_id)
+            .map(|&idx| &self.graph.operation_docs[idx])
+    }
+
+    fn pagination_map(&self) -> &HashMap<Box<str>, (usize, bool)> {
+        self.pagination.get_or_init(|| {
+            let mut map: HashMap<Box<str>, (usize, bool)> =
+                HashMap::with_capacity(self.graph.pagination.len());
+            for (idx, policy) in self.graph.pagination.iter().enumerate() {
+                let has_cursor = policy.cursor_param.is_some();
+                map.entry(policy.operation_id.as_str().into())
+                    .and_modify(|(_, any_cursor)| *any_cursor |= has_cursor)
+                    .or_insert((idx, has_cursor));
+            }
+            map
+        })
+    }
+
+    pub(crate) fn pagination_policy(&self, operation_id: &str) -> Option<&'a PaginationPolicy> {
+        self.pagination_map()
+            .get(operation_id)
+            .map(|&(idx, _)| &self.graph.pagination[idx])
+    }
+
+    pub(crate) fn pagination_has_cursor(&self, operation_id: &str) -> bool {
+        self.pagination_map()
+            .get(operation_id)
+            .is_some_and(|&(_, any_cursor)| any_cursor)
+    }
+
+    pub(crate) fn runtime_policy(&self, operation_id: &str) -> Option<&'a OperationRuntimePolicy> {
+        let map = self.operation_runtime.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.graph.operation_runtime.len());
+            for (idx, policy) in self.graph.operation_runtime.iter().enumerate() {
+                map.entry(policy.operation_id.as_str().into())
+                    .or_insert(idx);
+            }
+            map
+        });
+        map.get(operation_id)
+            .map(|&idx| &self.graph.operation_runtime[idx])
+    }
+
+    pub(crate) fn binary_value_shape(&self, schema: &Type) -> Result<BinaryValueShape, CoreError> {
+        binary_value_shape_with(schema, &|id| self.by_id(id))
+    }
+
+    pub(crate) fn schema_is_multipart_request(&self, schema_id: &str) -> Result<bool, CoreError> {
+        let request_body_ops = self.request_body_ops.get_or_init(|| {
+            let mut map: HashMap<Box<str>, Vec<usize>> = HashMap::new();
+            for (op_index, operation) in self.graph.operations.iter().enumerate() {
+                for body in operation
+                    .request_body
+                    .iter()
+                    .chain(operation.request_body_variants.iter().map(|v| &v.body))
+                {
+                    let ops = map.entry(body.ref_id.as_str().into()).or_default();
+                    if ops.last().copied() != Some(op_index) {
+                        ops.push(op_index);
+                    }
+                }
+            }
+            map
+        });
+        let Some(op_indices) = request_body_ops.get(schema_id) else {
+            return Ok(false);
+        };
+        for &op_index in op_indices {
+            let operation = &self.graph.operations[op_index];
+            if request_body_declarations_with(operation, self.docs_policy(&operation.id))?
+                .iter()
+                .any(|(media, id)| {
+                    *id == schema_id
+                        && request_body_encoding(media) == Some(RequestBodyEncoding::Multipart)
+                })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn check_path_parameters(&self, op: &Operation) -> Result<(), CoreError> {
+        check_path_parameters_with(op, &|id| self.by_id(id))
+    }
+
+    pub(crate) fn error_response_bodies_of(
+        &self,
+        op: &Operation,
+    ) -> Result<Vec<ErrorResponseBody>, CoreError> {
+        error_response_bodies_with(op, &|id| self.by_id(id))
+    }
+
+    pub(crate) fn success_responses_of(
+        &self,
+        op: &Operation,
+    ) -> Result<SuccessResponses, CoreError> {
+        success_responses_with(op, &|id| self.by_id(id))
+    }
+
+    pub(crate) fn request_body_models_of(
+        &self,
+        op: &Operation,
+        _graph: &ApiGraph,
+    ) -> Result<Vec<RequestBodyModel>, CoreError> {
+        request_body_models_inner(op, self.docs_policy(&op.id), &|id| self.by_id(id))
+    }
+}
+
+pub(crate) fn binary_value_shape_with<'a>(
+    schema: &Type,
+    find_schema: &impl Fn(&str) -> Option<&'a Schema>,
+) -> Result<BinaryValueShape, CoreError> {
+    fn resolve<'a>(
+        schema: &Type,
+        find_schema: &impl Fn(&str) -> Option<&'a Schema>,
+        seen: &mut BTreeSet<String>,
+    ) -> Result<BinaryValueShape, CoreError> {
+        match schema {
+            Type::Primitive(Prim::Bytes) => Ok(BinaryValueShape::Single),
+            Type::Array(items) => Ok(match resolve(items, find_schema, seen)? {
+                BinaryValueShape::Single => BinaryValueShape::Repeated,
+                BinaryValueShape::Other | BinaryValueShape::Repeated => BinaryValueShape::Other,
+            }),
+            Type::Named(ref_id) => {
+                if !seen.insert(ref_id.clone()) {
+                    return Err(CoreError::SdkGen {
+                        message: format!(
+                            "cyclic schema reference '{ref_id}' cannot determine multipart binary shape"
+                        ),
+                    });
+                }
+                let target = find_schema(ref_id).ok_or_else(|| CoreError::SdkGen {
+                    message: format!(
+                        "dangling schema reference '{ref_id}' cannot determine multipart binary shape"
+                    ),
+                })?;
+                resolve(&target.body, find_schema, seen)
+            }
+            Type::Primitive(_)
+            | Type::WellKnown(_)
+            | Type::Map { .. }
+            | Type::Object(_)
+            | Type::Enum(_)
+            | Type::Union(_)
+            | Type::Any {} => Ok(BinaryValueShape::Other),
+        }
+    }
+
+    resolve(schema, find_schema, &mut BTreeSet::new())
+}
+
 /// Proof that a graph's schema names are unique in one target's symbol space.
 ///
 /// Uniqueness is a property of the GRAPH, not of any one emitted file, so it is established once per
@@ -1731,13 +1936,24 @@ pub(crate) fn check_unique_model_file_names(
 /// top-level command collides with a group name; a flag collides with a global this command binds;
 /// two parameters of one operation kebab to one flag. No auto-rename table — the user fixes the
 /// graph with `RenameOperation` or a source change.
+#[cfg(test)]
+pub(crate) fn check_cli_names(
+    ops: &[&Operation],
+    graph: &ApiGraph,
+    cli: &SdkCli,
+) -> Result<(), CoreError> {
+    let lookup = SchemaLookup::new(graph);
+    check_cli_names_with_lookup(ops, graph, &lookup, cli)
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one function enumerates every CLI name collision so the error text stays in one place"
 )]
-pub(crate) fn check_cli_names(
+pub(crate) fn check_cli_names_with_lookup(
     ops: &[&Operation],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
 ) -> Result<(), CoreError> {
     let program = cli.program.as_str();
@@ -1805,15 +2021,24 @@ pub(crate) fn check_cli_names(
         }
     }
 
-    for op in ops.iter().copied() {
-        let path = command_invocation(cli, op);
-        if let Some(other) = ops
-            .iter()
-            .copied()
-            .find(|other| command_invocation(cli, other).starts_with(&format!("{path} ")))
-        {
+    let invocations: Vec<String> = ops.iter().map(|op| command_invocation(cli, op)).collect();
+    let mut by_prefix: HashMap<&str, usize> = HashMap::with_capacity(invocations.len() * 2);
+    for (idx, inv) in invocations.iter().enumerate() {
+        for (pos, byte) in inv.bytes().enumerate() {
+            if byte == b' ' {
+                by_prefix.entry(&inv[..pos]).or_insert(idx);
+            }
+        }
+    }
+    for (idx, op) in ops.iter().copied().enumerate() {
+        let path = invocations[idx].as_str();
+        if let Some(&other_idx) = by_prefix.get(path) {
+            let other = ops[other_idx];
             return Err(CoreError::SdkGen {
-                message: format!("CLI {program:?} command {path:?} (operation '{}') collides with the sub-noun in {:?} (operation '{}')", op.id, command_invocation(cli, other), other.id),
+                message: format!(
+                    "CLI {program:?} command {path:?} (operation '{}') collides with the sub-noun in {:?} (operation '{}')",
+                    op.id, invocations[other_idx], other.id
+                ),
             });
         }
     }
@@ -1839,13 +2064,13 @@ pub(crate) fn check_cli_names(
     }
 
     for op in ops.iter().copied() {
-        let paging = paging_param_names(graph, op);
+        let paging = paging_param_names(lookup, op);
         // Every flag name this command binds for a parameter, including the `--no-<flag>` negation
         // both emitters bind for a boolean. Two registrations of one name is not a rendering wart:
         // Go's `flag` panics on a name already in use and argparse raises `ArgumentError` while
         // building the parser, so the emitted program cannot start — not even `--help`.
-        let reserved = reserved_flags_for(op, graph)?;
-        let body_fields = body_field_flags(cli, op, graph)?;
+        let reserved = reserved_flags_for(op, graph, lookup)?;
+        let body_fields = body_field_flags(cli, op, graph, lookup)?;
         let mut bound: BTreeMap<String, FlagOrigin<'_>> = BTreeMap::new();
         for param in &op.params {
             if paging.contains(&param.name) || is_positional_param(cli, op, &param.name) {
@@ -1952,13 +2177,21 @@ pub(crate) fn check_cli_names(
             }
         }
     }
-    check_cli_spec(ops, graph, cli)?;
+    check_cli_spec(ops, graph, lookup, cli)?;
     Ok(())
 }
 
-fn check_cli_spec(ops: &[&Operation], graph: &ApiGraph, cli: &SdkCli) -> Result<(), CoreError> {
+fn check_cli_spec(
+    ops: &[&Operation],
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    cli: &SdkCli,
+) -> Result<(), CoreError> {
     let program = cli.program.as_str();
-    let op_ids: BTreeSet<&str> = ops.iter().map(|op| op.id.as_str()).collect();
+    let mut op_by_id: HashMap<&str, &Operation> = HashMap::with_capacity(ops.len());
+    for op in ops.iter().copied() {
+        op_by_id.entry(op.id.as_str()).or_insert(op);
+    }
     let mut seen_ops: BTreeSet<&str> = BTreeSet::new();
     let mut seen_topics: BTreeSet<&str> = BTreeSet::new();
     for topic in &cli.topics {
@@ -1968,14 +2201,14 @@ fn check_cli_spec(ops: &[&Operation], graph: &ApiGraph, cli: &SdkCli) -> Result<
             });
         }
         for command in &topic.commands {
-            if !op_ids.contains(command.operation.as_str()) {
+            let Some(&op) = op_by_id.get(command.operation.as_str()) else {
                 return Err(CoreError::SdkGen {
                     message: format!(
                         "CLI {program:?} command spec wraps unknown operation '{}'",
                         command.operation
                     ),
                 });
-            }
+            };
             if !seen_ops.insert(command.operation.as_str()) {
                 return Err(CoreError::SdkGen {
                     message: format!(
@@ -1984,16 +2217,6 @@ fn check_cli_spec(ops: &[&Operation], graph: &ApiGraph, cli: &SdkCli) -> Result<
                     ),
                 });
             }
-            let op = ops
-                .iter()
-                .copied()
-                .find(|op| op.id == command.operation)
-                .ok_or_else(|| CoreError::SdkGen {
-                    message: format!(
-                        "CLI {program:?} command spec wraps unknown operation '{}'",
-                        command.operation
-                    ),
-                })?;
             let mut seen_positionals = BTreeSet::new();
             for name in &command.positionals {
                 if !seen_positionals.insert(name)
@@ -2010,7 +2233,7 @@ fn check_cli_spec(ops: &[&Operation], graph: &ApiGraph, cli: &SdkCli) -> Result<
                     });
                 }
             }
-            check_cli_compositions(program, command, op, ops, graph)?;
+            check_cli_compositions(program, command, op, &op_by_id, graph, lookup)?;
             if command.examples.is_empty() {
                 return Err(CoreError::SdkGen {
                     message: format!(
@@ -2021,19 +2244,18 @@ fn check_cli_spec(ops: &[&Operation], graph: &ApiGraph, cli: &SdkCli) -> Result<
             }
         }
     }
-    check_cli_rename_errors(ops, graph, cli)?;
-    for view in &cli.views {
-        let known = graph
-            .schemas
-            .iter()
-            .any(|schema| schema.id == view.schema || schema.name == view.schema);
-        if !known {
-            return Err(CoreError::SdkGen {
-                message: format!(
-                    "CLI {program:?} view names unknown schema '{}'",
-                    view.schema
-                ),
-            });
+    check_cli_rename_errors(ops, graph, lookup, cli)?;
+    if !cli.views.is_empty() {
+        for view in &cli.views {
+            let known = lookup.by_id(&view.schema).is_some() || lookup.has_name(&view.schema);
+            if !known {
+                return Err(CoreError::SdkGen {
+                    message: format!(
+                        "CLI {program:?} view names unknown schema '{}'",
+                        view.schema
+                    ),
+                });
+            }
         }
     }
     Ok(())
@@ -2097,10 +2319,11 @@ pub(crate) fn retired_parts(error: &gnr8::sdk::CliRenameError) -> (&[String], Op
 pub(crate) fn cli_bound_flags(
     cli: &SdkCli,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
 ) -> Result<BTreeSet<String>, CoreError> {
-    let mut bound = reserved_flags_for(op, graph)?;
-    let paging = paging_param_names(graph, op);
+    let mut bound = reserved_flags_for(op, graph, lookup)?;
+    let paging = paging_param_names(lookup, op);
     for param in &op.params {
         if paging.contains(&param.name) || is_positional_param(cli, op, &param.name) {
             continue;
@@ -2117,7 +2340,7 @@ pub(crate) fn cli_bound_flags(
     {
         bound.insert(switch.flag.clone());
     }
-    for field in body_field_flags(cli, op, graph)? {
+    for field in body_field_flags(cli, op, graph, lookup)? {
         bound.insert(field.flag);
     }
     Ok(bound)
@@ -2133,6 +2356,7 @@ pub(crate) fn cli_bound_flags(
 fn check_cli_rename_errors(
     ops: &[&Operation],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
 ) -> Result<(), CoreError> {
     let program = cli.program.as_str();
@@ -2168,7 +2392,7 @@ fn check_cli_rename_errors(
                 });
             }
             (Some(LiveNode::Generated(op)), Some(flag)) => {
-                if cli_bound_flags(cli, graph, op)?.contains(flag) {
+                if cli_bound_flags(cli, graph, lookup, op)?.contains(flag) {
                     return Err(CoreError::SdkGen {
                         message: format!(
                             "CLI {program:?} retired flag {full:?} is a flag {joined:?} binds, so \
@@ -2303,15 +2527,12 @@ fn check_cli_compositions(
     program: &str,
     command: &gnr8::sdk::CliCommand,
     op: &Operation,
-    ops: &[&Operation],
+    op_by_id: &HashMap<&str, &Operation>,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
 ) -> Result<(), CoreError> {
     if let Some(switch) = &command.switch_flag {
-        let Some(other) = ops
-            .iter()
-            .copied()
-            .find(|candidate| candidate.id == switch.operation)
-        else {
+        let Some(&other) = op_by_id.get(switch.operation.as_str()) else {
             return Err(CoreError::SdkGen {
                 message: format!(
                     "CLI {program:?} command '{}' switch flag wraps unknown operation '{}'",
@@ -2319,7 +2540,7 @@ fn check_cli_compositions(
                 ),
             });
         };
-        if !switch_inputs_match(op, other, graph) {
+        if !switch_inputs_match(op, other, graph, lookup) {
             return Err(CoreError::SdkGen {
                         message: format!(
                             "CLI {program:?} command '{}' switch operation '{}' has a different input or pagination contract from '{}'; one command cannot safely collect both operations' arguments",
@@ -2329,11 +2550,7 @@ fn check_cli_compositions(
         }
     }
     if let Some(selector) = &command.selector {
-        let Some(list_op) = ops
-            .iter()
-            .copied()
-            .find(|candidate| candidate.id == selector.list_operation)
-        else {
+        let Some(&list_op) = op_by_id.get(selector.list_operation.as_str()) else {
             return Err(CoreError::SdkGen {
                 message: format!(
                     "CLI {program:?} command '{}' selector lists unknown operation '{}'",
@@ -2353,7 +2570,12 @@ fn check_cli_compositions(
     Ok(())
 }
 
-fn switch_inputs_match(primary: &Operation, other: &Operation, graph: &ApiGraph) -> bool {
+fn switch_inputs_match(
+    primary: &Operation,
+    other: &Operation,
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+) -> bool {
     let params_match = primary.params.len() == other.params.len()
         && primary
             .params
@@ -2377,14 +2599,8 @@ fn switch_inputs_match(primary: &Operation, other: &Operation, graph: &ApiGraph)
         && primary.request_body_variants == other.request_body_variants;
     let security_matches = operation_security_alternatives(graph, primary)
         == operation_security_alternatives(graph, other);
-    let primary_paging = graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == primary.id);
-    let other_paging = graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == other.id);
+    let primary_paging = lookup.pagination_policy(&primary.id);
+    let other_paging = lookup.pagination_policy(&other.id);
     let paging_matches = match (primary_paging, other_paging) {
         (None, None) => true,
         (Some(left), Some(right)) => {
@@ -2484,12 +2700,8 @@ impl std::fmt::Display for FlagOrigin<'_> {
     }
 }
 
-fn paging_param_names(graph: &ApiGraph, op: &Operation) -> BTreeSet<String> {
-    let Some(policy) = graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
-    else {
+fn paging_param_names(lookup: &SchemaLookup<'_>, op: &Operation) -> BTreeSet<String> {
+    let Some(policy) = lookup.pagination_policy(&op.id) else {
         return BTreeSet::new();
     };
     [
@@ -2708,11 +2920,14 @@ pub(crate) fn path_tokens_match(tokens: &[String], params: &[&str]) -> bool {
 /// compute. An array, map, object or free-form path parameter has no such value, and the SDKs
 /// disagreed on what to send for one (Go `[a b]`, Python `['a', 'b']`, TypeScript `a,b`); a `label`
 /// or `matrix` style was sent as `simple`. Either is a generation error naming the parameter.
-pub(crate) fn check_path_parameters(op: &Operation, graph: &ApiGraph) -> Result<(), CoreError> {
-    fn scalar(
+fn check_path_parameters_with<'a>(
+    op: &Operation,
+    by_id: &impl Fn(&str) -> Option<&'a Schema>,
+) -> Result<(), CoreError> {
+    fn scalar<'a>(
         op: &Operation,
         ty: &Type,
-        graph: &ApiGraph,
+        by_id: &impl Fn(&str) -> Option<&'a Schema>,
         seen: &mut BTreeSet<String>,
     ) -> Result<bool, CoreError> {
         match ty {
@@ -2720,7 +2935,7 @@ pub(crate) fn check_path_parameters(op: &Operation, graph: &ApiGraph) -> Result<
             Type::Array(_) | Type::Map { .. } | Type::Object(_) | Type::Any {} => Ok(false),
             Type::Union(variants) => {
                 for variant in variants {
-                    if !scalar(op, variant, graph, seen)? {
+                    if !scalar(op, variant, by_id, seen)? {
                         return Ok(false);
                     }
                 }
@@ -2730,17 +2945,13 @@ pub(crate) fn check_path_parameters(op: &Operation, graph: &ApiGraph) -> Result<
                 if !seen.insert(ref_id.clone()) {
                     return Ok(false);
                 }
-                let target = graph
-                    .schemas
-                    .iter()
-                    .find(|schema| schema.id == *ref_id)
-                    .ok_or_else(|| CoreError::SdkGen {
-                        message: format!(
-                            "operation '{}' path parameter references dangling schema '{ref_id}'",
-                            op.id
-                        ),
-                    })?;
-                scalar(op, &target.body, graph, seen)
+                let target = by_id(ref_id).ok_or_else(|| CoreError::SdkGen {
+                    message: format!(
+                        "operation '{}' path parameter references dangling schema '{ref_id}'",
+                        op.id
+                    ),
+                })?;
+                scalar(op, &target.body, by_id, seen)
             }
         }
     }
@@ -2755,7 +2966,7 @@ pub(crate) fn check_path_parameters(op: &Operation, graph: &ApiGraph) -> Result<
                 ),
             });
         }
-        if !scalar(op, &param.schema, graph, &mut BTreeSet::new())? {
+        if !scalar(op, &param.schema, by_id, &mut BTreeSet::new())? {
             return Err(CoreError::SdkGen {
                 message: format!(
                     "operation '{}' path parameter '{}' is not a scalar; generated SDKs send a \
@@ -2843,95 +3054,6 @@ pub(crate) enum BinaryValueShape {
     Repeated,
 }
 
-/// Resolve direct and named binary field types to their scalar/repeated shape.
-///
-/// Alias traversal is semantic rather than target-specific, so every SDK sees the same answer. An
-/// alias cycle or dangling reference is a graph error instead of silently degrading a file part to a
-/// textual field.
-pub(crate) fn binary_value_shape(
-    schema: &Type,
-    graph: &ApiGraph,
-) -> Result<BinaryValueShape, CoreError> {
-    fn resolve(
-        schema: &Type,
-        graph: &ApiGraph,
-        seen: &mut BTreeSet<String>,
-    ) -> Result<BinaryValueShape, CoreError> {
-        match schema {
-            Type::Primitive(Prim::Bytes) => Ok(BinaryValueShape::Single),
-            Type::Array(items) => Ok(match resolve(items, graph, seen)? {
-                BinaryValueShape::Single => BinaryValueShape::Repeated,
-                BinaryValueShape::Other | BinaryValueShape::Repeated => BinaryValueShape::Other,
-            }),
-            Type::Named(ref_id) => {
-                if !seen.insert(ref_id.clone()) {
-                    return Err(CoreError::SdkGen {
-                        message: format!(
-                            "cyclic schema reference '{ref_id}' cannot determine multipart binary shape"
-                        ),
-                    });
-                }
-                let target = graph
-                    .schemas
-                    .iter()
-                    .find(|candidate| candidate.id == *ref_id)
-                    .ok_or_else(|| CoreError::SdkGen {
-                        message: format!(
-                            "dangling schema reference '{ref_id}' cannot determine multipart binary shape"
-                        ),
-                    })?;
-                resolve(&target.body, graph, seen)
-            }
-            Type::Primitive(_)
-            | Type::WellKnown(_)
-            | Type::Map { .. }
-            | Type::Object(_)
-            | Type::Enum(_)
-            | Type::Union(_)
-            | Type::Any {} => Ok(BinaryValueShape::Other),
-        }
-    }
-
-    resolve(schema, graph, &mut BTreeSet::new())
-}
-
-/// Whether a schema is the object carried by any multipart request body.
-///
-/// This is a shared SDK-model fact: language emitters choose their syntax for file fields, but they
-/// must all classify the schema from the same operation media semantics.
-pub(crate) fn schema_is_multipart_request(
-    graph: &ApiGraph,
-    schema_id: &str,
-) -> Result<bool, CoreError> {
-    for operation in &graph.operations {
-        // A models-only target can select one schema from a much larger graph. Its file
-        // fields do not depend on whether a client could encode unrelated request bodies.
-        if !operation
-            .request_body
-            .iter()
-            .chain(
-                operation
-                    .request_body_variants
-                    .iter()
-                    .map(|variant| &variant.body),
-            )
-            .any(|body| body.ref_id == schema_id)
-        {
-            continue;
-        }
-        if request_body_declarations(operation, graph)?
-            .iter()
-            .any(|(media, id)| {
-                *id == schema_id
-                    && request_body_encoding(media) == Some(RequestBodyEncoding::Multipart)
-            })
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 impl SuccessResponses {
     /// Whether at least one declared success has no body while another has a typed body.
     pub(crate) fn has_bodyless_alternative(&self) -> bool {
@@ -3015,9 +3137,9 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
 ///
 /// The graph currently represents only explicit numeric statuses, not `default` or ranges, so the
 /// returned list is sorted by explicit status and used before language fallback behavior.
-pub(crate) fn error_response_bodies_of(
+fn error_response_bodies_with<'a>(
     op: &Operation,
-    graph: &ApiGraph,
+    by_id: &impl Fn(&str) -> Option<&'a Schema>,
 ) -> Result<Vec<ErrorResponseBody>, CoreError> {
     let mut out = Vec::new();
     for resp in &op.responses {
@@ -3029,16 +3151,12 @@ pub(crate) fn error_response_bodies_of(
         let Some(body) = &resp.body else {
             continue;
         };
-        let model = graph
-            .schemas
-            .iter()
-            .find(|s| s.id == body.ref_id)
-            .ok_or_else(|| CoreError::SdkGen {
-                message: format!(
-                    "operation '{}' error response references dangling $ref '{}'",
-                    op.id, body.ref_id
-                ),
-            })?;
+        let model = by_id(&body.ref_id).ok_or_else(|| CoreError::SdkGen {
+            message: format!(
+                "operation '{}' error response references dangling $ref '{}'",
+                op.id, body.ref_id
+            ),
+        })?;
         out.push(ErrorResponseBody {
             status: resp.status,
             model: model.name.clone(),
@@ -3230,9 +3348,17 @@ fn refuse_foreign_text_charset(
 /// spends it on the whole run, including the OpenAPI document, which represents both responses fine.
 /// The only remedy it leaves is a `ResponseOverride` that rewrites the graph, so the document would
 /// have to misstate the response to let the SDK build.
+#[cfg(test)]
 pub(crate) fn success_responses_of(
     op: &Operation,
     graph: &ApiGraph,
+) -> Result<SuccessResponses, CoreError> {
+    SchemaLookup::new(graph).success_responses_of(op)
+}
+
+pub(crate) fn success_responses_with<'a>(
+    op: &Operation,
+    by_id: &impl Fn(&str) -> Option<&'a Schema>,
 ) -> Result<SuccessResponses, CoreError> {
     let mut statuses = Vec::new();
     let mut body_statuses = Vec::new();
@@ -3251,16 +3377,12 @@ pub(crate) fn success_responses_of(
             match resp.body_kind.as_str() {
                 "json" => {
                     if let Some(body) = &resp.body {
-                        let model = graph
-                            .schemas
-                            .iter()
-                            .find(|s| s.id == body.ref_id)
-                            .ok_or_else(|| CoreError::SdkGen {
-                                message: format!(
-                                    "operation '{}' success response references dangling $ref '{}'",
-                                    op.id, body.ref_id
-                                ),
-                            })?;
+                        let model = by_id(&body.ref_id).ok_or_else(|| CoreError::SdkGen {
+                            message: format!(
+                                "operation '{}' success response references dangling $ref '{}'",
+                                op.id, body.ref_id
+                            ),
+                        })?;
                         let media = response_media_type(resp);
                         match media_family(media) {
                             MediaFamily::Json => {}
@@ -3340,9 +3462,9 @@ pub(crate) fn success_responses_of(
 }
 
 /// The schema each request media type declares, before client-specific encoder validation.
-fn request_body_declarations<'a>(
+fn request_body_declarations_with<'a>(
     op: &'a Operation,
-    graph: &ApiGraph,
+    docs_policy: Option<&OperationDocsPolicy>,
 ) -> Result<BTreeMap<String, &'a str>, CoreError> {
     let Some(body) = &op.request_body else {
         if op.request_body_variants.is_empty() {
@@ -3360,11 +3482,7 @@ fn request_body_declarations<'a>(
         .clone()
         .unwrap_or_else(|| "application/json".to_string());
     let mut declarations = BTreeMap::from([(primary_content_type, body.ref_id.as_str())]);
-    if let Some(policy) = graph
-        .operation_docs
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
-    {
+    if let Some(policy) = docs_policy {
         for content_type in &policy.request_content_types {
             declarations
                 .entry(content_type.clone())
@@ -3393,23 +3511,20 @@ fn request_body_declarations<'a>(
 /// # Errors
 ///
 /// Returns [`CoreError::SdkGen`] if the request-body `$ref` is dangling or cannot be encoded.
-pub(crate) fn request_body_models_of(
+pub(crate) fn request_body_models_inner<'a>(
     op: &Operation,
-    graph: &ApiGraph,
+    docs_policy: Option<&OperationDocsPolicy>,
+    by_id: &impl Fn(&str) -> Option<&'a Schema>,
 ) -> Result<Vec<RequestBodyModel>, CoreError> {
-    let declarations = request_body_declarations(op, graph)?;
+    let declarations = request_body_declarations_with(op, docs_policy)?;
     let mut models = Vec::with_capacity(declarations.len());
     for (content_type, schema_id) in declarations {
-        let model = graph
-            .schemas
-            .iter()
-            .find(|schema| schema.id == *schema_id)
-            .ok_or_else(|| CoreError::SdkGen {
-                message: format!(
-                    "operation '{}' request body references dangling $ref '{}'",
-                    op.id, schema_id
-                ),
-            })?;
+        let model = by_id(schema_id).ok_or_else(|| CoreError::SdkGen {
+            message: format!(
+                "operation '{}' request body references dangling $ref '{}'",
+                op.id, schema_id
+            ),
+        })?;
         let encoding = request_body_encoding(&content_type).ok_or_else(|| CoreError::SdkGen {
             message: format!(
                 "operation '{}' request body content type '{}' is unsupported by generated SDKs; \
@@ -4802,5 +4917,132 @@ mod tests {
         let error = check_cli_names(&ops, &graph, &cli)
             .expect_err("mismatched operation inputs must be rejected");
         assert!(error.to_string().contains("different input"), "{error}");
+    }
+
+    #[test]
+    fn schema_lookup_keeps_id_and_name_namespaces_distinct() {
+        use super::SchemaLookup;
+        use crate::graph::{Schema, SourceSpan};
+        let span = || SourceSpan {
+            file: String::new(),
+            start_line: 0,
+            end_line: 0,
+        };
+        let graph = ApiGraph {
+            schemas: vec![
+                Schema {
+                    id: "User".to_string(),
+                    name: "Account".to_string(),
+                    body: Type::Object(vec![]),
+                    enum_source_order: Vec::new(),
+                    provenance: span(),
+                },
+                Schema {
+                    id: "pkg.User".to_string(),
+                    name: "User".to_string(),
+                    body: Type::Object(vec![]),
+                    enum_source_order: Vec::new(),
+                    provenance: span(),
+                },
+            ],
+            ..ApiGraph::default()
+        };
+        let lookup = SchemaLookup::new(&graph);
+        assert_eq!(
+            lookup.by_id("User").map(|s| s.name.as_str()),
+            Some("Account")
+        );
+        assert_eq!(
+            lookup.by_name("User").map(|s| s.id.as_str()),
+            Some("pkg.User")
+        );
+        assert!(lookup.has_name("User"));
+        assert!(lookup.has_name("Account"));
+        assert!(!lookup.has_name("pkg.User"));
+        assert!(lookup.by_id("Account").is_none());
+    }
+
+    #[test]
+    fn cli_sub_noun_prefix_collision_reports_first_operation_pair() {
+        use gnr8::sdk::{CliCommand, CliTopic};
+        let graph = ApiGraph {
+            operations: vec![
+                cli_op("listReviews", None, vec![]),
+                cli_op("createReview", None, vec![]),
+                cli_op("getReviews", None, vec![]),
+            ],
+            ..ApiGraph::default()
+        };
+        let ops: Vec<&Operation> = graph.operations.iter().collect();
+        let cli = SdkCli::new("bookstore").topic(
+            CliTopic::new("books")
+                .command(
+                    CliCommand::operation("listReviews", "list")
+                        .sub_noun("reviews")
+                        .example("bookstore books reviews list"),
+                )
+                .command(
+                    CliCommand::operation("createReview", "create")
+                        .sub_noun("reviews")
+                        .example("bookstore books reviews create"),
+                )
+                .command(
+                    CliCommand::operation("getReviews", "reviews")
+                        .example("bookstore books reviews"),
+                ),
+        );
+        let error = check_cli_names(&ops, &graph, &cli)
+            .expect_err("command matching another command's sub-noun prefix must fail");
+        let message = error.to_string();
+        assert!(
+            message.contains("operation 'getReviews'")
+                && message.contains("collides with the sub-noun")
+                && message.contains("operation 'listReviews'"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn pagination_has_cursor_aggregates_across_duplicate_policies() {
+        use super::SchemaLookup;
+        use crate::graph::{PaginationMode, PaginationPolicy, PaginationTermination};
+        let graph = ApiGraph {
+            pagination: vec![
+                PaginationPolicy {
+                    operation_id: "listItems".to_string(),
+                    mode: PaginationMode::Page,
+                    items_field: "items".to_string(),
+                    cursor_param: None,
+                    next_cursor_field: None,
+                    page_param: Some("page".to_string()),
+                    page_size_param: None,
+                    offset_param: None,
+                    limit_param: None,
+                    termination: PaginationTermination::EmptyItems,
+                },
+                PaginationPolicy {
+                    operation_id: "listItems".to_string(),
+                    mode: PaginationMode::Cursor,
+                    items_field: "items".to_string(),
+                    cursor_param: Some("cursor".to_string()),
+                    next_cursor_field: Some("next".to_string()),
+                    page_param: None,
+                    page_size_param: None,
+                    offset_param: None,
+                    limit_param: None,
+                    termination: PaginationTermination::NoNextCursor,
+                },
+            ],
+            ..ApiGraph::default()
+        };
+        let lookup = SchemaLookup::new(&graph);
+        assert_eq!(
+            lookup
+                .pagination_policy("listItems")
+                .map(|policy| policy.mode),
+            Some(PaginationMode::Page)
+        );
+        assert!(lookup.pagination_has_cursor("listItems"));
+        assert!(!lookup.pagination_has_cursor("otherOp"));
     }
 }

@@ -32,15 +32,14 @@
 //! A graph shape the emitter cannot represent faithfully is never approximated. Every such position
 //! is collected and generation fails once, with an error naming each schema and field.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::graph::direction::{directions_of, schema_directions, SchemaDirections};
 use crate::graph::{ApiGraph, Field, Prim, Schema, Type};
 use crate::sdk::bundle::{check_unique_file_names, SdkFile};
 use crate::sdk::emit_common::{
-    binary_value_shape, file_stem, is_json_object_key, model_file_name,
-    schema_is_multipart_request, split_words, BinaryValueShape,
+    file_stem, is_json_object_key, model_file_name, split_words, BinaryValueShape,
 };
 use crate::sdk::layout::SdkFileLayout;
 use crate::CoreError;
@@ -165,20 +164,44 @@ impl Presence {
 struct RustType {
     head: String,
     args: Vec<Self>,
+    /// Precomputed character width of [`Self::flat`], keeping [`Self::layout`] linear and stack-safe.
+    flat_width: usize,
+}
+
+impl Drop for RustType {
+    fn drop(&mut self) {
+        let mut stack = std::mem::take(&mut self.args);
+        while let Some(mut node) = stack.pop() {
+            stack.extend(std::mem::take(&mut node.args));
+        }
+    }
 }
 
 impl RustType {
     fn leaf(head: impl Into<String>) -> Self {
+        let head = head.into();
+        let flat_width = width(&head);
         Self {
-            head: head.into(),
+            head,
             args: Vec::new(),
+            flat_width,
         }
     }
 
     fn generic(head: impl Into<String>, args: Vec<Self>) -> Self {
+        let head = head.into();
+        let flat_width = if args.is_empty() {
+            width(&head)
+        } else {
+            width(&head)
+                + 2
+                + args.iter().map(|arg| arg.flat_width).sum::<usize>()
+                + 2 * (args.len() - 1)
+        };
         Self {
-            head: head.into(),
+            head,
             args,
+            flat_width,
         }
     }
 
@@ -187,13 +210,38 @@ impl RustType {
         Self::generic(head, vec![self])
     }
 
+    /// Append the type on one line without recursion.
+    fn write_flat(&self, out: &mut String) {
+        enum Step<'a> {
+            Node(&'a RustType),
+            Text(&'static str),
+        }
+        let mut stack = vec![Step::Node(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Text(text) => out.push_str(text),
+                Step::Node(node) => {
+                    out.push_str(&node.head);
+                    if !node.args.is_empty() {
+                        out.push('<');
+                        stack.push(Step::Text(">"));
+                        for (idx, arg) in node.args.iter().enumerate().rev() {
+                            stack.push(Step::Node(arg));
+                            if idx > 0 {
+                                stack.push(Step::Text(", "));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The type on one line.
     fn flat(&self) -> String {
-        if self.args.is_empty() {
-            return self.head.clone();
-        }
-        let args: Vec<String> = self.args.iter().map(Self::flat).collect();
-        format!("{}<{}>", self.head, args.join(", "))
+        let mut out = String::with_capacity(self.flat_width);
+        self.write_flat(&mut out);
+        out
     }
 
     /// The type as `rustfmt` lays it out when its first line starts `used` columns into a line
@@ -203,20 +251,62 @@ impl RustType {
     /// `None` when no layout fits there: a type with no generic arguments to break at, or one
     /// whose own name already runs past the line. `rustfmt` then leaves the item as it found it.
     fn layout(&self, indent: usize, used: usize, reserved: usize) -> Option<String> {
-        let flat = self.flat();
-        if used + width(&flat) + reserved <= MAX_WIDTH {
-            return Some(flat);
+        enum Step<'a> {
+            Node {
+                node: &'a RustType,
+                indent: usize,
+                used: usize,
+                reserved: usize,
+            },
+            Literal(&'static str),
+            Indent(usize),
         }
-        if self.args.is_empty() || used + width(&self.head) + 1 > MAX_WIDTH {
-            return None;
+        let mut out = String::new();
+        let mut stack = vec![Step::Node {
+            node: self,
+            indent,
+            used,
+            reserved,
+        }];
+        while let Some(step) = stack.pop() {
+            match step {
+                Step::Literal(text) => out.push_str(text),
+                Step::Indent(spaces) => {
+                    for _ in 0..spaces {
+                        out.push(' ');
+                    }
+                }
+                Step::Node {
+                    node,
+                    indent,
+                    used,
+                    reserved,
+                } => {
+                    if used + node.flat_width + reserved <= MAX_WIDTH {
+                        node.write_flat(&mut out);
+                        continue;
+                    }
+                    if node.args.is_empty() || used + width(&node.head) + 1 > MAX_WIDTH {
+                        return None;
+                    }
+                    let inner = indent + INDENT;
+                    out.push_str(&node.head);
+                    out.push_str("<\n");
+                    stack.push(Step::Literal(">"));
+                    stack.push(Step::Indent(indent));
+                    for arg in node.args.iter().rev() {
+                        stack.push(Step::Literal(",\n"));
+                        stack.push(Step::Node {
+                            node: arg,
+                            indent: inner,
+                            used: inner,
+                            reserved: 1,
+                        });
+                        stack.push(Step::Indent(inner));
+                    }
+                }
+            }
         }
-        let inner = indent + INDENT;
-        let mut out = format!("{}<\n", self.head);
-        for arg in &self.args {
-            let _ = writeln!(out, "{}{},", pad(inner), arg.layout(inner, inner, 1)?);
-        }
-        out.push_str(&pad(indent));
-        out.push('>');
         Some(out)
     }
 }
@@ -263,8 +353,8 @@ struct Plan<'g> {
     /// Rust type name by schema id, for the emitted schemas.
     idents: BTreeMap<&'g str, String>,
     directions: BTreeMap<&'g str, SchemaDirections>,
-    /// The schemas each schema holds by value, transitively.
-    by_value: BTreeMap<&'g str, BTreeSet<&'g str>>,
+    /// Strongly-connected-component id per schema in the direct by-value reference graph.
+    by_value_scc: HashMap<&'g str, usize>,
     /// File parts by request schema id and wire field name.
     file_parts: BTreeMap<(&'g str, &'g str), BinaryValueShape>,
     split: bool,
@@ -368,7 +458,7 @@ impl<'g> Plan<'g> {
             models,
             idents,
             directions: schema_directions(graph),
-            by_value: by_value_reach(&schemas),
+            by_value_scc: by_value_sccs(&schemas),
             file_parts: multipart_file_parts(graph, &schemas, &owners)?,
             split,
         })
@@ -384,10 +474,16 @@ impl<'g> Plan<'g> {
     }
 
     fn render(&self) -> Result<Vec<SdkFile>, CoreError> {
+        let per_model = crate::parallel::map_ordered(&self.models, |model| {
+            let mut local_helpers = BTreeSet::new();
+            let text = self.render_model(model, &mut local_helpers)?;
+            Ok((text, local_helpers))
+        })?;
         let mut helpers = BTreeSet::new();
-        let mut rendered = Vec::with_capacity(self.models.len());
-        for model in &self.models {
-            rendered.push(self.render_model(model, &mut helpers)?);
+        let mut rendered = Vec::with_capacity(per_model.len());
+        for (text, local_helpers) in per_model {
+            rendered.push(text);
+            helpers.extend(local_helpers);
         }
 
         let mut root = String::new();
@@ -581,42 +677,68 @@ impl<'g> Plan<'g> {
 
     /// Whether a field of `owner` typed `ty` must be boxed: it holds by value a schema that holds
     /// `owner` by value, so without a pointer the type would contain itself.
+    ///
+    /// Because `owner -> id` is already an edge in the direct by-value graph, `id` reaches `owner`
+    /// if and only if `owner` and `id` belong to the same strongly connected component.
     fn needs_box(&self, owner: &str, ty: &Type) -> bool {
         let Type::Named(id) = ty else {
             return false;
         };
         id == owner
             || self
-                .by_value
-                .get(id.as_str())
-                .is_some_and(|reached| reached.contains(owner))
+                .by_value_scc
+                .get(owner)
+                .zip(self.by_value_scc.get(id.as_str()))
+                .is_some_and(|(left, right)| left == right)
     }
 
-    /// The Rust spelling of a validated type.
-    fn rust_type(&self, ty: &Type) -> Result<RustType, CoreError> {
-        Ok(match ty {
-            Type::Primitive(prim) => RustType::leaf(
-                rust_primitive(prim)
-                    .ok_or_else(|| internal("", "an unsupported primitive passed validation"))?,
-            ),
-            Type::WellKnown(_) | Type::Enum(_) => RustType::leaf("String"),
-            Type::Array(items) => self.rust_type(items)?.inside("Vec"),
-            Type::Map { value, .. } => RustType::generic(
-                "::std::collections::BTreeMap",
-                vec![RustType::leaf("String"), self.rust_type(value)?],
-            ),
-            Type::Named(id) => {
-                let ident = self
-                    .idents
-                    .get(id.as_str())
-                    .ok_or_else(|| internal(id, "a reference outside the selection"))?;
-                RustType::leaf(format!("{}{ident}", self.root()))
+    /// The Rust spelling of a validated type, constructed iteratively so deeply nested containers
+    /// never overflow a worker thread's stack.
+    fn rust_type(&self, mut ty: &Type) -> Result<RustType, CoreError> {
+        enum Wrapper {
+            Vec,
+            Map,
+        }
+        let mut wrappers = Vec::new();
+        let mut leaf = loop {
+            match ty {
+                Type::Array(items) => {
+                    wrappers.push(Wrapper::Vec);
+                    ty = items;
+                }
+                Type::Map { value, .. } => {
+                    wrappers.push(Wrapper::Map);
+                    ty = value;
+                }
+                Type::Primitive(prim) => {
+                    break RustType::leaf(rust_primitive(prim).ok_or_else(|| {
+                        internal("", "an unsupported primitive passed validation")
+                    })?);
+                }
+                Type::WellKnown(_) | Type::Enum(_) => break RustType::leaf("String"),
+                Type::Named(id) => {
+                    let ident = self
+                        .idents
+                        .get(id.as_str())
+                        .ok_or_else(|| internal(id, "a reference outside the selection"))?;
+                    break RustType::leaf(format!("{}{ident}", self.root()));
+                }
+                Type::Any {} => break RustType::leaf("::serde_json::Value"),
+                Type::Object(_) | Type::Union(_) => {
+                    return Err(internal("", "an inline shape passed validation"));
+                }
             }
-            Type::Any {} => RustType::leaf("::serde_json::Value"),
-            Type::Object(_) | Type::Union(_) => {
-                return Err(internal("", "an inline shape passed validation"));
-            }
-        })
+        };
+        while let Some(wrapper) = wrappers.pop() {
+            leaf = match wrapper {
+                Wrapper::Vec => leaf.inside("Vec"),
+                Wrapper::Map => RustType::generic(
+                    "::std::collections::BTreeMap",
+                    vec![RustType::leaf("String"), leaf],
+                ),
+            };
+        }
+        Ok(leaf)
     }
 }
 
@@ -627,14 +749,15 @@ fn multipart_file_parts<'g>(
     schemas: &[&'g Schema],
     owners: &BTreeMap<String, &str>,
 ) -> Result<BTreeMap<(&'g str, &'g str), BinaryValueShape>, CoreError> {
+    let lookup = crate::sdk::emit_common::SchemaLookup::new(graph);
     let mut parts = BTreeMap::new();
     for schema in schemas {
         let Type::Object(fields) = &schema.body else {
             continue;
         };
-        if schema_is_multipart_request(graph, &schema.id)? {
+        if lookup.schema_is_multipart_request(&schema.id)? {
             for field in fields {
-                let shape = binary_value_shape(&field.schema, graph)?;
+                let shape = lookup.binary_value_shape(&field.schema)?;
                 if shape != BinaryValueShape::Other {
                     parts.insert((schema.id.as_str(), field.json_name.as_str()), shape);
                 }
@@ -870,22 +993,101 @@ fn width(text: &str) -> usize {
     text.chars().count()
 }
 
-/// The schemas each schema holds by value, transitively. A `Vec` or a map holds its elements behind
-/// a pointer already, so only a direct reference, or an alias of one, is an edge.
-fn by_value_reach<'g>(schemas: &[&'g Schema]) -> BTreeMap<&'g str, BTreeSet<&'g str>> {
-    let mut direct: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+/// Iterative Tarjan strongly connected components over a dense `0..adj.len()` directed graph.
+/// Returns `scc_ids` where `scc_ids[u] == scc_ids[v]` iff `u` and `v` lie in the same SCC.
+fn tarjan_sccs(adj: &[Vec<usize>]) -> Vec<usize> {
+    let n = adj.len();
+    let mut index_counter = 0usize;
+    let mut indices: Vec<Option<usize>> = vec![None; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+    let mut scc_ids = vec![0usize; n];
+    let mut next_scc = 0usize;
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+
+    for start in 0..n {
+        if indices[start].is_some() {
+            continue;
+        }
+        indices[start] = Some(index_counter);
+        lowlink[start] = index_counter;
+        index_counter += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((v, next_edge)) = call_stack.last_mut() {
+            let v = *v;
+            if *next_edge < adj[v].len() {
+                let w = adj[v][*next_edge];
+                *next_edge += 1;
+                if indices[w].is_none() {
+                    indices[w] = Some(index_counter);
+                    lowlink[w] = index_counter;
+                    index_counter += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    if let Some(w_idx) = indices[w] {
+                        lowlink[v] = lowlink[v].min(w_idx);
+                    }
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+                if indices[v] == Some(lowlink[v]) {
+                    let scc = next_scc;
+                    next_scc += 1;
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc_ids[w] = scc;
+                        if w == v {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    scc_ids
+}
+
+/// Strongly connected components of the direct by-value reference graph, computed in O(V + E)
+/// with iterative Tarjan's algorithm. A `Vec` or a map holds its elements behind a pointer already,
+/// so only a direct reference, or an alias of one, is an edge.
+fn by_value_sccs<'g>(schemas: &[&'g Schema]) -> HashMap<&'g str, usize> {
+    // Assign one vertex per distinct schema id and merge edges from any duplicate entries so
+    // duplicate-id graphs preserve the exact semantics of an id-keyed edge map.
+    let mut id_to_idx: HashMap<&'g str, usize> = HashMap::with_capacity(schemas.len());
     for schema in schemas {
-        let edges = direct.entry(schema.id.as_str()).or_default();
+        let next = id_to_idx.len();
+        id_to_idx.entry(schema.id.as_str()).or_insert(next);
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); id_to_idx.len()];
+    for schema in schemas {
+        let Some(&idx) = id_to_idx.get(schema.id.as_str()) else {
+            continue;
+        };
         match &schema.body {
             Type::Object(fields) => {
                 for field in fields {
                     if let Type::Named(id) = &field.schema {
-                        edges.insert(id.as_str());
+                        if let Some(&target) = id_to_idx.get(id.as_str()) {
+                            adj[idx].push(target);
+                        }
                     }
                 }
             }
             Type::Named(id) => {
-                edges.insert(id.as_str());
+                if let Some(&target) = id_to_idx.get(id.as_str()) {
+                    adj[idx].push(target);
+                }
             }
             Type::Primitive(_)
             | Type::WellKnown(_)
@@ -896,24 +1098,13 @@ fn by_value_reach<'g>(schemas: &[&'g Schema]) -> BTreeMap<&'g str, BTreeSet<&'g 
             | Type::Any {} => {}
         }
     }
-    direct.keys().map(|id| (*id, reach(&direct, id))).collect()
-}
 
-/// Every node `start`'s edges lead to, transitively; `start` itself only through a cycle.
-fn reach<'g>(edges: &BTreeMap<&'g str, BTreeSet<&'g str>>, start: &str) -> BTreeSet<&'g str> {
-    let mut seen = BTreeSet::new();
-    let mut queue: Vec<&str> = edges
-        .get(start)
-        .map(|next| next.iter().copied().collect())
-        .unwrap_or_default();
-    while let Some(id) = queue.pop() {
-        if seen.insert(id) {
-            if let Some(next) = edges.get(id) {
-                queue.extend(next.iter().copied());
-            }
-        }
+    let scc_ids = tarjan_sccs(&adj);
+    let mut out = HashMap::with_capacity(id_to_idx.len());
+    for (id, idx) in id_to_idx {
+        out.insert(id, scc_ids[idx]);
     }
-    seen
+    out
 }
 
 /// Report every alias that expands into itself: a Rust type alias is substituted where it is
@@ -924,22 +1115,47 @@ fn check_alias_cycles(schemas: &[&Schema], problems: &mut Vec<String>) {
         .filter(|schema| !matches!(schema.body, Type::Object(_) | Type::Enum(_)))
         .map(|schema| schema.id.as_str())
         .collect();
-    let mut edges: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    if aliases.is_empty() {
+        return;
+    }
+
+    let alias_ids: Vec<&str> = aliases.iter().copied().collect();
+    let id_to_idx: HashMap<&str, usize> = alias_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, &id)| (id, idx))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); alias_ids.len()];
+    let mut has_self_loop = vec![false; alias_ids.len()];
+    let mut named = Vec::new();
+
     for schema in schemas {
-        if aliases.contains(schema.id.as_str()) {
-            let mut named = Vec::new();
-            named_refs(&schema.body, &mut named);
-            edges.insert(
-                schema.id.as_str(),
-                named
-                    .into_iter()
-                    .filter(|id| aliases.contains(id))
-                    .collect(),
-            );
+        let Some(&src) = id_to_idx.get(schema.id.as_str()) else {
+            continue;
+        };
+        // Preserve last-write-wins edge semantics if duplicate schema ids appear.
+        adj[src].clear();
+        has_self_loop[src] = false;
+        named.clear();
+        named_refs(&schema.body, &mut named);
+        for target_id in &named {
+            if let Some(&dst) = id_to_idx.get(target_id) {
+                if dst == src {
+                    has_self_loop[src] = true;
+                }
+                adj[src].push(dst);
+            }
         }
     }
-    for id in &aliases {
-        if reach(&edges, id).contains(id) {
+
+    let scc_ids = tarjan_sccs(&adj);
+    let mut scc_sizes = vec![0usize; alias_ids.len()];
+    for &scc in &scc_ids {
+        scc_sizes[scc] += 1;
+    }
+
+    for (idx, id) in alias_ids.iter().enumerate() {
+        if has_self_loop[idx] || scc_sizes[scc_ids[idx]] > 1 {
             problems.push(format!(
                 "schema `{id}`: an alias that refers to itself has no Rust type alias; declare \
                  it as an object"
@@ -948,26 +1164,29 @@ fn check_alias_cycles(schemas: &[&Schema], problems: &mut Vec<String>) {
     }
 }
 
-/// Every schema id `ty` names, at any depth.
+/// Every schema id `ty` names, at any depth (iterative to stay stack-safe on deeply nested types).
 fn named_refs<'g>(ty: &'g Type, out: &mut Vec<&'g str>) {
-    match ty {
-        Type::Named(id) => out.push(id.as_str()),
-        Type::Array(items) => named_refs(items, out),
-        Type::Map { key, value } => {
-            named_refs(key, out);
-            named_refs(value, out);
-        }
-        Type::Object(fields) => {
-            for field in fields {
-                named_refs(&field.schema, out);
+    let mut stack = vec![ty];
+    while let Some(current) = stack.pop() {
+        match current {
+            Type::Named(id) => out.push(id.as_str()),
+            Type::Array(items) => stack.push(items),
+            Type::Map { key, value } => {
+                stack.push(value);
+                stack.push(key);
             }
-        }
-        Type::Union(variants) => {
-            for variant in variants {
-                named_refs(variant, out);
+            Type::Object(fields) => {
+                for field in fields.iter().rev() {
+                    stack.push(&field.schema);
+                }
             }
+            Type::Union(variants) => {
+                for variant in variants.iter().rev() {
+                    stack.push(variant);
+                }
+            }
+            Type::Primitive(_) | Type::WellKnown(_) | Type::Enum(_) | Type::Any {} => {}
         }
-        Type::Primitive(_) | Type::WellKnown(_) | Type::Enum(_) | Type::Any {} => {}
     }
 }
 
@@ -1003,55 +1222,79 @@ fn union_reason() -> &'static str {
     "a union: the graph states no discriminator. Use a named object or a free-form JSON value"
 }
 
-/// Why the target cannot represent `ty` faithfully, or `None` when it can.
+/// Why the target cannot represent `ty` faithfully, or `None` when it can (iterative to stay
+/// stack-safe on deeply nested container types).
 fn unsupported(
-    ty: &Type,
+    mut ty: &Type,
     bodies: &BTreeMap<&str, &Type>,
     selected: &BTreeSet<&str>,
 ) -> Option<String> {
-    match ty {
-        Type::Primitive(prim) => match rust_primitive(prim) {
-            Some(_) => None,
-            None => Some(match prim {
-                Prim::Int { bits, signed } => format!(
-                    "a {}{bits}-bit integer, which has no Rust integer type. Use 8, 16, 32 or 64 bits",
-                    if *signed { "signed " } else { "unsigned " }
-                ),
-                Prim::Float { bits } => {
-                    format!("a {bits}-bit float, which has no Rust float type. Use 32 or 64 bits")
-                }
-                Prim::String | Prim::Bool | Prim::Bytes => "an unsupported primitive".to_string(),
-            }),
-        },
-        Type::WellKnown(_) | Type::Enum(_) | Type::Any {} => None,
-        Type::Array(items) => unsupported(items, bodies, selected)
-            .map(|reason| format!("an array whose items are {reason}")),
-        Type::Map { key, value } => {
-            if !is_json_object_key(key) {
-                return Some(format!(
-                    "a map keyed by {}: a JSON object key is a string. Use string keys",
-                    describe(key)
-                ));
-            }
-            unsupported(value, bodies, selected)
-                .map(|reason| format!("a map whose values are {reason}"))
-        }
-        Type::Named(id) => {
-            if !bodies.contains_key(id.as_str()) {
-                Some(format!("a reference to `{id}`, which is not in the graph"))
-            } else if !selected.contains(id.as_str()) {
-                Some(format!(
-                    "a reference to `{id}`, which the target does not emit"
-                ))
-            } else {
-                None
-            }
-        }
-        Type::Object(_) => {
-            Some("an inline object: declare it as a named type so it has a Rust name".to_string())
-        }
-        Type::Union(_) => Some(union_reason().to_string()),
+    enum Wrapper {
+        Array,
+        Map,
     }
+    let mut wrappers = Vec::new();
+    let mut reason = loop {
+        match ty {
+            Type::Primitive(prim) => {
+                break match rust_primitive(prim) {
+                    Some(_) => None,
+                    None => Some(match prim {
+                        Prim::Int { bits, signed } => format!(
+                            "a {}{bits}-bit integer, which has no Rust integer type. Use 8, 16, 32 or 64 bits",
+                            if *signed { "signed " } else { "unsigned " }
+                        ),
+                        Prim::Float { bits } => {
+                            format!("a {bits}-bit float, which has no Rust float type. Use 32 or 64 bits")
+                        }
+                        Prim::String | Prim::Bool | Prim::Bytes => {
+                            "an unsupported primitive".to_string()
+                        }
+                    }),
+                };
+            }
+            Type::WellKnown(_) | Type::Enum(_) | Type::Any {} => break None,
+            Type::Array(items) => {
+                wrappers.push(Wrapper::Array);
+                ty = items;
+            }
+            Type::Map { key, value } => {
+                if !is_json_object_key(key) {
+                    break Some(format!(
+                        "a map keyed by {}: a JSON object key is a string. Use string keys",
+                        describe(key)
+                    ));
+                }
+                wrappers.push(Wrapper::Map);
+                ty = value;
+            }
+            Type::Named(id) => {
+                break if !bodies.contains_key(id.as_str()) {
+                    Some(format!("a reference to `{id}`, which is not in the graph"))
+                } else if !selected.contains(id.as_str()) {
+                    Some(format!(
+                        "a reference to `{id}`, which the target does not emit"
+                    ))
+                } else {
+                    None
+                };
+            }
+            Type::Object(_) => {
+                break Some(
+                    "an inline object: declare it as a named type so it has a Rust name"
+                        .to_string(),
+                );
+            }
+            Type::Union(_) => break Some(union_reason().to_string()),
+        }
+    }?;
+    while let Some(wrapper) = wrappers.pop() {
+        reason = match wrapper {
+            Wrapper::Array => format!("an array whose items are {reason}"),
+            Wrapper::Map => format!("a map whose values are {reason}"),
+        };
+    }
+    Some(reason)
 }
 
 /// A graph type in words, for an error message.
@@ -1646,5 +1889,232 @@ mod tests {
             assignment(0, "pub type Short =", &ty, ';'),
             format!("pub type Short =\n    {};\n", ty.flat())
         );
+    }
+
+    fn typed_field(json_name: &str, schema: Type) -> Field {
+        Field {
+            schema,
+            ..field(json_name)
+        }
+    }
+
+    fn make_schema(id: &str, name: &str, body: Type) -> crate::graph::Schema {
+        crate::graph::Schema {
+            id: id.to_string(),
+            name: name.to_string(),
+            body,
+            enum_source_order: Vec::new(),
+            provenance: crate::graph::SourceSpan {
+                file: String::new(),
+                start_line: 0,
+                end_line: 0,
+            },
+        }
+    }
+
+    fn object_schema(id: &str, name: &str, fields: Vec<Field>) -> crate::graph::Schema {
+        make_schema(id, name, Type::Object(fields))
+    }
+
+    fn generate_all(
+        graph: &crate::graph::ApiGraph,
+        layout: &crate::sdk::layout::SdkFileLayout,
+    ) -> Result<Vec<crate::sdk::bundle::SdkFile>, crate::CoreError> {
+        let selected: std::collections::BTreeSet<&str> =
+            graph.schemas.iter().map(|s| s.id.as_str()).collect();
+        super::generate_files(graph, &selected, layout)
+    }
+
+    #[test]
+    fn duplicate_schema_ids_preserve_recursive_boxing() {
+        let graph = crate::graph::ApiGraph {
+            schemas: vec![
+                object_schema(
+                    "a.Node",
+                    "Node",
+                    vec![typed_field("next", Type::Named("b.Peer".into()))],
+                ),
+                object_schema("a.Node", "NodeCopy", vec![]),
+                object_schema(
+                    "b.Peer",
+                    "Peer",
+                    vec![typed_field("owner", Type::Named("a.Node".into()))],
+                ),
+            ],
+            ..crate::graph::ApiGraph::default()
+        };
+        let files =
+            generate_all(&graph, &crate::sdk::layout::SdkFileLayout::default()).expect("render");
+        let joined: String = files.iter().map(|f| f.contents.as_str()).collect();
+        assert!(
+            joined.contains("Box<Peer>") && joined.contains("Box<NodeCopy>"),
+            "duplicate schema ids must merge edges in by_value_sccs so mutual recursion stays boxed:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn mutual_three_cycle_and_collection_cycles_box_only_by_value_edges() {
+        let graph = crate::graph::ApiGraph {
+            schemas: vec![
+                object_schema(
+                    "p.A",
+                    "A",
+                    vec![typed_field("b", Type::Named("p.B".into()))],
+                ),
+                object_schema(
+                    "p.B",
+                    "B",
+                    vec![typed_field("c", Type::Named("p.C".into()))],
+                ),
+                object_schema(
+                    "p.C",
+                    "C",
+                    vec![typed_field("a", Type::Named("p.A".into()))],
+                ),
+                object_schema(
+                    "p.Tree",
+                    "Tree",
+                    vec![
+                        typed_field(
+                            "children",
+                            Type::Array(Box::new(Type::Named("p.Tree".into()))),
+                        ),
+                        typed_field(
+                            "by_key",
+                            Type::Map {
+                                key: Box::new(Type::string()),
+                                value: Box::new(Type::Named("p.Tree".into())),
+                            },
+                        ),
+                    ],
+                ),
+            ],
+            ..crate::graph::ApiGraph::default()
+        };
+        let files =
+            generate_all(&graph, &crate::sdk::layout::SdkFileLayout::default()).expect("render");
+        let joined: String = files.iter().map(|f| f.contents.as_str()).collect();
+        assert!(joined.contains("pub b: Box<B>,"));
+        assert!(joined.contains("pub c: Box<C>,"));
+        assert!(joined.contains("pub a: Box<A>,"));
+        assert!(joined.contains("pub children: Vec<Tree>,"));
+        assert!(joined.contains("BTreeMap<String, Tree>"));
+        assert!(!joined.contains("Box<Tree>"));
+    }
+
+    #[test]
+    fn deep_alias_chain_and_alias_cycles_through_collections() {
+        let mut schemas = Vec::with_capacity(1002);
+        for i in 0..1000 {
+            schemas.push(make_schema(
+                &format!("p.A{i:04}"),
+                &format!("A{i:04}"),
+                Type::Named(format!("p.A{:04}", i + 1)),
+            ));
+        }
+        schemas.push(make_schema("p.A1000", "A1000", Type::string()));
+        let acyclic = crate::graph::ApiGraph {
+            schemas,
+            ..crate::graph::ApiGraph::default()
+        };
+        let files = generate_all(&acyclic, &crate::sdk::layout::SdkFileLayout::default())
+            .expect("acyclic deep alias chain must render");
+        assert!(!files.is_empty());
+
+        // Self-loop through Vec and mutual cycle through Map must both be rejected in sorted order.
+        let cyclic = crate::graph::ApiGraph {
+            schemas: vec![
+                make_schema(
+                    "p.SelfTree",
+                    "SelfTree",
+                    Type::Array(Box::new(Type::Named("p.SelfTree".into()))),
+                ),
+                make_schema(
+                    "p.Alpha",
+                    "Alpha",
+                    Type::Map {
+                        key: Box::new(Type::string()),
+                        value: Box::new(Type::Named("p.Beta".into())),
+                    },
+                ),
+                make_schema("p.Beta", "Beta", Type::Named("p.Alpha".into())),
+            ],
+            ..crate::graph::ApiGraph::default()
+        };
+        let err = generate_all(&cyclic, &crate::sdk::layout::SdkFileLayout::default())
+            .expect_err("cyclic aliases must error");
+        let msg = err.to_string();
+        let pos_alpha = msg.find("p.Alpha").expect("p.Alpha reported");
+        let pos_beta = msg.find("p.Beta").expect("p.Beta reported");
+        let pos_self = msg.find("p.SelfTree").expect("p.SelfTree reported");
+        assert!(pos_alpha < pos_beta && pos_beta < pos_self, "{msg}");
+    }
+
+    #[test]
+    fn parallel_rustmodels_over_sixty_four_models_is_deterministic() {
+        let schemas: Vec<crate::graph::Schema> = (0..72)
+            .map(|i| {
+                object_schema(
+                    &format!("p.Model{i:02}"),
+                    &format!("Model{i:02}"),
+                    vec![typed_field("id", Type::string())],
+                )
+            })
+            .collect();
+        let graph = crate::graph::ApiGraph {
+            schemas,
+            ..crate::graph::ApiGraph::default()
+        };
+        let layout = crate::sdk::layout::SdkFileLayout::split();
+        let first: Vec<(String, String)> = generate_all(&graph, &layout)
+            .expect("first parallel render")
+            .into_iter()
+            .map(|f| (f.name, f.contents))
+            .collect();
+        let second: Vec<(String, String)> = generate_all(&graph, &layout)
+            .expect("second parallel render")
+            .into_iter()
+            .map(|f| (f.name, f.contents))
+            .collect();
+        assert_eq!(first, second);
+        assert!(first.len() >= 73);
+    }
+
+    #[test]
+    fn deeply_nested_arrays_across_parallel_models_do_not_overflow_stack() {
+        // Run the driver on an 8 MiB stack (matching a process main thread in debug builds where
+        // dropping a 4,000-deep `Type::Array` box chain is not tail-optimized) while exercising
+        // `parallel::map_ordered`'s worker threads across 65 models.
+        let handle = std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                let mut nested = Type::string();
+                for _ in 0..4_000 {
+                    nested = Type::Array(Box::new(nested));
+                }
+                let mut schemas: Vec<crate::graph::Schema> = (0..64)
+                    .map(|i| {
+                        object_schema(
+                            &format!("p.Model{i:02}"),
+                            &format!("Model{i:02}"),
+                            vec![typed_field("id", Type::string())],
+                        )
+                    })
+                    .collect();
+                schemas.push(object_schema(
+                    "p.DeepModel",
+                    "DeepModel",
+                    vec![typed_field("nested", nested)],
+                ));
+                let graph = crate::graph::ApiGraph {
+                    schemas,
+                    ..crate::graph::ApiGraph::default()
+                };
+                let files = generate_all(&graph, &crate::sdk::layout::SdkFileLayout::split())
+                    .expect("deeply nested container type must render without stack overflow");
+                assert!(files.iter().any(|f| f.name == "deep_model.rs"));
+            })
+            .expect("spawn driver thread");
+        handle.join().expect("driver thread panicked");
     }
 }

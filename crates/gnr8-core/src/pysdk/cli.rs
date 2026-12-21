@@ -11,29 +11,29 @@ use std::fmt::Write as _;
 use gnr8::facts::LiteralValue;
 use gnr8::sdk::SdkCli;
 
-use crate::graph::{
-    ApiGraph, Operation, PaginationMode, PaginationPolicy, PaginationTermination, Param, Prim, Type,
-};
+use crate::graph::{ApiGraph, Operation, PaginationMode, PaginationTermination, Param, Prim, Type};
 use crate::lower::DEFAULT_API_VERSION;
 use crate::sdk::bundle::SdkFile;
 use crate::sdk::emit_common::{
-    body_field_flags, check_cli_names, cli_bound_flags, cli_next_cursor_field, cli_operations,
-    cli_result_shape, command_docs_url, command_examples, command_invocation, command_output_note,
-    command_see_also, command_sub_noun, command_topic, command_verb, command_view,
-    credential_env_var, debug_env_var, file_stem, flag_name, format_env_var, help_spec_json,
-    helper_env_var, http_auth_features_for, is_positional_param, no_input_env_var,
+    body_field_flags, check_cli_names_with_lookup, cli_bound_flags, cli_next_cursor_field,
+    cli_operations, cli_result_shape, command_docs_url, command_examples, command_invocation,
+    command_output_note, command_see_also, command_sub_noun, command_topic, command_verb,
+    command_view, credential_env_var, debug_env_var, file_stem, flag_name, format_env_var,
+    help_spec_json, helper_env_var, http_auth_features_for, is_positional_param, no_input_env_var,
     operation_auth_alternatives, operation_prose, output_dir_env_var, pager_env_var,
     parameter_flag_help, positional_names, reject_duplicate_command_files, reject_sse_operations,
-    request_body_models_of, response_field_names, retired_parts, CliResultShape,
-    OperationAuthScheme, RequestBodyModel, ALL_HELP, BASE_URL_HELP, BODY_FILE_HELP, BODY_HELP,
-    COLOR_HELP, CURSOR_HELP, DEBUG_HELP, FIELDS_HELP, FORMAT_HELP, JSON_HELP, LIMIT_HELP,
-    NO_INPUT_HELP, NO_PAGER_HELP, OUTPUT_HELP, QUIET_HELP, YES_HELP,
+    response_field_names, retired_parts, CliResultShape, OperationAuthScheme, RequestBodyModel,
+    SchemaLookup, ALL_HELP, BASE_URL_HELP, BODY_FILE_HELP, BODY_HELP, COLOR_HELP, CURSOR_HELP,
+    DEBUG_HELP, FIELDS_HELP, FORMAT_HELP, JSON_HELP, LIMIT_HELP, NO_INPUT_HELP, NO_PAGER_HELP,
+    OUTPUT_HELP, QUIET_HELP, YES_HELP,
 };
 use crate::sdk::layout::SdkFileLayout;
 use crate::sdk::model_style::PyModelStyle;
 use crate::CoreError;
 
-use super::emit::{operation_method_name, py_string_literal, resolve_op_args_for, safe_ident};
+use super::emit::{
+    operation_method_name, py_string_literal, resolve_op_args_for_with_lookup, safe_ident,
+};
 use super::model_module_for;
 use super::ERROR_TYPE;
 
@@ -218,8 +218,9 @@ pub(crate) fn emit_cli(
     cli: &SdkCli,
 ) -> Result<Vec<SdkFile>, CoreError> {
     let ops = cli_operations(graph, cli)?;
-    check_cli_names(&ops, graph, cli)?;
-    check_retired_flag_abbreviations(&ops, graph, cli)?;
+    let lookup = SchemaLookup::new(graph);
+    check_cli_names_with_lookup(&ops, graph, &lookup, cli)?;
+    check_retired_flag_abbreviations(&ops, graph, &lookup, cli)?;
     reject_sse_operations(&ops, &cli.program)?;
     http_auth_features_for(&ops, graph)?;
     let modules = command_modules(&ops, cli)?;
@@ -254,7 +255,7 @@ pub(crate) fn emit_cli(
             contents: emit_complete_module(&ops, cli)?,
         },
     ];
-    if has_request_body(&ops, graph)? {
+    if has_request_body(&ops, graph, &lookup)? {
         files.push(SdkFile {
             name: cli_file("body.py"),
             contents: emit_body_module()?,
@@ -272,13 +273,13 @@ pub(crate) fn emit_cli(
         for module in &modules {
             files.push(SdkFile {
                 name: cli_file(&format!("commands/{}.py", module.stem)),
-                contents: emit_command_module(module, graph, cli, layout, model_style)?,
+                contents: emit_command_module(module, graph, &lookup, cli, layout, model_style)?,
             });
         }
     }
     files.push(SdkFile {
         name: cli_file("main.py"),
-        contents: emit_main_module(&ops, graph, cli)?,
+        contents: emit_main_module(&ops, graph, &lookup, cli)?,
     });
     Ok(files)
 }
@@ -580,9 +581,13 @@ fn has_basic_auth(graph: &ApiGraph) -> bool {
         .any(|scheme| scheme.kind == "http" && scheme.name.eq_ignore_ascii_case("basic"))
 }
 
-fn has_request_body(ops: &[&Operation], graph: &ApiGraph) -> Result<bool, CoreError> {
+fn has_request_body(
+    ops: &[&Operation],
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+) -> Result<bool, CoreError> {
     for op in ops {
-        if !request_body_models_of(op, graph)?.is_empty() {
+        if !lookup.request_body_models_of(op, graph)?.is_empty() {
             return Ok(true);
         }
     }
@@ -596,22 +601,22 @@ fn has_object_schema(graph: &ApiGraph) -> bool {
         .any(|schema| matches!(schema.body, Type::Object(_)))
 }
 
-fn body_model_names(ops: &[&Operation], graph: &ApiGraph) -> Result<BTreeSet<String>, CoreError> {
+fn body_model_names(
+    ops: &[&Operation],
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+) -> Result<BTreeSet<String>, CoreError> {
     let mut names = BTreeSet::new();
     for op in ops {
-        for body in request_body_models_of(op, graph)? {
+        for body in lookup.request_body_models_of(op, graph)? {
             names.insert(body.model);
         }
     }
     Ok(names)
 }
 
-fn paging_param_names<'a>(graph: &'a ApiGraph, op: &Operation) -> BTreeSet<&'a str> {
-    let Some(policy) = graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
-    else {
+fn paging_param_names<'a>(lookup: &SchemaLookup<'a>, op: &Operation) -> BTreeSet<&'a str> {
+    let Some(policy) = lookup.pagination_policy(&op.id) else {
         return BTreeSet::new();
     };
     [
@@ -624,13 +629,6 @@ fn paging_param_names<'a>(graph: &'a ApiGraph, op: &Operation) -> BTreeSet<&'a s
     .into_iter()
     .flatten()
     .collect()
-}
-
-fn pagination_policy<'a>(graph: &'a ApiGraph, op: &Operation) -> Option<&'a PaginationPolicy> {
-    graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
 }
 
 fn program_version(graph: &ApiGraph, program: &str) -> String {
@@ -1727,11 +1725,12 @@ fn emit_handlers(
     out: &mut String,
     ops: &[&Operation],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
     model_style: PyModelStyle,
 ) -> Result<(), CoreError> {
     for op in ops {
-        emit_handler(out, graph, cli, op, model_style)?;
+        emit_handler(out, graph, lookup, cli, op, model_style)?;
     }
     Ok(())
 }
@@ -1743,14 +1742,15 @@ fn emit_handlers(
 fn emit_handler(
     out: &mut String,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
     op: &Operation,
     model_style: PyModelStyle,
 ) -> Result<(), CoreError> {
     let method = operation_method_name(op);
-    let idents = resolve_op_args_for(op, graph)?;
-    let paging = paging_param_names(graph, op);
-    let bodies = request_body_models_of(op, graph)?;
+    let idents = resolve_op_args_for_with_lookup(op, graph, lookup)?;
+    let paging = paging_param_names(lookup, op);
+    let bodies = lookup.request_body_models_of(op, graph)?;
     let scheme_ids = operation_scheme_ids(graph, op)?;
     let spec = cli.spec_command(&op.id);
     let severity = spec.map(|command| command.severity).unwrap_or_default();
@@ -1772,7 +1772,7 @@ fn emit_handler(
             py_string_literal(&other_method)
         )
         .map_err(sink)?;
-        let (is_list, key) = match cli_result_shape(graph, other) {
+        let (is_list, key) = match cli_result_shape(lookup, other) {
             CliResultShape::List => ("True", String::new()),
             CliResultShape::Page(key) => ("False", key),
             CliResultShape::Object => ("False", String::new()),
@@ -1812,7 +1812,7 @@ fn emit_handler(
         writeln!(out, "    if code:").map_err(sink)?;
         writeln!(out, "        raise SystemExit(code)").map_err(sink)?;
     }
-    if pagination_policy(graph, op).is_some() {
+    if lookup.pagination_policy(&op.id).is_some() {
         writeln!(
             out,
             "    if getattr(args, \"retired_page_size\", None) is not None:"
@@ -1866,7 +1866,7 @@ fn emit_handler(
             .map_err(sink)?;
         }
     }
-    if let Some(policy) = pagination_policy(graph, op) {
+    if let Some(policy) = lookup.pagination_policy(&op.id) {
         if let Some(name) = policy.cursor_param.as_deref() {
             let ident = idents
                 .get(name)
@@ -1881,11 +1881,11 @@ fn emit_handler(
         }
     }
     if let Some(body) = bodies.first() {
-        emit_body_kwargs(out, graph, cli, op, body, model_style)?;
+        emit_body_kwargs(out, graph, lookup, cli, op, body, model_style)?;
     }
     emit_paged_call(
         out,
-        graph,
+        lookup,
         op,
         &idents,
         spec.and_then(|command| command.switch_flag.as_ref())
@@ -1911,12 +1911,12 @@ fn emit_handler(
 )]
 fn emit_paged_call(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     idents: &BTreeMap<String, String>,
     switched: bool,
 ) -> Result<(), CoreError> {
-    let Some(policy) = pagination_policy(graph, op) else {
+    let Some(policy) = lookup.pagination_policy(&op.id) else {
         return Ok(());
     };
     let method = operation_method_name(op);
@@ -1955,16 +1955,12 @@ fn emit_paged_call(
             .map(|param| &param.schema);
         let numeric = match schema {
             Some(Type::Primitive(Prim::Int { .. } | Prim::Float { .. })) => true,
-            Some(Type::Named(id)) => graph
-                .schemas
-                .iter()
-                .find(|schema| schema.id == *id)
-                .is_some_and(|schema| {
-                    matches!(
-                        schema.body,
-                        Type::Primitive(Prim::Int { .. } | Prim::Float { .. })
-                    )
-                }),
+            Some(Type::Named(id)) => lookup.by_id(id).is_some_and(|schema| {
+                matches!(
+                    schema.body,
+                    Type::Primitive(Prim::Int { .. } | Prim::Float { .. })
+                )
+            }),
             _ => false,
         };
         let amount = if numeric {
@@ -2059,6 +2055,7 @@ fn emit_paged_call(
 fn emit_body_kwargs(
     out: &mut String,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
     op: &Operation,
     body: &RequestBodyModel,
@@ -2077,7 +2074,7 @@ fn emit_body_kwargs(
     } else {
         writeln!(out, "    payload = load_body(args)").map_err(sink)?;
     }
-    for field in body_field_flags(cli, op, graph)? {
+    for field in body_field_flags(cli, op, graph, lookup)? {
         let dest = format!("body_{}", field.flag.replace('-', "_"));
         writeln!(
             out,
@@ -2210,6 +2207,7 @@ class OutputParser(argparse.ArgumentParser):
 fn emit_command_module(
     module: &CommandModule<'_>,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
     layout: &SdkFileLayout,
     model_style: PyModelStyle,
@@ -2234,7 +2232,7 @@ fn emit_command_module(
     if module
         .ops
         .iter()
-        .any(|op| pagination_policy(graph, op).is_some())
+        .any(|op| lookup.pagination_policy(&op.id).is_some())
     {
         writeln!(out, "import sys").map_err(sink)?;
     }
@@ -2242,7 +2240,7 @@ fn emit_command_module(
     writeln!(out).map_err(sink)?;
     let mut imports = vec!["from ..credentials import build_client".to_string()];
     if module.ops.iter().any(|op| {
-        pagination_policy(graph, op).is_some()
+        lookup.pagination_policy(&op.id).is_some()
             || !matches!(
                 cli.spec_command(&op.id)
                     .map(|command| command.severity)
@@ -2252,13 +2250,13 @@ fn emit_command_module(
     }) {
         imports.push("from .. import output".to_string());
     }
-    if has_request_body(&module.ops, graph)? {
+    if has_request_body(&module.ops, graph, lookup)? {
         imports.push("from ..body import load_body".to_string());
     }
     if cli.base_url.is_some() {
         imports.push("from ..config import DEFAULT_BASE_URL".to_string());
     }
-    let models = body_model_names(&module.ops, graph)?;
+    let models = body_model_names(&module.ops, graph, lookup)?;
     if !models.is_empty() {
         let model_module = model_module_for(layout);
         let mut block = format!("from ...{model_module} import (\n");
@@ -2271,8 +2269,8 @@ fn emit_command_module(
     emit_relative_imports(&mut out, &mut imports)?;
     writeln!(out).map_err(sink)?;
     writeln!(out).map_err(sink)?;
-    emit_group_register(&mut out, module, graph, cli)?;
-    emit_handlers(&mut out, &module.ops, graph, cli, model_style)?;
+    emit_group_register(&mut out, module, graph, lookup, cli)?;
+    emit_handlers(&mut out, &module.ops, graph, lookup, cli, model_style)?;
     Ok(finish(out))
 }
 
@@ -2281,6 +2279,7 @@ fn emit_group_register(
     out: &mut String,
     module: &CommandModule<'_>,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
 ) -> Result<(), CoreError> {
     // `subparsers` is argparse's private `_SubParsersAction`; naming it would reach into a private
@@ -2298,7 +2297,7 @@ fn emit_group_register(
     match &module.group {
         None => {
             for op in &module.ops {
-                emit_command_parser(out, graph, cli, op, "subparsers")?;
+                emit_command_parser(out, graph, lookup, cli, op, "subparsers")?;
             }
         }
         Some(group) => {
@@ -2326,7 +2325,7 @@ fn emit_group_register(
             for op in &module.ops {
                 match command_sub_noun(cli, op) {
                     Some(sub) => nested.entry(sub).or_default().push(*op),
-                    None => emit_command_parser(out, graph, cli, op, "commands")?,
+                    None => emit_command_parser(out, graph, lookup, cli, op, "commands")?,
                 }
             }
             for (sub, ops) in nested {
@@ -2350,7 +2349,7 @@ fn emit_group_register(
                 writeln!(out, "    )").map_err(sink)?;
                 let parent = format!("{}_commands", safe_ident(&sub));
                 for op in ops {
-                    emit_command_parser(out, graph, cli, op, &parent)?;
+                    emit_command_parser(out, graph, lookup, cli, op, &parent)?;
                 }
             }
         }
@@ -2394,6 +2393,7 @@ fn group_summary<'a>(graph: &'a ApiGraph, ops: &[&Operation]) -> &'a str {
 fn emit_command_parser(
     out: &mut String,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
     op: &Operation,
     parent: &str,
@@ -2414,7 +2414,7 @@ fn emit_command_parser(
         };
         emit_string_kwarg(out, 8, "description", &description)?;
     }
-    let epilog = python_help_epilog(cli, graph, op);
+    let epilog = python_help_epilog(cli, lookup, op);
     if !epilog.is_empty() {
         emit_string_kwarg(out, 8, "epilog", &argparse_help_text(&epilog))?;
         writeln!(
@@ -2445,8 +2445,8 @@ fn emit_command_parser(
     }
     writeln!(out, "    )").map_err(sink)?;
     emit_format_flags(out, &ident, false)?;
-    let idents = resolve_op_args_for(op, graph)?;
-    let paging = paging_param_names(graph, op);
+    let idents = resolve_op_args_for_with_lookup(op, graph, lookup)?;
+    let paging = paging_param_names(lookup, op);
     for name in positional_names(cli, op) {
         let Some(param) = op.params.iter().find(|param| param.name == *name) else {
             continue;
@@ -2472,9 +2472,9 @@ fn emit_command_parser(
         let Some(dest) = idents.get(&param.name) else {
             continue;
         };
-        emit_flag(out, graph, param, dest, &ident)?;
+        emit_flag(out, lookup, param, dest, &ident)?;
     }
-    let bodies = request_body_models_of(op, graph)?;
+    let bodies = lookup.request_body_models_of(op, graph)?;
     let spec = cli.spec_command(&op.id);
     let fixed_body = spec.and_then(|command| command.fixed_body.as_deref());
     if fixed_body.is_none() && !bodies.is_empty() {
@@ -2497,7 +2497,7 @@ fn emit_command_parser(
         emit_string_kwarg(out, 8, "help", &argparse_help_text(BODY_FILE_HELP))?;
         writeln!(out, "    )").map_err(sink)?;
     }
-    for field in body_field_flags(cli, op, graph)? {
+    for field in body_field_flags(cli, op, graph, lookup)? {
         writeln!(out, "    {ident}.add_argument(").map_err(sink)?;
         writeln!(
             out,
@@ -2533,7 +2533,7 @@ fn emit_command_parser(
         writeln!(out, "        action=\"store_true\",").map_err(sink)?;
         writeln!(out, "    )").map_err(sink)?;
     }
-    if pagination_policy(graph, op).is_some() {
+    if lookup.pagination_policy(&op.id).is_some() {
         writeln!(out, "    {ident}.add_argument(").map_err(sink)?;
         writeln!(out, "        \"--limit\",").map_err(sink)?;
         writeln!(out, "        dest=\"limit\",").map_err(sink)?;
@@ -2546,7 +2546,8 @@ fn emit_command_parser(
         writeln!(out, "        action=\"store_true\",").map_err(sink)?;
         emit_string_kwarg(out, 8, "help", &argparse_help_text(ALL_HELP))?;
         writeln!(out, "    )").map_err(sink)?;
-        if pagination_policy(graph, op)
+        if lookup
+            .pagination_policy(&op.id)
             .and_then(|policy| policy.cursor_param.as_ref())
             .is_some()
         {
@@ -2566,7 +2567,7 @@ fn emit_command_parser(
     writeln!(out, "        _handler=_{method},").map_err(sink)?;
     let invocation = command_invocation(cli, op);
     writeln!(out, "        _command={},", py_string_literal(&invocation)).map_err(sink)?;
-    let fields = response_field_names(graph, op);
+    let fields = response_field_names(lookup, op);
     if fields.is_empty() {
         writeln!(out, "        _fields=(),").map_err(sink)?;
     } else {
@@ -2579,7 +2580,7 @@ fn emit_command_parser(
     // The facts the output runtime reads about this one command, fixed at generation time: the
     // declared preview fields, how to read its result as a list, and the cursor field a "Next page"
     // hint may name.
-    match command_view(cli, graph, op) {
+    match command_view(cli, lookup, op) {
         Some(view) if !view.preview.is_empty() => {
             writeln!(out, "        _preview=(").map_err(sink)?;
             for name in &view.preview {
@@ -2589,7 +2590,7 @@ fn emit_command_parser(
         }
         _ => writeln!(out, "        _preview=(),").map_err(sink)?,
     }
-    let (is_list, items_key) = match cli_result_shape(graph, op) {
+    let (is_list, items_key) = match cli_result_shape(lookup, op) {
         CliResultShape::List => ("True", String::new()),
         CliResultShape::Page(key) => ("False", key),
         CliResultShape::Object => ("False", String::new()),
@@ -2599,14 +2600,14 @@ fn emit_command_parser(
     writeln!(
         out,
         "        _next_cursor={},",
-        py_string_literal(cli_next_cursor_field(graph, op).unwrap_or_default())
+        py_string_literal(cli_next_cursor_field(lookup, op).unwrap_or_default())
     )
     .map_err(sink)?;
     writeln!(out, "    )").map_err(sink)?;
     Ok(())
 }
 
-fn python_help_epilog(cli: &SdkCli, graph: &ApiGraph, op: &Operation) -> String {
+fn python_help_epilog(cli: &SdkCli, lookup: &SchemaLookup<'_>, op: &Operation) -> String {
     let mut sections = Vec::new();
     let examples = command_examples(cli, op);
     if !examples.is_empty() {
@@ -2617,7 +2618,7 @@ fn python_help_epilog(cli: &SdkCli, graph: &ApiGraph, op: &Operation) -> String 
         }
         sections.push(block);
     }
-    if let Some(note) = command_output_note(cli, graph, op) {
+    if let Some(note) = command_output_note(cli, lookup, op) {
         sections.push(format!("Output\n  {note}"));
     }
     let see_also = command_see_also(cli, op);
@@ -2643,7 +2644,7 @@ fn argparse_help_text(summary: &str) -> String {
 
 fn emit_flag(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     param: &Param,
     dest: &str,
     parser: &str,
@@ -2675,7 +2676,7 @@ fn emit_flag(
     if param.required {
         writeln!(out, "        required=True,").map_err(sink)?;
     }
-    emit_flag_type_kwargs(out, graph, &param.schema)?;
+    emit_flag_type_kwargs(out, lookup, &param.schema)?;
     emit_flag_help(out, param)?;
     writeln!(out, "    )").map_err(sink)?;
     Ok(())
@@ -2789,7 +2790,7 @@ fn emit_bool_global(
 
 fn emit_flag_type_kwargs(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     schema: &Type,
 ) -> Result<(), CoreError> {
     match schema {
@@ -2803,7 +2804,7 @@ fn emit_flag_type_kwargs(
             emit_choices(out, members)?;
         }
         Type::Named(id) => {
-            let Some(schema) = graph.schemas.iter().find(|schema| &schema.id == id) else {
+            let Some(schema) = lookup.by_id(id) else {
                 return Err(CoreError::SdkGen {
                     message: format!("CLI flag references dangling named type '{id}'"),
                 });
@@ -2837,7 +2838,7 @@ fn emit_flag_type_kwargs(
                 }
                 Type::Enum(members) => emit_choices(out, members)?,
                 Type::Named(id) => {
-                    if let Some(schema) = graph.schemas.iter().find(|schema| &schema.id == id) {
+                    if let Some(schema) = lookup.by_id(id) {
                         if let Type::Enum(members) = &schema.body {
                             emit_choices(out, members)?;
                         }
@@ -3206,6 +3207,7 @@ def print_completion(args: list[str]) -> int:
 fn emit_main_module(
     ops: &[&Operation],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
 ) -> Result<String, CoreError> {
     let mut out = String::new();
@@ -3252,14 +3254,14 @@ fn emit_main_module(
         imports.push(format!("from ..errors import {ERROR_TYPE}"));
         imports.push(format!("from .config import HELP_SPEC{program}"));
     }
-    if has_request_body(ops, graph)? {
+    if has_request_body(ops, graph, lookup)? {
         imports.push("from .body import InputError".to_string());
     }
     emit_relative_imports(&mut out, &mut imports)?;
     writeln!(out).map_err(sink)?;
     writeln!(out).map_err(sink)?;
     emit_retired_checker(&mut out, cli)?;
-    emit_main(&mut out, ops, graph)?;
+    emit_main(&mut out, ops, graph, lookup)?;
     Ok(finish(out))
 }
 
@@ -3268,6 +3270,7 @@ fn emit_main_module(
 fn check_retired_flag_abbreviations(
     ops: &[&Operation],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
 ) -> Result<(), CoreError> {
     for error in &cli.rename_errors {
@@ -3282,7 +3285,7 @@ fn check_retired_flag_abbreviations(
         else {
             continue;
         };
-        if let Some(bound) = cli_bound_flags(cli, graph, op)?
+        if let Some(bound) = cli_bound_flags(cli, graph, lookup, op)?
             .into_iter()
             .find(|bound| bound.starts_with(flag) && bound != flag)
         {
@@ -3370,7 +3373,12 @@ fn emit_retired_checker(out: &mut String, cli: &SdkCli) -> Result<(), CoreError>
     clippy::too_many_lines,
     reason = "dispatch, format/preflight, and every failure class share one main()"
 )]
-fn emit_main(out: &mut String, ops: &[&Operation], graph: &ApiGraph) -> Result<(), CoreError> {
+fn emit_main(
+    out: &mut String,
+    ops: &[&Operation],
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+) -> Result<(), CoreError> {
     writeln!(out, "def _print_help(argv: list[str]) -> int:").map_err(sink)?;
     writeln!(out, "    json_out = output.OUTPUT_FORMAT == \"json\"").map_err(sink)?;
     writeln!(out, "    rest: list[str] = []").map_err(sink)?;
@@ -3637,7 +3645,7 @@ fn emit_main(out: &mut String, ops: &[&Operation], graph: &ApiGraph) -> Result<(
         )
         .map_err(sink)?;
     }
-    if has_request_body(ops, graph)? {
+    if has_request_body(ops, graph, lookup)? {
         writeln!(out, "    except InputError as exc:").map_err(sink)?;
         writeln!(out, "        return output.print_error(exc.reason, code=2)").map_err(sink)?;
     }

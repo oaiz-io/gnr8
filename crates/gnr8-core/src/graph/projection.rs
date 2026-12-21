@@ -12,7 +12,7 @@
 //! parameter's imported `OpenAPI` fragments ([`rewrite_preserved_refs`]), and a registered schema-use
 //! root. A future graph field that carries a schema id belongs in that list.
 
-use super::direction::{directions_of, schema_directions, SchemaDirections};
+use super::direction::{collect_named_refs, directions_of, schema_directions, SchemaDirections};
 use super::{ApiGraph, Schema, SchemaRef, SchemaUse, Type};
 use crate::CoreError;
 use std::borrow::Cow;
@@ -57,22 +57,10 @@ pub(crate) fn for_generation(graph: &ApiGraph) -> Result<Cow<'_, ApiGraph>, Core
         }
     }
 
-    // A shared parent cannot point at two different child components. Propagate splitting to a
-    // fixpoint through every named reference in a both-direction schema.
-    loop {
-        let mut changed = false;
-        for schema in &graph.schemas {
-            if split.contains(&schema.id) {
-                continue;
-            }
-            let reached = directions_of(&directions, &schema.id);
-            if reached.request && reached.response && type_references_any(&schema.body, &split) {
-                changed |= split.insert(schema.id.clone());
-            }
-        }
-        if !changed {
-            break;
-        }
+    // A shared parent cannot point at two different child components. Propagate splitting through
+    // reverse reference adjacency in O(V + E) whenever any schema splits.
+    if !split.is_empty() {
+        propagate_split_parents(graph, &directions, &mut split);
     }
 
     if split.is_empty() {
@@ -138,6 +126,47 @@ pub(crate) fn for_generation(graph: &ApiGraph) -> Result<Cow<'_, ApiGraph>, Core
     }
 
     Ok(Cow::Owned(projected))
+}
+
+fn propagate_split_parents(
+    graph: &ApiGraph,
+    directions: &std::collections::BTreeMap<&str, SchemaDirections>,
+    split: &mut BTreeSet<String>,
+) {
+    let mut reverse_parents: std::collections::HashMap<&str, Vec<&str>> =
+        std::collections::HashMap::new();
+    let mut refs = Vec::new();
+    let mut queued: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(split.len());
+    let mut queue: Vec<&str> = Vec::with_capacity(split.len());
+    for schema in &graph.schemas {
+        if split.contains(&schema.id) {
+            if queued.insert(schema.id.as_str()) {
+                queue.push(schema.id.as_str());
+            }
+            continue;
+        }
+        let reached = directions_of(directions, &schema.id);
+        if reached.request && reached.response {
+            refs.clear();
+            collect_named_refs(&schema.body, &mut refs);
+            for target in &refs {
+                reverse_parents
+                    .entry(*target)
+                    .or_default()
+                    .push(schema.id.as_str());
+            }
+        }
+    }
+    while let Some(child) = queue.pop() {
+        if let Some(parents) = reverse_parents.remove(child) {
+            for parent in parents {
+                if split.insert(parent.to_string()) {
+                    queue.push(parent);
+                }
+            }
+        }
+    }
 }
 
 fn own_contract_differs(schema: &Schema) -> bool {
@@ -329,23 +358,6 @@ fn rewrite_type(
         ),
         Type::Any {} => Type::Any {},
     })
-}
-
-fn type_references_any(ty: &Type, ids: &BTreeSet<String>) -> bool {
-    match ty {
-        Type::Named(id) => ids.contains(id),
-        Type::Array(items) => type_references_any(items, ids),
-        Type::Map { key, value } => {
-            type_references_any(key, ids) || type_references_any(value, ids)
-        }
-        Type::Object(fields) => fields
-            .iter()
-            .any(|field| type_references_any(&field.schema, ids)),
-        Type::Union(variants) => variants
-            .iter()
-            .any(|variant| type_references_any(variant, ids)),
-        Type::Primitive(_) | Type::WellKnown(_) | Type::Enum(_) | Type::Any {} => false,
-    }
 }
 
 #[cfg(test)]
@@ -599,5 +611,21 @@ mod tests {
             .schemas
             .iter()
             .any(|schema| schema.id == "app.Child::output"));
+    }
+
+    #[test]
+    fn duplicate_split_ids_do_not_trigger_quadratic_propagation() {
+        let mut graph = graph_with_unwired_parent();
+        let child = graph
+            .schemas
+            .iter()
+            .find(|schema| schema.id == "app.Child")
+            .unwrap()
+            .clone();
+        for _ in 0..500 {
+            graph.schemas.push(child.clone());
+        }
+        let err = for_generation(&graph).unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
     }
 }

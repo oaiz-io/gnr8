@@ -12,32 +12,31 @@ use std::fmt::Write as _;
 use gnr8::facts::LiteralValue;
 use gnr8::sdk::{OwnedCommand, SdkCli};
 
+use crate::graph::direction::{schema_directions, SchemaDirections};
 use crate::graph::{
-    ApiGraph, Operation, PaginationMode, PaginationPolicy, PaginationTermination, Param, Prim,
-    Type, WellKnown,
+    ApiGraph, Operation, PaginationMode, PaginationTermination, Param, Prim, Type, WellKnown,
 };
 use crate::lower::DEFAULT_API_VERSION;
 use crate::sdk::bundle::SdkFile;
 use crate::sdk::emit_common::{
-    body_field_flags, body_help, body_help_rows, check_cli_names, cli_next_cursor_field,
-    cli_operations, cli_result_shape, command_docs_url, command_examples, command_invocation,
-    command_output_note, command_see_also, command_sub_noun, command_topic, command_verb,
-    command_view, credential_env_var, debug_env_var, file_stem, flag_name, format_env_var,
-    help_spec_json, helper_env_var, http_auth_features_for, is_positional_param, no_input_env_var,
-    operation_auth_alternatives, operation_prose, output_dir_env_var, pager_env_var,
-    parameter_flag_help, positional_names, positional_usage, quoted_string_literal,
-    reject_duplicate_command_files, reject_sse_operations, request_body_models_of,
-    response_field_names, retired_parts, CliResultShape, OperationAuthScheme, RequestBodyModel,
-    ALL_HELP, BASE_URL_HELP, BODY_FILE_HELP, BODY_HELP, COLOR_HELP, CURSOR_HELP, DEBUG_HELP,
-    FIELDS_HELP, FORMAT_HELP, JSON_HELP, LIMIT_HELP, NO_INPUT_HELP, NO_PAGER_HELP, OUTPUT_HELP,
-    QUIET_HELP, YES_HELP,
+    body_field_flags, body_help, body_help_rows, check_cli_names_with_lookup,
+    cli_next_cursor_field, cli_operations, cli_result_shape, command_docs_url, command_examples,
+    command_invocation, command_output_note, command_see_also, command_sub_noun, command_topic,
+    command_verb, command_view, credential_env_var, debug_env_var, file_stem, flag_name,
+    format_env_var, help_spec_json, helper_env_var, http_auth_features_for, is_positional_param,
+    no_input_env_var, operation_auth_alternatives, operation_prose, output_dir_env_var,
+    pager_env_var, parameter_flag_help, positional_names, positional_usage, quoted_string_literal,
+    reject_duplicate_command_files, reject_sse_operations, response_field_names, retired_parts,
+    CliResultShape, OperationAuthScheme, RequestBodyModel, SchemaLookup, ALL_HELP, BASE_URL_HELP,
+    BODY_FILE_HELP, BODY_HELP, COLOR_HELP, CURSOR_HELP, DEBUG_HELP, FIELDS_HELP, FORMAT_HELP,
+    JSON_HELP, LIMIT_HELP, NO_INPUT_HELP, NO_PAGER_HELP, OUTPUT_HELP, QUIET_HELP, YES_HELP,
 };
 use crate::CoreError;
 
 use super::emit::{
-    emit_go_pagination_advance, emit_go_pagination_initialization, exported, go_pagination_info,
-    go_request_body_variant_names, go_type, lower_camel, operation_method_name,
-    ordered_path_params,
+    emit_go_pagination_advance, emit_go_pagination_initialization, exported,
+    go_pagination_info_with_lookup, go_request_body_variant_names, go_type_lookup, lower_camel,
+    operation_method_name, ordered_path_params,
 };
 use super::ERROR_TYPE;
 
@@ -404,7 +403,9 @@ pub(crate) fn emit_cli(
     cli: &SdkCli,
 ) -> Result<Vec<SdkFile>, CoreError> {
     let ops = cli_operations(graph, cli)?;
-    check_cli_names(&ops, graph, cli)?;
+    let lookup = SchemaLookup::new(graph);
+    let directions = schema_directions(graph);
+    check_cli_names_with_lookup(&ops, graph, &lookup, cli)?;
     check_owned_command_names(cli, &ops)?;
     reject_sse_operations(&ops, &cli.program)?;
     http_auth_features_for(&ops, graph)?;
@@ -451,11 +452,20 @@ pub(crate) fn emit_cli(
             emit_client_builder(body, graph, package, imports)
         })?);
         files.push(part("flags", &|body, imports| {
-            emit_shared_helpers(body, &ops, graph, cli, imports)
+            emit_shared_helpers(body, &ops, graph, &lookup, cli, imports)
         })?);
         for file in &command_files {
             files.push(part(&file.stem, &|body, imports| {
-                emit_handlers(body, &file.ops, graph, cli, package, imports)
+                emit_handlers(
+                    body,
+                    &file.ops,
+                    graph,
+                    &lookup,
+                    &directions,
+                    cli,
+                    package,
+                    imports,
+                )
             })?);
         }
     }
@@ -467,9 +477,9 @@ pub(crate) fn emit_cli(
         emit_complete_helpers(body, &ops, cli, imports)
     })?);
     files.push(part("errors", &|body, imports| {
-        emit_handle_err(body, &ops, graph, package, imports)
+        emit_handle_err(body, &ops, graph, &lookup, package, imports)
     })?);
-    if has_request_body(&ops, graph)? {
+    if has_request_body(&ops, graph, &lookup)? {
         files.push(part("body", &|body, imports| {
             emit_body_helpers(body, imports)
         })?);
@@ -656,17 +666,21 @@ fn has_basic_auth(graph: &ApiGraph) -> bool {
         .any(|scheme| scheme.kind == "http" && scheme.name.eq_ignore_ascii_case("basic"))
 }
 
-fn has_request_body(ops: &[&Operation], graph: &ApiGraph) -> Result<bool, CoreError> {
+fn has_request_body(
+    ops: &[&Operation],
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+) -> Result<bool, CoreError> {
     for op in ops.iter().copied() {
-        if !request_body_models_of(op, graph)?.is_empty() {
+        if !lookup.request_body_models_of(op, graph)?.is_empty() {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn paging_param_names<'a>(graph: &'a ApiGraph, op: &Operation) -> BTreeSet<&'a str> {
-    let Some(policy) = pagination_policy(graph, op) else {
+fn paging_param_names<'a>(lookup: &SchemaLookup<'a>, op: &Operation) -> BTreeSet<&'a str> {
+    let Some(policy) = lookup.pagination_policy(&op.id) else {
         return BTreeSet::new();
     };
     [
@@ -681,17 +695,10 @@ fn paging_param_names<'a>(graph: &'a ApiGraph, op: &Operation) -> BTreeSet<&'a s
     .collect()
 }
 
-fn pagination_policy<'a>(graph: &'a ApiGraph, op: &Operation) -> Option<&'a PaginationPolicy> {
-    graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
-}
-
 /// One operation's result shape as the two Go literals the runtime reads: `resultIsList` and
 /// `itemsKey`.
-fn go_result_shape(graph: &ApiGraph, op: &Operation) -> (bool, String) {
-    match cli_result_shape(graph, op) {
+fn go_result_shape(lookup: &SchemaLookup<'_>, op: &Operation) -> (bool, String) {
+    match cli_result_shape(lookup, op) {
         CliResultShape::List => (true, quoted_string_literal("")),
         CliResultShape::Page(key) => (false, quoted_string_literal(&key)),
         CliResultShape::Object => (false, quoted_string_literal("")),
@@ -724,9 +731,9 @@ fn scheme_kind_table(graph: &ApiGraph) -> BTreeMap<String, &'static str> {
     table
 }
 
-fn needs_bool_flag(ops: &[&Operation], graph: &ApiGraph) -> bool {
+fn needs_bool_flag(ops: &[&Operation], lookup: &SchemaLookup<'_>) -> bool {
     ops.iter().any(|op| {
-        let paging = paging_param_names(graph, op);
+        let paging = paging_param_names(lookup, op);
         op.params.iter().any(|param| {
             !paging.contains(param.name.as_str())
                 && matches!(param.schema, Type::Primitive(Prim::Bool))
@@ -734,35 +741,35 @@ fn needs_bool_flag(ops: &[&Operation], graph: &ApiGraph) -> bool {
     })
 }
 
-fn needs_string_list(ops: &[&Operation], graph: &ApiGraph) -> bool {
+fn needs_string_list(ops: &[&Operation], lookup: &SchemaLookup<'_>) -> bool {
     ops.iter().any(|op| {
-        let paging = paging_param_names(graph, op);
+        let paging = paging_param_names(lookup, op);
         op.params.iter().any(|param| {
             !paging.contains(param.name.as_str())
                 && matches!(
-                    flag_kind(graph, &param.schema),
+                    flag_kind(lookup, &param.schema),
                     Ok(FlagKind::StringArray | FlagKind::EnumArray { .. })
                 )
         })
     })
 }
 
-fn needs_int_list(ops: &[&Operation], graph: &ApiGraph) -> bool {
+fn needs_int_list(ops: &[&Operation], lookup: &SchemaLookup<'_>) -> bool {
     ops.iter().any(|op| {
-        let paging = paging_param_names(graph, op);
+        let paging = paging_param_names(lookup, op);
         op.params.iter().any(|param| {
             !paging.contains(param.name.as_str())
-                && matches!(flag_kind(graph, &param.schema), Ok(FlagKind::IntArray))
+                && matches!(flag_kind(lookup, &param.schema), Ok(FlagKind::IntArray))
         })
     })
 }
 
-fn needs_float_list(ops: &[&Operation], graph: &ApiGraph) -> bool {
+fn needs_float_list(ops: &[&Operation], lookup: &SchemaLookup<'_>) -> bool {
     ops.iter().any(|op| {
-        let paging = paging_param_names(graph, op);
+        let paging = paging_param_names(lookup, op);
         op.params.iter().any(|param| {
             !paging.contains(param.name.as_str())
-                && matches!(flag_kind(graph, &param.schema), Ok(FlagKind::FloatArray))
+                && matches!(flag_kind(lookup, &param.schema), Ok(FlagKind::FloatArray))
         })
     })
 }
@@ -1111,6 +1118,7 @@ fn emit_shared_helpers(
     out: &mut String,
     ops: &[&Operation],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
     imports: &mut ImportSet,
 ) -> Result<(), CoreError> {
@@ -1183,7 +1191,7 @@ fn emit_shared_helpers(
     writeln!(out).map_err(sink)?;
     emit_split_flag_args(out)?;
     emit_overlay_helpers(out, imports)?;
-    if any_handler_needs_seen(ops, graph, cli)? {
+    if any_handler_needs_seen(ops, graph, lookup, cli)? {
         writeln!(out, "func visited(fs *flag.FlagSet) map[string]bool {{").map_err(sink)?;
         writeln!(out, "seen := map[string]bool{{}}").map_err(sink)?;
         writeln!(
@@ -1195,14 +1203,14 @@ fn emit_shared_helpers(
         writeln!(out, "}}").map_err(sink)?;
         writeln!(out).map_err(sink)?;
     }
-    if any_missing_flag(ops, graph, cli) {
+    if any_missing_flag(ops, lookup, cli) {
         writeln!(out, "func missingFlag(name string) int {{").map_err(sink)?;
         writeln!(out, "errorMessage(2, \"missing required flag --%s\", name)").map_err(sink)?;
         writeln!(out, "return 2").map_err(sink)?;
         writeln!(out, "}}").map_err(sink)?;
         writeln!(out).map_err(sink)?;
     }
-    if any_enum_choice(ops, graph) {
+    if any_enum_choice(ops, lookup) {
         writeln!(
             out,
             "func checkChoice(name, value string, choices []string) int {{"
@@ -1223,7 +1231,7 @@ fn emit_shared_helpers(
         writeln!(out).map_err(sink)?;
     }
 
-    if needs_bool_flag(ops, graph) {
+    if needs_bool_flag(ops, lookup) {
         writeln!(out, "type storeBool struct {{").map_err(sink)?;
         writeln!(out, "dest **bool").map_err(sink)?;
         writeln!(out, "setTo bool").map_err(sink)?;
@@ -1241,7 +1249,7 @@ fn emit_shared_helpers(
         .map_err(sink)?;
         writeln!(out).map_err(sink)?;
     }
-    if needs_string_list(ops, graph) {
+    if needs_string_list(ops, lookup) {
         imports.add("strings");
         writeln!(out, "type stringValues []string").map_err(sink)?;
         writeln!(
@@ -1255,7 +1263,7 @@ fn emit_shared_helpers(
         writeln!(out, "}}").map_err(sink)?;
         writeln!(out).map_err(sink)?;
     }
-    if needs_int_list(ops, graph) {
+    if needs_int_list(ops, lookup) {
         imports.add("strconv");
         writeln!(out, "type intValues []int64").map_err(sink)?;
         writeln!(out, "func (s *intValues) String() string {{ return \"\" }}").map_err(sink)?;
@@ -1269,7 +1277,7 @@ fn emit_shared_helpers(
         writeln!(out, "}}").map_err(sink)?;
         writeln!(out).map_err(sink)?;
     }
-    if needs_float_list(ops, graph) {
+    if needs_float_list(ops, lookup) {
         imports.add("strconv");
         writeln!(out, "type floatValues []float64").map_err(sink)?;
         writeln!(
@@ -2458,10 +2466,13 @@ fn emit_overlay_helpers(out: &mut String, imports: &mut ImportSet) -> Result<(),
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_handlers(
     out: &mut String,
     ops: &[&Operation],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
     cli: &SdkCli,
     package: &str,
     imports: &mut ImportSet,
@@ -2474,7 +2485,7 @@ fn emit_handlers(
         imports.sdk = true;
     }
     for op in ops.iter().copied() {
-        emit_handler(out, graph, cli, op, package, imports)?;
+        emit_handler(out, graph, lookup, directions, cli, op, package, imports)?;
     }
     Ok(())
 }
@@ -2482,7 +2493,7 @@ fn emit_handlers(
 fn emit_help_extras(
     out: &mut String,
     cli: &SdkCli,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
 ) -> Result<(), CoreError> {
     let examples = command_examples(cli, op);
@@ -2497,7 +2508,7 @@ fn emit_help_extras(
             .map_err(sink)?;
         }
     }
-    if let Some(note) = command_output_note(cli, graph, op) {
+    if let Some(note) = command_output_note(cli, lookup, op) {
         writeln!(
             out,
             "fmt.Fprintln(fs.Output(), {})",
@@ -2525,6 +2536,7 @@ fn emit_help_extras(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 #[expect(
     clippy::too_many_lines,
     reason = "each generated command is one linear flag-parse → client-call sequence"
@@ -2532,6 +2544,8 @@ fn emit_help_extras(
 fn emit_handler(
     out: &mut String,
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
     cli: &SdkCli,
     op: &Operation,
     package: &str,
@@ -2539,20 +2553,20 @@ fn emit_handler(
 ) -> Result<(), CoreError> {
     let method = operation_method_name(op);
     let command = command_verb(cli, op);
-    let paging = paging_param_names(graph, op);
+    let paging = paging_param_names(lookup, op);
     let path_params = ordered_path_params(op)?;
     let request_params: Vec<&Param> = op
         .params
         .iter()
         .filter(|param| param.location != "path")
         .collect();
-    let bodies = request_body_models_of(op, graph)?;
+    let bodies = lookup.request_body_models_of(op, graph)?;
     let scheme_ids = operation_scheme_ids(graph, op)?;
-    let paged = pagination_policy(graph, op).is_some();
+    let paged = lookup.pagination_policy(&op.id).is_some();
     let prose = operation_prose(op, &[], "");
     let spec = cli.spec_command(&op.id);
     let positionals = positional_names(cli, op);
-    let body_fields = body_field_flags(cli, op, graph)?;
+    let body_fields = body_field_flags(cli, op, graph, lookup)?;
     let fixed_body = spec.and_then(|command| command.fixed_body.as_deref());
     let switch_flag = spec.and_then(|command| command.switch_flag.as_ref());
     let selector = spec.and_then(|command| command.selector.as_ref());
@@ -2629,7 +2643,7 @@ fn emit_handler(
     }
     writeln!(out, "fmt.Fprintln(fs.Output(), \"\\nFlags:\")").map_err(sink)?;
     writeln!(out, "fs.PrintDefaults()").map_err(sink)?;
-    if let Some(body) = body_help(cli, op, graph)? {
+    if let Some(body) = body_help(cli, op, graph, lookup)? {
         let rows = body_help_rows(&body);
         if !rows.is_empty() {
             writeln!(out, "fmt.Fprintln(fs.Output(), \"\\nBody:\")").map_err(sink)?;
@@ -2643,7 +2657,7 @@ fn emit_handler(
             }
         }
     }
-    emit_help_extras(out, cli, graph, op)?;
+    emit_help_extras(out, cli, lookup, op)?;
     writeln!(out, "}}").map_err(sink)?;
     if cli.base_url.is_some() {
         writeln!(
@@ -2667,7 +2681,7 @@ fn emit_handler(
         if is_positional_param(cli, op, &param.name) {
             continue;
         }
-        emit_flag_decl(out, graph, param, imports)?;
+        emit_flag_decl(out, lookup, param, imports)?;
     }
     for param in &op.params {
         if paging.contains(param.name.as_str())
@@ -2676,14 +2690,14 @@ fn emit_handler(
         {
             continue;
         }
-        emit_flag_decl(out, graph, param, imports)?;
+        emit_flag_decl(out, lookup, param, imports)?;
     }
     for name in positionals {
         let Some(param) = op.params.iter().find(|param| param.name == *name) else {
             continue;
         };
         let ident = flag_ident(param);
-        let kind = flag_kind(graph, &param.schema)?;
+        let kind = flag_kind(lookup, &param.schema)?;
         let storage = match kind {
             FlagKind::Int => "int64",
             FlagKind::Float32 | FlagKind::Float64 => "float64",
@@ -2702,7 +2716,7 @@ fn emit_handler(
         .map_err(sink)?;
     }
     for field in &body_fields {
-        emit_body_field_flag(out, graph, field, imports)?;
+        emit_body_field_flag(out, lookup, field, imports)?;
     }
     if fixed_body.is_none() && !bodies.is_empty() {
         writeln!(
@@ -2718,7 +2732,9 @@ fn emit_handler(
         )
         .map_err(sink)?;
     }
-    let cursor_param = pagination_policy(graph, op).and_then(|policy| policy.cursor_param.clone());
+    let cursor_param = lookup
+        .pagination_policy(&op.id)
+        .and_then(|policy| policy.cursor_param.clone());
     if paged {
         writeln!(
             out,
@@ -2871,7 +2887,7 @@ fn emit_handler(
     writeln!(out, "noPager = true").map_err(sink)?;
     writeln!(out, "}}").map_err(sink)?;
     writeln!(out, "commandPath = {}", quoted_string_literal(&invocation)).map_err(sink)?;
-    if let Some(view) = command_view(cli, graph, op) {
+    if let Some(view) = command_view(cli, lookup, op) {
         let names = view
             .preview
             .iter()
@@ -2882,17 +2898,17 @@ fn emit_handler(
     } else {
         writeln!(out, "previewFields = nil").map_err(sink)?;
     }
-    let (is_list, items_key) = go_result_shape(graph, op);
+    let (is_list, items_key) = go_result_shape(lookup, op);
     writeln!(out, "resultIsList = {is_list}").map_err(sink)?;
     writeln!(out, "itemsKey = {items_key}").map_err(sink)?;
     writeln!(
         out,
         "nextCursorField = {}",
-        quoted_string_literal(cli_next_cursor_field(graph, op).unwrap_or_default())
+        quoted_string_literal(cli_next_cursor_field(lookup, op).unwrap_or_default())
     )
     .map_err(sink)?;
     writeln!(out, "if fieldsSpec == \"help\" {{").map_err(sink)?;
-    let field_names = response_field_names(graph, op);
+    let field_names = response_field_names(lookup, op);
     let names = field_names
         .iter()
         .map(|name| quoted_string_literal(name))
@@ -2900,7 +2916,7 @@ fn emit_handler(
         .join(", ");
     writeln!(out, "return PrintFieldsHelp([]string{{{names}}})").map_err(sink)?;
     writeln!(out, "}}").map_err(sink)?;
-    if handler_needs_seen(cli, graph, op, &paging, &bodies, paged)? || !body_fields.is_empty() {
+    if handler_needs_seen(cli, lookup, op, &paging, &bodies, paged)? || !body_fields.is_empty() {
         writeln!(out, "seen := visited(fs)").map_err(sink)?;
     }
     if paged {
@@ -2930,7 +2946,7 @@ fn emit_handler(
             .map_err(sink)?;
             writeln!(out, "return 2").map_err(sink)?;
             writeln!(out, "}}").map_err(sink)?;
-            let parser = match flag_kind(graph, &param.schema)? {
+            let parser = match flag_kind(lookup, &param.schema)? {
                 FlagKind::Int => Some("strconv.ParseInt(flagArgs[0], 10, 64)"),
                 FlagKind::Float32 | FlagKind::Float64 => {
                     Some("strconv.ParseFloat(flagArgs[0], 64)")
@@ -2972,7 +2988,7 @@ fn emit_handler(
         if is_positional_param(cli, op, &param.name) {
             continue;
         }
-        emit_required_and_choice_checks(out, graph, param)?;
+        emit_required_and_choice_checks(out, lookup, param)?;
     }
     for param in &op.params {
         if paging.contains(param.name.as_str())
@@ -2981,7 +2997,7 @@ fn emit_handler(
         {
             continue;
         }
-        emit_required_and_choice_checks(out, graph, param)?;
+        emit_required_and_choice_checks(out, lookup, param)?;
     }
     if fixed_body.is_none() && !bodies.is_empty() {
         let required = bodies.iter().any(|body| body.required) && body_fields.is_empty();
@@ -3088,7 +3104,7 @@ fn emit_handler(
                 ),
             })?;
         let list_method = operation_method_name(list_op);
-        let (list_is_list, list_items_key) = go_result_shape(graph, list_op);
+        let (list_is_list, list_items_key) = go_result_shape(lookup, list_op);
         if !ordered_path_params(list_op)?.is_empty() {
             return Err(CoreError::SdkGen {
                 message: format!(
@@ -3129,7 +3145,7 @@ fn emit_handler(
     }
 
     for param in &path_params {
-        emit_path_local(out, graph, param, package)?;
+        emit_path_local(out, lookup, param, package)?;
     }
     if !request_params.is_empty() {
         writeln!(out, "var params {package}.{method}Params").map_err(sink)?;
@@ -3137,9 +3153,9 @@ fn emit_handler(
             if paging.contains(param.name.as_str()) || param.location == "path" {
                 continue;
             }
-            emit_params_assign(out, graph, param, package, imports)?;
+            emit_params_assign(out, lookup, param, package, imports)?;
         }
-        emit_paging_seed(out, graph, op, package, imports)?;
+        emit_paging_seed(out, lookup, op, package, imports)?;
     }
     if let Some(body) = bodies.first() {
         emit_body_local(
@@ -3185,12 +3201,12 @@ fn emit_handler(
             alternate_args[at] = format!("{package}.{other_method}Params(params)");
         }
         let alternate_call = alternate_args.join(", ");
-        let (alternate_list, alternate_key) = go_result_shape(graph, other);
+        let (alternate_list, alternate_key) = go_result_shape(lookup, other);
         writeln!(out, "resultIsList = {alternate_list}").map_err(sink)?;
         writeln!(out, "itemsKey = {alternate_key}").map_err(sink)?;
         if paged {
             writeln!(out, "params := {package}.{other_method}Params(params)").map_err(sink)?;
-            emit_paged_call(out, graph, other, package, &call, imports)?;
+            emit_paged_call(out, lookup, directions, other, package, &call, imports)?;
         }
         writeln!(
             out,
@@ -3205,7 +3221,7 @@ fn emit_handler(
     }
 
     if paged {
-        emit_paged_call(out, graph, op, package, &call, imports)?;
+        emit_paged_call(out, lookup, directions, op, package, &call, imports)?;
     }
 
     writeln!(out, "result, err := client.{method}({call})").map_err(sink)?;
@@ -3219,19 +3235,21 @@ fn emit_handler(
 }
 
 /// Walk declared pages; retain the last page's metadata and never offer a cursor past omitted items.
+#[allow(clippy::too_many_arguments)]
 fn emit_paged_call(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
     op: &Operation,
     package: &str,
     call: &str,
     imports: &mut ImportSet,
 ) -> Result<(), CoreError> {
-    let Some(policy) = pagination_policy(graph, op) else {
+    let Some(policy) = lookup.pagination_policy(&op.id) else {
         return Ok(());
     };
     let method = operation_method_name(op);
-    let info = go_pagination_info(graph, op, policy)?;
+    let info = go_pagination_info_with_lookup(lookup, directions, op, policy)?;
     let key = quoted_string_literal(&policy.items_field);
     imports.add("encoding/json");
     writeln!(out, "if *all || seen[\"limit\"] {{").map_err(sink)?;
@@ -3242,7 +3260,7 @@ fn emit_paged_call(
     writeln!(out, "for {{").map_err(sink)?;
     if policy.page_size_param.is_some() {
         writeln!(out, "remaining := *limit - int64(len(items))").map_err(sink)?;
-        emit_paging_size(out, graph, op, package, imports, "remaining")?;
+        emit_paging_size(out, lookup, op, package, imports, "remaining")?;
     }
     writeln!(out, "page, err := client.{method}({call})").map_err(sink)?;
     writeln!(out, "if err != nil {{ return handleErr(err) }}").map_err(sink)?;
@@ -3316,13 +3334,13 @@ fn body_field_ident(flag: &str) -> String {
 
 fn emit_body_field_flag(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     field: &crate::sdk::emit_common::BodyFieldFlag,
     imports: &mut ImportSet,
 ) -> Result<(), CoreError> {
     let ident = body_field_ident(&field.flag);
     let help = field.description.as_deref().unwrap_or("");
-    let kind = flag_kind(graph, &field.schema)?;
+    let kind = flag_kind(lookup, &field.schema)?;
     match kind {
         FlagKind::Bool => {
             writeln!(
@@ -3369,13 +3387,13 @@ fn emit_body_field_flag(
 
 fn emit_flag_decl(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     param: &Param,
     imports: &mut ImportSet,
 ) -> Result<(), CoreError> {
     let flag = flag_name(param);
     let ident = flag_ident(param);
-    let kind = flag_kind(graph, &param.schema)?;
+    let kind = flag_kind(lookup, &param.schema)?;
     match kind {
         FlagKind::Bool => emit_bool_flag_decl(out, param, &flag, &ident)?,
         FlagKind::Int => {
@@ -3464,14 +3482,15 @@ fn emit_flag_decl(
 fn any_handler_needs_seen(
     ops: &[&Operation],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     cli: &SdkCli,
 ) -> Result<bool, CoreError> {
     for op in ops.iter().copied() {
-        let paging = paging_param_names(graph, op);
-        let bodies = request_body_models_of(op, graph)?;
-        let paged = pagination_policy(graph, op).is_some();
-        if handler_needs_seen(cli, graph, op, &paging, &bodies, paged)?
-            || !body_field_flags(cli, op, graph)?.is_empty()
+        let paging = paging_param_names(lookup, op);
+        let bodies = lookup.request_body_models_of(op, graph)?;
+        let paged = lookup.pagination_policy(&op.id).is_some();
+        if handler_needs_seen(cli, lookup, op, &paging, &bodies, paged)?
+            || !body_field_flags(cli, op, graph, lookup)?.is_empty()
         {
             return Ok(true);
         }
@@ -3479,12 +3498,12 @@ fn any_handler_needs_seen(
     Ok(false)
 }
 
-fn any_missing_flag(ops: &[&Operation], graph: &ApiGraph, cli: &SdkCli) -> bool {
+fn any_missing_flag(ops: &[&Operation], lookup: &SchemaLookup<'_>, cli: &SdkCli) -> bool {
     if cli.base_url.is_none() && !ops.is_empty() {
         return true;
     }
     ops.iter().any(|op| {
-        let paging = paging_param_names(graph, op);
+        let paging = paging_param_names(lookup, op);
         op.params.iter().any(|param| {
             !paging.contains(param.name.as_str())
                 && !is_positional_param(cli, op, &param.name)
@@ -3494,13 +3513,13 @@ fn any_missing_flag(ops: &[&Operation], graph: &ApiGraph, cli: &SdkCli) -> bool 
     })
 }
 
-fn any_enum_choice(ops: &[&Operation], graph: &ApiGraph) -> bool {
+fn any_enum_choice(ops: &[&Operation], lookup: &SchemaLookup<'_>) -> bool {
     ops.iter().any(|op| {
-        let paging = paging_param_names(graph, op);
+        let paging = paging_param_names(lookup, op);
         op.params.iter().any(|param| {
             !paging.contains(param.name.as_str())
                 && matches!(
-                    flag_kind(graph, &param.schema),
+                    flag_kind(lookup, &param.schema),
                     Ok(FlagKind::Enum { .. } | FlagKind::EnumArray { .. })
                 )
         })
@@ -3513,7 +3532,7 @@ fn any_enum_choice(ops: &[&Operation], graph: &ApiGraph) -> bool {
 /// checks are not emitted; counting it here declared `seen` in commands that never read it.
 fn handler_needs_seen(
     cli: &SdkCli,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     paging: &BTreeSet<&str>,
     bodies: &[RequestBodyModel],
@@ -3526,18 +3545,18 @@ fn handler_needs_seen(
         if paging.contains(param.name.as_str()) || is_positional_param(cli, op, &param.name) {
             continue;
         }
-        if param_uses_seen(graph, param)? {
+        if param_uses_seen(lookup, param)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn param_uses_seen(graph: &ApiGraph, param: &Param) -> Result<bool, CoreError> {
+fn param_uses_seen(lookup: &SchemaLookup<'_>, param: &Param) -> Result<bool, CoreError> {
     if param.required && !matches!(param.schema, Type::Primitive(Prim::Bool)) {
         return Ok(true);
     }
-    Ok(match flag_kind(graph, &param.schema)? {
+    Ok(match flag_kind(lookup, &param.schema)? {
         FlagKind::Enum { .. } | FlagKind::EnumArray { .. } | FlagKind::DateTime => true,
         FlagKind::Bool => false,
         _ => !param.required,
@@ -3546,7 +3565,7 @@ fn param_uses_seen(graph: &ApiGraph, param: &Param) -> Result<bool, CoreError> {
 
 fn emit_required_and_choice_checks(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     param: &Param,
 ) -> Result<(), CoreError> {
     let flag = flag_name(param);
@@ -3557,7 +3576,7 @@ fn emit_required_and_choice_checks(
         writeln!(out, "return missingFlag({})", quoted_string_literal(&flag)).map_err(sink)?;
         writeln!(out, "}}").map_err(sink)?;
     }
-    let kind = flag_kind(graph, &param.schema)?;
+    let kind = flag_kind(lookup, &param.schema)?;
     match &kind {
         FlagKind::Enum { members, .. } | FlagKind::EnumArray { members, .. } => {
             let ident = flag_ident(param);
@@ -3612,13 +3631,13 @@ fn emit_required_and_choice_checks(
 
 fn emit_path_local(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     param: &Param,
     package: &str,
 ) -> Result<(), CoreError> {
     let ident = flag_ident(param);
-    let kind = flag_kind(graph, &param.schema)?;
-    let go_ty = qualify_go_type(&go_type(&param.schema, false, graph)?, package);
+    let kind = flag_kind(lookup, &param.schema)?;
+    let go_ty = qualify_go_type(&go_type_lookup(&param.schema, false, lookup)?, package);
     match kind {
         FlagKind::Int => {
             if go_ty == "int64" {
@@ -3653,12 +3672,12 @@ fn emit_path_local(
 
 fn emit_paging_seed(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     package: &str,
     imports: &mut ImportSet,
 ) -> Result<(), CoreError> {
-    let Some(policy) = pagination_policy(graph, op) else {
+    let Some(policy) = lookup.pagination_policy(&op.id) else {
         return Ok(());
     };
     if let Some(name) = policy.cursor_param.as_deref() {
@@ -3676,19 +3695,19 @@ fn emit_paging_seed(
         }
         writeln!(out, "}}").map_err(sink)?;
     }
-    emit_paging_size(out, graph, op, package, imports, "*limit")?;
+    emit_paging_size(out, lookup, op, package, imports, "*limit")?;
     Ok(())
 }
 
 fn emit_paging_size(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     op: &Operation,
     package: &str,
     imports: &mut ImportSet,
     amount: &str,
 ) -> Result<(), CoreError> {
-    let Some(policy) = pagination_policy(graph, op) else {
+    let Some(policy) = lookup.pagination_policy(&op.id) else {
         return Ok(());
     };
     if let Some(name) = policy.page_size_param.as_deref() {
@@ -3698,7 +3717,7 @@ fn emit_paging_size(
         // `--limit` is an int64 flag; the page-size parameter is whatever its schema says, and a
         // string or narrower integer on the wire needs converting to compile.
         let go_ty = match param {
-            Some(param) => go_type(&param.schema, false, graph)?,
+            Some(param) => go_type_lookup(&param.schema, false, lookup)?,
             None => "int64".to_string(),
         };
         let value = match go_ty.as_str() {
@@ -3722,7 +3741,7 @@ fn emit_paging_size(
 
 fn emit_params_assign(
     out: &mut String,
-    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     param: &Param,
     package: &str,
     imports: &mut ImportSet,
@@ -3730,7 +3749,7 @@ fn emit_params_assign(
     let flag = flag_name(param);
     let ident = flag_ident(param);
     let field = exported(&param.name);
-    let kind = flag_kind(graph, &param.schema)?;
+    let kind = flag_kind(lookup, &param.schema)?;
     // An unsupplied flag sends nothing, whatever the source declares as a default: OpenAPI's
     // `default` documents the receiver's behavior rather than inserting the value into the data, so
     // the request matches the one the SDK's own method builds and the server applies its default.
@@ -5030,6 +5049,7 @@ fn emit_handle_err(
     out: &mut String,
     ops: &[&Operation],
     graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
     package: &str,
     imports: &mut ImportSet,
 ) -> Result<(), CoreError> {
@@ -5208,7 +5228,7 @@ if requestID != "" { limit-- }
         writeln!(out, "return 4").map_err(sink)?;
         writeln!(out, "}}").map_err(sink)?;
     }
-    if has_request_body(ops, graph)? {
+    if has_request_body(ops, graph, lookup)? {
         writeln!(out, "var input *inputError").map_err(sink)?;
         writeln!(out, "if errors.As(err, &input) {{").map_err(sink)?;
         writeln!(
@@ -5778,7 +5798,7 @@ enum FlagKind {
     },
 }
 
-fn flag_kind(graph: &ApiGraph, schema: &Type) -> Result<FlagKind, CoreError> {
+fn flag_kind(lookup: &SchemaLookup<'_>, schema: &Type) -> Result<FlagKind, CoreError> {
     match schema {
         Type::Primitive(Prim::Int { .. }) => Ok(FlagKind::Int),
         Type::Primitive(Prim::Float { bits: 32 }) => Ok(FlagKind::Float32),
@@ -5792,7 +5812,7 @@ fn flag_kind(graph: &ApiGraph, schema: &Type) -> Result<FlagKind, CoreError> {
             go_type: "string".to_string(),
         }),
         Type::Named(id) => {
-            let Some(schema) = graph.schemas.iter().find(|schema| &schema.id == id) else {
+            let Some(schema) = lookup.by_id(id) else {
                 return Err(CoreError::SdkGen {
                     message: format!("CLI flag references dangling named type '{id}'"),
                 });
@@ -5809,7 +5829,7 @@ fn flag_kind(graph: &ApiGraph, schema: &Type) -> Result<FlagKind, CoreError> {
                 Type::Primitive(Prim::Bytes) => Ok(FlagKind::Bytes),
                 Type::WellKnown(WellKnown::DateTime) => Ok(FlagKind::DateTime),
                 Type::Primitive(Prim::String) | Type::WellKnown(_) => Ok(FlagKind::String),
-                Type::Array(inner) => array_flag_kind(graph, inner),
+                Type::Array(inner) => array_flag_kind(lookup, inner),
                 Type::Named(_)
                 | Type::Object(_)
                 | Type::Map { .. }
@@ -5819,15 +5839,15 @@ fn flag_kind(graph: &ApiGraph, schema: &Type) -> Result<FlagKind, CoreError> {
                 }),
             }
         }
-        Type::Array(inner) => array_flag_kind(graph, inner),
+        Type::Array(inner) => array_flag_kind(lookup, inner),
         Type::Map { .. } | Type::Object(_) | Type::Union(_) | Type::Any {} => Ok(FlagKind::Json {
-            go_type: go_type(schema, false, graph)?,
+            go_type: go_type_lookup(schema, false, lookup)?,
         }),
     }
 }
 
-fn array_flag_kind(graph: &ApiGraph, inner: &Type) -> Result<FlagKind, CoreError> {
-    match flag_kind(graph, inner)? {
+fn array_flag_kind(lookup: &SchemaLookup<'_>, inner: &Type) -> Result<FlagKind, CoreError> {
+    match flag_kind(lookup, inner)? {
         FlagKind::Int => Ok(FlagKind::IntArray),
         FlagKind::Float32 | FlagKind::Float64 => Ok(FlagKind::FloatArray),
         FlagKind::Enum { members, go_type } => Ok(FlagKind::EnumArray { members, go_type }),

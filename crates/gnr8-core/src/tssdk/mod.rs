@@ -204,6 +204,7 @@ fn generate_model_files(
     // One walk for the whole bundle: the positions a schema is reached from are a property of the
     // graph, not of the file it lands in.
     let directions = schema_directions(graph);
+    let lookup = crate::sdk::emit_common::SchemaLookup::new(graph);
     // Each model file is a pure function of the frozen graph and its own schema, and on a large SDK
     // rendering them is the bulk of generation. `map_ordered` fills the result by index, so the
     // sequence — and the bytes — do not depend on how many cores rendered it.
@@ -218,8 +219,8 @@ fn generate_model_files(
             })?
             .clone();
         let models_module = ts_relative_module(&name, &model_index_name);
-        let contents = emit::emit_model_schema(
-            graph,
+        let contents = emit::emit_model_schema_with_lookup(
+            &lookup,
             schema,
             &models_module,
             directions_of(&directions, &schema.id),
@@ -248,6 +249,7 @@ fn generate_operation_files(
     model_module: &str,
 ) -> Result<Vec<SdkFile>, crate::CoreError> {
     let ops: Vec<&Operation> = graph.operations.iter().collect();
+    let lookup = crate::sdk::emit_common::SchemaLookup::new(graph);
     let mut files = Vec::new();
     match layout.operation_split() {
         OperationFileSplit::Compact => {}
@@ -256,7 +258,14 @@ fn generate_operation_files(
                 let name =
                     ts_operation_file_name(layout, op, &format!("api_{}.ts", file_stem(&op.id)))?;
                 files.push(SdkFile {
-                    contents: emit_operation_file(graph, base_path, &[op], model_module, &name)?,
+                    contents: emit_operation_file(
+                        graph,
+                        &lookup,
+                        base_path,
+                        &[op],
+                        model_module,
+                        &name,
+                    )?,
                     name,
                 });
             }
@@ -271,6 +280,7 @@ fn generate_operation_files(
                 files.push(SdkFile {
                     contents: emit_operation_file(
                         graph,
+                        &lookup,
                         base_path,
                         &group_ops,
                         model_module,
@@ -303,14 +313,16 @@ fn operation_groups<'op>(ops: &[&'op Operation]) -> BTreeMap<String, Vec<&'op Op
 
 fn emit_operation_file(
     graph: &ApiGraph,
+    lookup: &crate::sdk::emit_common::SchemaLookup<'_>,
     base_path: &str,
     ops: &[&Operation],
     model_module: &str,
     file_name: &str,
 ) -> Result<String, crate::CoreError> {
     let root = ts_relative_root(file_name);
-    emit::emit_operation_module(
+    emit::emit_operation_module_with_lookup(
         graph,
+        lookup,
         base_path,
         ops,
         &format!("{root}client"),
@@ -447,6 +459,7 @@ fn operation_file_methods(
     layout: &SdkFileLayout,
     graph: &ApiGraph,
 ) -> Result<Vec<(String, Vec<String>)>, crate::CoreError> {
+    let lookup = crate::sdk::emit_common::SchemaLookup::new(graph);
     let ops: Vec<&Operation> = graph.operations.iter().collect();
     let mut files = Vec::new();
     match layout.operation_split() {
@@ -454,7 +467,7 @@ fn operation_file_methods(
         OperationFileSplit::PerEndpoint => {
             for op in ops {
                 let mut methods = vec![emit::operation_method_name(op)];
-                methods.extend(emit::pagination_method_names(graph, op));
+                methods.extend(emit::pagination_method_names(&lookup, op));
                 files.push((
                     ts_operation_file_name(layout, op, &format!("api_{}.ts", file_stem(&op.id)))?,
                     methods,
@@ -466,7 +479,7 @@ fn operation_file_methods(
                 let mut methods = Vec::new();
                 for op in ops {
                     methods.push(emit::operation_method_name(op));
-                    methods.extend(emit::pagination_method_names(graph, op));
+                    methods.extend(emit::pagination_method_names(&lookup, op));
                 }
                 files.push((
                     ts_operation_group_file_name(

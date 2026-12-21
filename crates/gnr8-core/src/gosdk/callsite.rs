@@ -8,13 +8,15 @@
 //! from the emitter's own functions (`operation_method_name`, `exported`, `go_type_in`, …), so a call
 //! cannot spell a symbol differently from the SDK it calls.
 
+use std::collections::BTreeMap;
+
 use serde_json::Value;
 
-use crate::graph::direction::{directions_of, schema_directions};
+#[cfg(test)]
+use crate::graph::direction::schema_directions;
+use crate::graph::direction::{directions_of, SchemaDirections};
 use crate::graph::{ApiGraph, Operation, Param, Prim, Type, WellKnown};
-use crate::sdk::emit_common::{
-    quoted_string_literal, request_body_models_of, CallInputs, CallSite, Qualify,
-};
+use crate::sdk::emit_common::{quoted_string_literal, CallInputs, CallSite, Qualify, SchemaLookup};
 use crate::verify::{
     SampleAuth, SampleBody, SampleCredential, SampleParam, CONTRACT_TEST_BASIC_PASSWORD,
     CONTRACT_TEST_BASIC_USER, CONTRACT_TEST_BEARER, CONTRACT_TEST_CREDENTIAL,
@@ -22,8 +24,8 @@ use crate::verify::{
 use crate::CoreError;
 
 use super::emit::{
-    go_field_emissions, go_pointer_depth, go_request_body_variant_names, go_struct_field_type,
-    go_type_in, operation_method_name, ordered_path_params,
+    go_field_emissions, go_pointer_depth, go_request_body_variant_names,
+    go_struct_field_type_lookup, go_type_in_lookup, operation_method_name, ordered_path_params,
 };
 
 /// The exported Go identifier the SDK emits for a name, for code that names one beside a call.
@@ -44,13 +46,27 @@ pub(crate) fn iterate_method(op: &Operation) -> String {
 /// Returns [`CoreError::SdkGen`] when a sampled value has no Go literal of its type, or the inputs
 /// lack a value for a path parameter — the planner refuses both, so either means the planner and
 /// this renderer disagree.
+#[cfg(test)]
 pub(crate) fn render_call(
     graph: &ApiGraph,
     op: &Operation,
     inputs: &CallInputs<'_>,
     qualify: &Qualify<'_>,
 ) -> Result<CallSite, CoreError> {
-    let mut speller = Speller::new(graph, qualify);
+    let lookup = SchemaLookup::new(graph);
+    let directions = schema_directions(graph);
+    render_call_with_lookup(graph, &lookup, &directions, op, inputs, qualify)
+}
+
+pub(crate) fn render_call_with_lookup(
+    graph: &ApiGraph,
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
+    op: &Operation,
+    inputs: &CallInputs<'_>,
+    qualify: &Qualify<'_>,
+) -> Result<CallSite, CoreError> {
+    let mut speller = Speller::new(graph, lookup, directions, qualify);
     let args = speller.call_arguments(op, inputs)?;
     let method = operation_method_name(op);
     let arguments = args.join(", ");
@@ -92,23 +108,20 @@ pub(crate) fn render_call(
 /// # Errors
 ///
 /// Returns the emitter's own error for a pagination policy it rejects.
-pub(crate) fn iterate_item_type(
-    graph: &ApiGraph,
+pub(crate) fn iterate_item_type_with_lookup(
+    lookup: &SchemaLookup<'_>,
+    directions: &BTreeMap<&str, SchemaDirections>,
     op: &Operation,
     qualifier: &str,
 ) -> Result<Option<String>, CoreError> {
-    let Some(policy) = graph
-        .pagination
-        .iter()
-        .find(|policy| policy.operation_id == op.id)
-    else {
+    let Some(policy) = lookup.pagination_policy(&op.id) else {
         return Ok(None);
     };
-    let info = super::emit::go_pagination_info(graph, op, policy)?;
-    Ok(Some(go_type_in(
+    let info = super::emit::go_pagination_info_with_lookup(lookup, directions, op, policy)?;
+    Ok(Some(go_type_in_lookup(
         &info.item_schema,
         false,
-        graph,
+        lookup,
         qualifier,
     )?))
 }
@@ -157,22 +170,31 @@ pub(crate) fn credential_options(
 }
 
 /// The state one rendering carries: who it renders for, and whether it reached a date-time.
-struct Speller<'a> {
+struct Speller<'a, 'b> {
     graph: &'a ApiGraph,
+    lookup: &'b SchemaLookup<'a>,
+    directions: &'b BTreeMap<&'a str, SchemaDirections>,
     /// `""` in-package, `"<package>."` from a consumer's code.
     qualifier: String,
     consumer: bool,
     needs_time: bool,
 }
 
-impl<'a> Speller<'a> {
-    fn new(graph: &'a ApiGraph, qualify: &Qualify<'_>) -> Self {
+impl<'a, 'b> Speller<'a, 'b> {
+    fn new(
+        graph: &'a ApiGraph,
+        lookup: &'b SchemaLookup<'a>,
+        directions: &'b BTreeMap<&'a str, SchemaDirections>,
+        qualify: &Qualify<'_>,
+    ) -> Self {
         let (qualifier, consumer) = match qualify {
             Qualify::InPackage => (String::new(), false),
             Qualify::Consumer { identity } => (format!("{}.", identity.qualifier), true),
         };
         Self {
             graph,
+            lookup,
+            directions,
             qualifier,
             consumer,
             needs_time: false,
@@ -222,7 +244,11 @@ impl<'a> Speller<'a> {
             // The method declares the body parameter whenever the operation declares a body, even
             // an optional one the sampler leaves out (a multipart upload, or a refused value): the
             // call passes `nil`, which is what a caller who sends no body writes.
-            None if !request_body_models_of(op, self.graph)?.is_empty() => {
+            None if !self
+                .lookup
+                .request_body_models_of(op, self.graph)?
+                .is_empty() =>
+            {
                 args.push("nil".to_string());
             }
             None => {}
@@ -248,7 +274,8 @@ impl<'a> Speller<'a> {
             let value = if param.required {
                 literal
             } else {
-                let value_type = go_type_in(&sample.schema, false, self.graph, &self.qualifier)?;
+                let value_type =
+                    go_type_in_lookup(&sample.schema, false, self.lookup, &self.qualifier)?;
                 self.pointer_wrap(literal, 1, &value_type)
             };
             fields.push(format!("{}: {value}", exported(&param.name)));
@@ -262,7 +289,7 @@ impl<'a> Speller<'a> {
     }
 
     fn body_literal(&mut self, op: &Operation, body: &SampleBody) -> Result<String, CoreError> {
-        let models = request_body_models_of(op, self.graph)?;
+        let models = self.lookup.request_body_models_of(op, self.graph)?;
         let literal = self.go_literal(&Type::Named(body.schema_id.clone()), &body.value)?;
         if body.representations > 1 {
             let names = go_request_body_variant_names(&operation_method_name(op), &models);
@@ -286,7 +313,7 @@ impl<'a> Speller<'a> {
             // Go takes the address of a composite literal only: `&sdk.Kind("a")` and
             // `&time.Date(…)` do not compile, so any other optional body goes through the SDK's own
             // `Ptr` helper.
-            let value_type = go_type_in(&body_type, false, self.graph, &self.qualifier)?;
+            let value_type = go_type_in_lookup(&body_type, false, self.lookup, &self.qualifier)?;
             Ok(self.pointer_wrap(literal, 1, &value_type))
         }
     }
@@ -304,14 +331,9 @@ impl<'a> Speller<'a> {
                             message: format!("sampled call reaches cyclic $ref '{id}'"),
                         });
                     }
-                    let schema = self
-                        .graph
-                        .schemas
-                        .iter()
-                        .find(|schema| &schema.id == id)
-                        .ok_or_else(|| CoreError::SdkGen {
-                            message: format!("sampled call references dangling $ref '{id}'"),
-                        })?;
+                    let schema = self.lookup.by_id(id).ok_or_else(|| CoreError::SdkGen {
+                        message: format!("sampled call references dangling $ref '{id}'"),
+                    })?;
                     match &schema.body {
                         Type::Object(_) => return Ok(true),
                         body => current = body,
@@ -347,7 +369,7 @@ impl<'a> Speller<'a> {
 
     /// Render one sampled value as a Go literal of its neutral type.
     fn go_literal(&mut self, ty: &Type, value: &Value) -> Result<String, CoreError> {
-        let graph = self.graph;
+        let lookup = self.lookup;
         match ty {
             Type::Primitive(prim) => go_primitive_literal(prim, value),
             Type::WellKnown(WellKnown::DateTime) => {
@@ -364,7 +386,7 @@ impl<'a> Speller<'a> {
                 Ok(quoted_string_literal(text))
             }
             Type::Array(items) => {
-                let element_type = go_type_in(items, false, graph, &self.qualifier)?;
+                let element_type = go_type_in_lookup(items, false, lookup, &self.qualifier)?;
                 let elements = value
                     .as_array()
                     .ok_or_else(|| unrenderable(ty))?
@@ -377,7 +399,7 @@ impl<'a> Speller<'a> {
                 key: _,
                 value: item,
             } => {
-                let map_type = go_type_in(ty, false, graph, &self.qualifier)?;
+                let map_type = go_type_in_lookup(ty, false, lookup, &self.qualifier)?;
                 let entries = value
                     .as_object()
                     .ok_or_else(|| unrenderable(ty))?
@@ -394,13 +416,9 @@ impl<'a> Speller<'a> {
             }
             Type::Any {} => Ok("map[string]any{}".to_string()),
             Type::Named(id) => {
-                let schema = graph
-                    .schemas
-                    .iter()
-                    .find(|schema| &schema.id == id)
-                    .ok_or_else(|| CoreError::SdkGen {
-                        message: format!("sampled call references dangling $ref '{id}'"),
-                    })?;
+                let schema = lookup.by_id(id).ok_or_else(|| CoreError::SdkGen {
+                    message: format!("sampled call references dangling $ref '{id}'"),
+                })?;
                 match &schema.body {
                     // An enum newtype is a defined type, so the literal needs the conversion; every
                     // other named body is emitted as a Go type alias and takes the underlying
@@ -416,21 +434,25 @@ impl<'a> Speller<'a> {
                     }
                     Type::Object(fields) => {
                         let object = value.as_object().ok_or_else(|| unrenderable(ty))?;
-                        let directions = directions_of(&schema_directions(graph), &schema.id);
+                        let directions = directions_of(self.directions, &schema.id);
                         let mut rendered = Vec::new();
                         for emission in go_field_emissions(fields)? {
                             let Some(entry) = object.get(&emission.field.json_name) else {
                                 continue;
                             };
-                            let depth = go_pointer_depth(&go_struct_field_type(
+                            let depth = go_pointer_depth(&go_struct_field_type_lookup(
                                 emission.field,
-                                graph,
+                                lookup,
                                 false,
                                 directions,
                             )?);
                             let literal = self.go_literal(&emission.field.schema, entry)?;
-                            let value_type =
-                                go_type_in(&emission.field.schema, false, graph, &self.qualifier)?;
+                            let value_type = go_type_in_lookup(
+                                &emission.field.schema,
+                                false,
+                                lookup,
+                                &self.qualifier,
+                            )?;
                             rendered.push(format!(
                                 "{}: {}",
                                 emission.go_name,
