@@ -1653,6 +1653,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		loadedVendorDirPresent         *bool
 		loadedRelPatternDirsDigest     string
 		loadedImportCandidateDirs      []string
+		loadedBuildContext             string
 		extDigestBefore                string
 		integrity                      *extDepsLoadIntegrity
 	)
@@ -1743,7 +1744,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 			loadedModules = loadedModulesOf(closureResults...)
 		}
 		parsedHashes, parsedRawHashes, parsedHashesOK := mergeParsedFileHashes(routeRes, schemaRes)
-		effectiveBuildCtx, buildCtxErr := load.QueryBuildContext(targetDir, effectiveEnv)
+		effectiveBuildCtx, buildCtxText, buildCtxErr := load.QueryBuildContextText(targetDir, effectiveEnv)
 		buildCtxOK := buildCtxErr == nil
 		if buildCtxOK && scopes.goroot != "" {
 			effectiveBuildCtx.GOROOT = scopes.goroot
@@ -1811,6 +1812,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 			loadedVendorDirPresent = &vendorPresent
 			loadedRelPatternDirsDigest = preGraph.relPatternDirsDigest
 			loadedImportCandidateDirs = importCandidateDirs
+			loadedBuildContext = buildCtxText
 		}
 	}
 
@@ -1840,6 +1842,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		LoadedVendorDirPresent:         loadedVendorDirPresent,
 		LoadedRelPatternDirsDigest:     loadedRelPatternDirsDigest,
 		LoadedImportCandidateDirs:      loadedImportCandidateDirs,
+		LoadedBuildContext:             loadedBuildContext,
 		Routes:                         routeFacts,
 		Schemas:                        schemas,
 		Diagnostics:                    diags.Items(),

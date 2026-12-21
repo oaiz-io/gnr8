@@ -130,6 +130,14 @@ func LoadWithEnv(targetDir string, env []string, recordHashes bool, patterns ...
 // `go/build.ImportDir` verification matches cross-compilation (`GOARCH=arm`, `GOAMD64=v3`,
 // `GOEXPERIMENT=...`) and `GOFLAGS` (`-tags`, `-race`, `-compiler`, ...) identically to `cmd/go`.
 func QueryBuildContext(targetDir string, env []string) (build.Context, error) {
+	ctx, _, err := QueryBuildContextText(targetDir, env)
+	return ctx, err
+}
+
+// QueryBuildContextText behaves like QueryBuildContext and also returns the exact `go list` output
+// it parsed, which the host keys Go source caching on with the same template, so a publication
+// can require that extraction ran under the very build context its cache key names.
+func QueryBuildContextText(targetDir string, env []string) (build.Context, string, error) {
 	const format = "{{printf \"GOOS %q\\n\" context.GOOS}}" +
 		"{{printf \"GOARCH %q\\n\" context.GOARCH}}" +
 		"{{printf \"CGO %t\\n\" context.CgoEnabled}}" +
@@ -145,7 +153,7 @@ func QueryBuildContext(targetDir string, env []string) (build.Context, error) {
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		return build.Context{}, err
+		return build.Context{}, "", err
 	}
 	ctx := build.Default
 	ctx.BuildTags = nil
@@ -160,67 +168,67 @@ func QueryBuildContext(targetDir string, env []string) (build.Context, error) {
 		}
 		key, val, ok := strings.Cut(line, " ")
 		if !ok {
-			return build.Context{}, errors.New("malformed go list context line")
+			return build.Context{}, "", errors.New("malformed go list context line")
 		}
 		switch key {
 		case "GOOS":
 			s, uerr := strconv.Unquote(val)
 			if uerr != nil || s == "" {
-				return build.Context{}, errors.New("invalid GOOS in go list context")
+				return build.Context{}, "", errors.New("invalid GOOS in go list context")
 			}
 			ctx.GOOS = s
 			sawGOOS = true
 		case "GOARCH":
 			s, uerr := strconv.Unquote(val)
 			if uerr != nil || s == "" {
-				return build.Context{}, errors.New("invalid GOARCH in go list context")
+				return build.Context{}, "", errors.New("invalid GOARCH in go list context")
 			}
 			ctx.GOARCH = s
 			sawGOARCH = true
 		case "CGO":
 			b, perr := strconv.ParseBool(val)
 			if perr != nil {
-				return build.Context{}, perr
+				return build.Context{}, "", perr
 			}
 			ctx.CgoEnabled = b
 			sawCGO = true
 		case "COMPILER":
 			s, uerr := strconv.Unquote(val)
 			if uerr != nil || s == "" {
-				return build.Context{}, errors.New("invalid COMPILER in go list context")
+				return build.Context{}, "", errors.New("invalid COMPILER in go list context")
 			}
 			ctx.Compiler = s
 			sawCompiler = true
 		case "SUFFIX":
 			s, uerr := strconv.Unquote(val)
 			if uerr != nil {
-				return build.Context{}, uerr
+				return build.Context{}, "", uerr
 			}
 			ctx.InstallSuffix = s
 		case "BTAG":
 			s, uerr := strconv.Unquote(val)
 			if uerr != nil {
-				return build.Context{}, uerr
+				return build.Context{}, "", uerr
 			}
 			ctx.BuildTags = append(ctx.BuildTags, s)
 		case "TTAG":
 			s, uerr := strconv.Unquote(val)
 			if uerr != nil {
-				return build.Context{}, uerr
+				return build.Context{}, "", uerr
 			}
 			ctx.ToolTags = append(ctx.ToolTags, s)
 		case "RTAG":
 			s, uerr := strconv.Unquote(val)
 			if uerr != nil {
-				return build.Context{}, uerr
+				return build.Context{}, "", uerr
 			}
 			ctx.ReleaseTags = append(ctx.ReleaseTags, s)
 		}
 	}
 	if !sawGOOS || !sawGOARCH || !sawCGO || !sawCompiler {
-		return build.Context{}, errors.New("incomplete go list build context")
+		return build.Context{}, "", errors.New("incomplete go list build context")
 	}
-	return ctx, nil
+	return ctx, string(out), nil
 }
 
 type goListModuleJSON struct {

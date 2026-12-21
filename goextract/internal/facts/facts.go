@@ -57,6 +57,7 @@ type GoFacts struct {
 	LoadedVendorDirPresent         *bool              `json:"loaded_vendor_dir_present,omitempty"`
 	LoadedRelPatternDirsDigest     string             `json:"loaded_rel_pattern_dirs_digest,omitempty"`
 	LoadedImportCandidateDirs      []string           `json:"loaded_import_candidate_dirs,omitempty"`
+	LoadedBuildContext             string             `json:"loaded_build_context,omitempty"`
 	Routes                         []RouteFact        `json:"routes"`
 	Schemas                        []SchemaFact       `json:"schemas"`
 	Diagnostics                    []DiagnosticFact   `json:"diagnostics"`

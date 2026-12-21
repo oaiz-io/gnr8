@@ -507,6 +507,14 @@ fn commit_go_gin_cache(
     if loaded.loaded_has_embed || loaded.loaded_external_deps_digest.is_empty() {
         return;
     }
+    // The key names the build context probed before extraction. A context that changed only while
+    // `goextract` ran (a FIPS snapshot or `GOAMD64` swapped and restored) selects other files, so
+    // publish only a graph extracted under exactly the keyed context.
+    if loaded.loaded_build_context.is_empty()
+        || loaded.loaded_build_context != extractor.build_context()
+    {
+        return;
+    }
     let Some((resolved_closure, used_replacements)) = verify_go_gin_cache_bracket(
         resolved,
         cx,
@@ -26112,6 +26120,95 @@ func (s Server) create(c *gin.Context) {
         assert!(
             local && resolvable,
             "a block-form module declaration must cache"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R40 finding: a build context that changes only while `goextract` runs (here `GOAMD64`,
+    /// as with a FIPS snapshot swapped and restored) extracts a different file set than the key
+    /// names, so the graph must not be published.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn r41_build_context_changed_only_during_extraction_declines_caching() {
+        let root = r37_root("ctx-during");
+        let app = root.join("app");
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("go.mod");
+        std::fs::write(app.join("a.go"), "package app\n\ntype A struct{ N int }\n").expect("a.go");
+        std::fs::write(
+            app.join("b.go"),
+            "//go:build amd64.v3\n\npackage app\n\ntype B struct{ N int }\n",
+        )
+        .expect("b.go");
+        let helper_store = crate::store::Store::at(root.join("helper-store"));
+        let _ =
+            crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&helper_store))
+                .expect("prewarm goextract");
+        let env = |goamd64: &str| {
+            vec![
+                ("GOWORK".to_string(), std::ffi::OsString::from("off")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOARCH".to_string(), std::ffi::OsString::from("amd64")),
+                ("GOAMD64".to_string(), std::ffi::OsString::from(goamd64)),
+                (
+                    "GOMODCACHE".to_string(),
+                    root.join("gomodcache").into_os_string(),
+                ),
+                ("GOPROXY".to_string(), std::ffi::OsString::from("off")),
+                ("GOSUMDB".to_string(), std::ffi::OsString::from("off")),
+            ]
+        };
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let _env = crate::analyze::helper::test_override_go_env(env("v1"));
+        let extractor =
+            crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&helper_store))
+                .expect("extractor");
+        assert!(!extractor.has_uncacheable_cgo_env());
+        let cx = Cx::new(app.clone());
+        let pats = vec![".".to_string()];
+
+        // Control: an unchanged context caches.
+        let store = r37_store(&root, "control");
+        let (loaded, local, resolvable, ..) =
+            r37_commit_across(&app, &cx, &store, &extractor, &pats, || {}, || {});
+        assert!(
+            !r37_has_load_error(&loaded.graph),
+            "{:?}",
+            loaded.graph.diagnostics
+        );
+        assert_eq!(loaded.loaded_build_context, extractor.build_context());
+        assert!(local && resolvable, "control must cache");
+
+        // `GOAMD64=v3` only while extracting adds `B`; restored before publication.
+        let during = std::cell::RefCell::new(None);
+        let store = r37_store(&root, "during");
+        let (loaded, local, resolvable, ..) = r37_commit_across(
+            &app,
+            &cx,
+            &store,
+            &extractor,
+            &pats,
+            || *during.borrow_mut() = Some(crate::analyze::helper::test_override_go_env(env("v3"))),
+            || drop(during.borrow_mut().take()),
+        );
+        assert!(
+            !r37_has_load_error(&loaded.graph),
+            "{:?}",
+            loaded.graph.diagnostics
+        );
+        assert!(
+            loaded.loaded_build_context.contains(r#"TTAG "amd64.v3""#),
+            "the extraction ran under GOAMD64=v3: {}",
+            loaded.loaded_build_context
+        );
+        assert!(!extractor.build_context().contains(r#"TTAG "amd64.v3""#));
+        assert_ne!(loaded.loaded_build_context, extractor.build_context());
+        assert!(
+            !local,
+            "a context changed only during extraction must not populate the local cache"
+        );
+        assert!(
+            !resolvable,
+            "a context changed only during extraction must not populate Store"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

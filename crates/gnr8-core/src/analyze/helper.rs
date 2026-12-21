@@ -163,6 +163,12 @@ impl ExtractorIdentity {
         self.toolchain.has_uncacheable_cgo_env
     }
 
+    /// The `go list` build-context reading the cache key names; a publication requires `goextract`
+    /// to report the very same reading for the context it extracted under.
+    pub(crate) fn build_context(&self) -> &str {
+        &self.toolchain.build_context
+    }
+
     /// Content digest (BLAKE3 hex) of the verified native `go` executable (`GOROOT/bin/go`) that
     /// answered the toolchain probe, hashed into Go source-analysis cache keys and revalidated
     /// across extraction.
@@ -252,6 +258,7 @@ impl ExtractorIdentity {
                 goenv: std::ffi::OsString::new(),
                 goenv_snapshot: GoEnvSnapshot::Off,
                 go_binary_digest: String::new(),
+                build_context: String::new(),
             },
             binary: PathBuf::new(),
             binary_len: 0,
@@ -318,6 +325,8 @@ pub(crate) struct GoExtractOutput {
     pub(crate) loaded_rel_pattern_dirs_digest: String,
     /// Competing local import candidate directories `goextract` proved free of `.go` files.
     pub(crate) loaded_import_candidate_dirs: Vec<String>,
+    /// The `go list` build-context reading `goextract` verified its local files under.
+    pub(crate) loaded_build_context: String,
     pub(crate) env_bracket_valid: bool,
 }
 
@@ -365,6 +374,8 @@ struct GoExtractWire {
     loaded_rel_pattern_dirs_digest: String,
     #[serde(default)]
     loaded_import_candidate_dirs: Vec<String>,
+    #[serde(default)]
+    loaded_build_context: String,
     routes: Vec<facts::RouteFact>,
     schemas: Vec<facts::SchemaFact>,
     diagnostics: Vec<facts::DiagnosticFact>,
@@ -397,6 +408,7 @@ impl From<GoExtractWire> for GoExtractOutput {
             loaded_vendor_dir_present: wire.loaded_vendor_dir_present,
             loaded_rel_pattern_dirs_digest: wire.loaded_rel_pattern_dirs_digest,
             loaded_import_candidate_dirs: wire.loaded_import_candidate_dirs,
+            loaded_build_context: wire.loaded_build_context,
             env_bracket_valid: false,
         }
     }
@@ -2935,6 +2947,9 @@ struct GoToolchain {
     goenv_snapshot: GoEnvSnapshot,
     /// BLAKE3 hex content digest of the verified native `go` executable (`GOROOT/bin/go`).
     go_binary_digest: String,
+    /// The exact `go list` build-context reading (see [`probe_build_context`]) that `identity`
+    /// keys on, compared verbatim with the context `goextract` reports it extracted under.
+    build_context: String,
 }
 
 /// All Go architecture feature build-tag settings (`go help buildconstraint`).
@@ -4154,6 +4169,7 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
         goenv,
         goenv_snapshot: GoEnvSnapshot::Off,
         go_binary_digest: String::new(),
+        build_context: String::new(),
     })
 }
 
@@ -4671,6 +4687,7 @@ fn go_toolchain_with_pin(
     match probe_build_context(go_bin, target_dir, active_pin) {
         Some(context) => {
             tc.identity = format!("{}\nGO_BUILD_CONTEXT={context:?}", tc.identity);
+            tc.build_context = context;
         }
         None => tc.has_uncacheable_cgo_env = true,
     }
@@ -9577,8 +9594,17 @@ mod tests {
             std::fs::write(&goenv, "GOAMD64=v3\n").expect("goenv file");
             let _iso = super::super::test_isolate_ambient_cgo_env();
             let goenv_str = goenv.to_str().expect("utf8 goenv").to_string();
-            let from_file = probe(&dir, &[("GOENV", goenv_str.as_str())]);
-            let from_env = probe(&dir, &[("GOAMD64", "v3")]);
+            // An empty process `GOAMD64` reads as unset, so an ambient value cannot leak into the
+            // file-only probe.
+            let from_file = probe(
+                &dir,
+                &[
+                    ("GOARCH", "amd64"),
+                    ("GOAMD64", ""),
+                    ("GOENV", goenv_str.as_str()),
+                ],
+            );
+            let from_env = probe(&dir, &[("GOARCH", "amd64"), ("GOAMD64", "v3")]);
             // `go env` reads `GOAMD64=v3` both ways; only the process environment reaches the tool
             // tags, so a schema behind `//go:build amd64.v3` is seen by one and not the other.
             assert!(
