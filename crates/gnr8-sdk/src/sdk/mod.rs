@@ -341,27 +341,27 @@ impl Artifacts {
                     "rewrite requires an existing artifact".to_string(),
                 )
             })?;
-        let previous = self
-            .files
-            .get(index)
-            .map(|artifact| artifact.text.clone())
-            .ok_or_else(|| {
-                self.ownership_error(
+        let text = {
+            let Some(existing) = self.files.get(index) else {
+                return Err(self.ownership_error(
                     "artifact.rewrite_missing",
-                    path.clone(),
+                    path,
                     "rewrite requires an existing artifact".to_string(),
-                )
-            })?;
-        let text = rewrite(&previous);
-        // `rewrite` takes an opaque `FnOnce(&str) -> String` and so cannot tell a deliberate no-op
-        // from a pattern that stopped matching because the emitter's output moved. Both return the
-        // text unchanged and both report success, and the result is still a valid file — so a
-        // customization that quietly stopped applying leaves no error and no suspicious diff.
-        // `overlay` fails loudly on a path it cannot find; this is the same fact for `rewrite`.
-        if text == previous {
+                ));
+            };
+            let text = rewrite(&existing.text);
+            // `rewrite` takes an opaque `FnOnce(&str) -> String` and so cannot tell a deliberate no-op
+            // from a pattern that stopped matching because the emitter's output moved. Both return the
+            // text unchanged and both report success, and the result is still a valid file — so a
+            // customization that quietly stopped applying leaves no error and no suspicious diff.
+            // `overlay` fails loudly on a path it cannot find; this is the same fact for `rewrite`.
+            let unchanged = text == existing.text;
+            (text, unchanged)
+        };
+        if text.1 {
             self.diagnostics.push(self.rewrite_no_op(&path));
         }
-        self.replace_at(index, text, ArtifactOwnership::Rewritten);
+        self.replace_at(index, text.0, ArtifactOwnership::Rewritten);
         Ok(())
     }
 
@@ -433,6 +433,16 @@ impl Artifacts {
         self.current_producer = producer.into();
     }
 
+    /// Look up one artifact by its exact project-relative path in `O(log n)` time.
+    #[must_use]
+    pub fn get(&self, path: &str) -> Option<&Artifact> {
+        let index = self
+            .files
+            .binary_search_by(|artifact| artifact.path.as_str().cmp(path))
+            .ok()?;
+        self.files.get(index)
+    }
+
     /// The generated files, sorted by path.
     #[must_use]
     pub fn files(&self) -> &[Artifact] {
@@ -448,7 +458,9 @@ impl Artifacts {
     /// Build an artifact set from an already-sorted or unsorted file list, normalizing path order.
     #[must_use]
     pub fn from_files(mut files: Vec<Artifact>) -> Self {
-        files.sort_by(|a, b| a.path.cmp(&b.path));
+        if !files.windows(2).all(|pair| pair[0].path <= pair[1].path) {
+            files.sort_by(|a, b| a.path.cmp(&b.path));
+        }
         Self {
             files,
             current_producer: "restored".to_string(),
@@ -868,6 +880,9 @@ mod tests {
         );
         let err = artifacts.create("a.txt", "again").unwrap_err();
         assert!(err.to_string().contains("artifact.path_collision"), "{err}");
+        assert_eq!(artifacts.get("a.txt").map(|a| a.text.as_str()), Some("a"));
+        assert_eq!(artifacts.get("b.txt").map(|a| a.text.as_str()), Some("b"));
+        assert!(artifacts.get("missing.txt").is_none());
     }
 
     #[test]

@@ -153,7 +153,7 @@ See [SDK generation](../sdk/generation.md).
 | `gnr8::worker::run` | required `.gnr8` worker entry point |
 | `gnr8::sdk::Custom` | wraps your own stage so a pipeline can hold it |
 | `gnr8::protocol::PROTOCOL_VERSION` | current host/worker frame protocol number |
-| `gnr8::protocol::{read_frame, write_frame, HostMessage, WorkerMessage}` | the frame wire format |
+| `gnr8::protocol::{read_frame, write_frame, write_frame_with_bodies, HostMessage, WorkerMessage}` | the frame wire format |
 | `gnr8::sdk::StagePlan` | the ordered plan a worker reports to the host |
 | `gnr8::graph::ApiGraph` | neutral extracted/transformed API graph |
 

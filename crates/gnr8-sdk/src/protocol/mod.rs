@@ -41,9 +41,8 @@
 //!   processes the user compiled — it is deliberately not, and is never described as, an
 //!   authentication or sandboxing boundary.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
-
-use std::collections::BTreeMap;
 
 use crate::graph::{ApiGraph, Diagnostic, Operation, Schema};
 use crate::sdk::{Artifact, StagePlan};
@@ -108,7 +107,22 @@ pub struct Patched<T> {
     pub fresh: Vec<T>,
 }
 
+enum HeldSlotPositions {
+    One(usize),
+    Many(Vec<usize>),
+}
+
 impl<T: Clone + PartialEq> Patched<T> {
+    /// Describe an unchanged vector of `len` elements where every position matches the peer's
+    /// element at the same index (`slots = [Some(0), Some(1), ..., Some(len - 1)]`, `fresh = []`).
+    #[must_use]
+    pub fn unchanged(len: usize) -> Self {
+        Self {
+            slots: (0..len).map(Some).collect(),
+            fresh: Vec::new(),
+        }
+    }
+
     /// Describe `next` against the `held` vector the peer holds, matching elements by `identity`.
     ///
     /// An element is reused only when a peer element of the same identity is EQUAL to it, so a
@@ -125,22 +139,52 @@ impl<T: Clone + PartialEq> Patched<T> {
     where
         F: for<'element> Fn(&'element T) -> &'element str,
     {
-        let mut positions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (position, element) in held.iter().enumerate() {
-            positions
-                .entry(identity(element))
-                .or_default()
-                .push(position);
+        if held.is_empty() {
+            return Self {
+                slots: vec![None; next.len()],
+                fresh: next.to_vec(),
+            };
         }
+        let mut positions: Option<HashMap<&str, HeldSlotPositions>> = None;
         let mut slots = Vec::with_capacity(next.len());
         let mut fresh = Vec::new();
-        for element in next {
-            let reused = positions.get(identity(element)).and_then(|candidates| {
-                candidates
-                    .iter()
-                    .copied()
-                    .find(|position| held.get(*position).is_some_and(|peer| peer == element))
+        for (index, element) in next.iter().enumerate() {
+            // Most elements stay at the same index across a stage boundary; checking that slot
+            // first avoids building or probing the lookup map on unchanged spans while preserving
+            // the identity-matching contract.
+            if held
+                .get(index)
+                .is_some_and(|peer| identity(peer) == identity(element) && peer == element)
+            {
+                slots.push(Some(index));
+                continue;
+            }
+            let index_map = positions.get_or_insert_with(|| {
+                let mut map: HashMap<&str, HeldSlotPositions> = HashMap::with_capacity(held.len());
+                for (position, held_element) in held.iter().enumerate() {
+                    map.entry(identity(held_element))
+                        .and_modify(|existing| match existing {
+                            HeldSlotPositions::One(first) => {
+                                *existing = HeldSlotPositions::Many(vec![*first, position]);
+                            }
+                            HeldSlotPositions::Many(list) => list.push(position),
+                        })
+                        .or_insert(HeldSlotPositions::One(position));
+                }
+                map
             });
+            let reused = index_map
+                .get(identity(element))
+                .and_then(|entry| match entry {
+                    HeldSlotPositions::One(position) => held
+                        .get(*position)
+                        .is_some_and(|peer| peer == element)
+                        .then_some(*position),
+                    HeldSlotPositions::Many(candidates) => candidates
+                        .iter()
+                        .copied()
+                        .find(|position| held.get(*position).is_some_and(|peer| peer == element)),
+                });
             if reused.is_none() {
                 fresh.push(element.clone());
             }
@@ -609,9 +653,10 @@ fn refuse_unexpected_bodies(bodies: &[String]) -> Result<(), Error> {
 
 /// One frame's contents: the message, and the generated text it carries beside the JSON.
 ///
-/// Every send goes through [`HostMessage::into_frame`] / [`WorkerMessage::into_frame`] and every
-/// receive through [`Frame::into_message`], so lifting the text out and putting it back is one
-/// operation per direction rather than something each call site remembers to do.
+/// Sends go through [`HostMessage::into_frame`] / [`WorkerMessage::into_frame`] (or
+/// [`write_frame_with_bodies`] when the caller already holds the artifact bodies and wants to
+/// stream them without cloning), and every receive goes through [`Frame::into_message`], so
+/// lifting the text out and putting it back stays uniform across both directions.
 #[derive(Debug)]
 pub struct Frame<M> {
     /// The message, with the text of every artifact it carries left empty.
@@ -640,29 +685,99 @@ pub fn write_frame<W: Write, M: serde::Serialize>(
     writer: &mut W,
     frame: &Frame<M>,
 ) -> Result<(), Error> {
-    let header = serde_json::to_vec(&frame.message)
-        .map_err(|err| Error::protocol(format!("failed to serialize a frame payload: {err}")))?;
-    let bodies: usize = frame.bodies.iter().map(|body| body.len() + 4).sum();
-    let mut payload = Vec::with_capacity(4 + header.len() + bodies);
-    payload.extend_from_slice(&section_len(header.len())?.to_be_bytes());
-    payload.extend_from_slice(&header);
-    for body in &frame.bodies {
-        payload.extend_from_slice(&section_len(body.len())?.to_be_bytes());
-        payload.extend_from_slice(body.as_bytes());
+    let body_slices: Vec<&str> = frame.bodies.iter().map(String::as_str).collect();
+    write_frame_with_bodies(writer, &frame.message, &body_slices)
+}
+
+/// Serialize `message` together with borrowed `bodies` and write them as one protocol frame.
+///
+/// Byte-identical to [`write_frame`] without requiring callers that already retain artifact text
+/// to clone those strings solely for transmission.
+///
+/// # Errors
+///
+/// Returns [`Error::Protocol`] when the payload cannot be serialized, exceeds
+/// [`MAX_FRAME_BYTES`], or cannot be written.
+pub fn write_frame_with_bodies<W: Write, M: serde::Serialize>(
+    writer: &mut W,
+    message: &M,
+    bodies: &[&str],
+) -> Result<(), Error> {
+    let mut body_bytes = 0usize;
+    for body in bodies {
+        let len = usize::try_from(section_len(body.len())?).map_err(|_| {
+            Error::protocol("a frame section is longer than usize bytes".to_string())
+        })?;
+        body_bytes = body_bytes
+            .checked_add(4)
+            .and_then(|total| total.checked_add(len))
+            .ok_or_else(|| {
+                Error::protocol(format!(
+                    "refusing to send a frame larger than {MAX_FRAME_BYTES} bytes"
+                ))
+            })?;
+        if body_bytes > MAX_FRAME_BYTES {
+            return Err(Error::protocol(format!(
+                "refusing to send a frame with at least {body_bytes} body bytes; the limit is \
+                 {MAX_FRAME_BYTES} bytes"
+            )));
+        }
     }
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(Error::protocol(format!(
-            "refusing to send a {} byte frame; the limit is {MAX_FRAME_BYTES} bytes",
-            payload.len()
-        )));
-    }
+    let payload = if bodies.is_empty() {
+        let mut payload = Vec::with_capacity(4096);
+        payload.extend_from_slice(&[0u8; 4]);
+        serde_json::to_writer(&mut payload, message).map_err(|err| {
+            Error::protocol(format!("failed to serialize a frame payload: {err}"))
+        })?;
+        let header_len = payload.len() - 4;
+        let header_len_bytes = section_len(header_len)?.to_be_bytes();
+        payload[..4].copy_from_slice(&header_len_bytes);
+        if payload.len() > MAX_FRAME_BYTES {
+            return Err(Error::protocol(format!(
+                "refusing to send a {} byte frame; the limit is {MAX_FRAME_BYTES} bytes",
+                payload.len()
+            )));
+        }
+        payload
+    } else {
+        let header = serde_json::to_vec(message).map_err(|err| {
+            Error::protocol(format!("failed to serialize a frame payload: {err}"))
+        })?;
+        let header_len_bytes = section_len(header.len())?.to_be_bytes();
+        let total_len = 4usize
+            .checked_add(header.len())
+            .and_then(|len| len.checked_add(body_bytes))
+            .ok_or_else(|| {
+                Error::protocol(format!(
+                    "refusing to send a frame larger than {MAX_FRAME_BYTES} bytes"
+                ))
+            })?;
+        if total_len > MAX_FRAME_BYTES {
+            return Err(Error::protocol(format!(
+                "refusing to send a {total_len} byte frame; the limit is {MAX_FRAME_BYTES} bytes"
+            )));
+        }
+        // Single exact allocation sized for header + bodies so large headers never trigger a
+        // doubling reallocation of a multi-megabyte payload buffer.
+        let mut payload = Vec::with_capacity(total_len);
+        payload.extend_from_slice(&header_len_bytes);
+        payload.extend_from_slice(&header);
+        drop(header);
+        for body in bodies {
+            payload.extend_from_slice(&section_len(body.len())?.to_be_bytes());
+            payload.extend_from_slice(body.as_bytes());
+        }
+        payload
+    };
     let len = u32::try_from(payload.len())
         .map_err(|_| Error::protocol("frame payload length does not fit in u32".to_string()))?;
     let digest = blake3::hash(&payload);
+    let mut prefix = [0u8; 4 + 4 + 32];
+    prefix[..4].copy_from_slice(&FRAME_MAGIC);
+    prefix[4..8].copy_from_slice(&len.to_be_bytes());
+    prefix[8..40].copy_from_slice(digest.as_bytes());
     writer
-        .write_all(&FRAME_MAGIC)
-        .and_then(|()| writer.write_all(&len.to_be_bytes()))
-        .and_then(|()| writer.write_all(digest.as_bytes()))
+        .write_all(&prefix)
         .and_then(|()| writer.write_all(&payload))
         .and_then(|()| writer.flush())
         .map_err(|err| Error::protocol(format!("failed to write a frame: {err}")))
@@ -1205,5 +1320,91 @@ mod tests {
     fn the_capability_digest_moves_with_the_version() {
         assert_ne!(capability_digest("0.9.0"), capability_digest("0.9.1"));
         assert_eq!(capability_digest("0.9.0"), capability_digest("0.9.0"));
+    }
+
+    #[test]
+    fn write_frame_with_bodies_is_byte_identical_to_write_frame() {
+        let message = targets(&[
+            Artifact::new("sdk/client.go", "package client\n"),
+            Artifact::new("sdk/models.go", "package models\n"),
+        ]);
+        let mut via_owned = Vec::new();
+        write_frame(&mut via_owned, &message.clone().into_frame()).unwrap();
+
+        let HostMessage::GenerateTargets { indices, artifacts } = message else {
+            panic!("expected GenerateTargets");
+        };
+        let bodies: Vec<&str> = artifacts.fresh.iter().map(|a| a.text.as_str()).collect();
+        let stripped = HostMessage::GenerateTargets {
+            indices,
+            artifacts: Patched {
+                slots: artifacts.slots,
+                fresh: artifacts
+                    .fresh
+                    .iter()
+                    .map(|a| Artifact {
+                        text: String::new(),
+                        ..a.clone()
+                    })
+                    .collect(),
+            },
+        };
+        let mut via_borrowed = Vec::new();
+        super::write_frame_with_bodies(&mut via_borrowed, &stripped, &bodies).unwrap();
+        assert_eq!(via_borrowed, via_owned);
+    }
+
+    #[test]
+    fn write_frame_with_bodies_rejects_oversized_bodies_before_allocating() {
+        let chunk = "x".repeat(1024 * 1024);
+        let bodies: Vec<&str> = vec![chunk.as_str(); (MAX_FRAME_BYTES / (1024 * 1024)) + 1];
+        let mut sink = Vec::new();
+        let err = super::write_frame_with_bodies(&mut sink, &HostMessage::Shutdown, &bodies)
+            .expect_err("bodies exceeding MAX_FRAME_BYTES must be rejected");
+        assert!(err.to_string().contains("refusing to send"), "{err}");
+        assert_eq!(sink.len(), 0);
+    }
+
+    #[test]
+    fn patched_unchanged_rebuilds_exact_held_vector() {
+        let held = vec![artifact("a.txt", "a"), artifact("b.txt", "b")];
+        let unchanged: Patched<Artifact> = Patched::unchanged(held.len());
+        assert_eq!(unchanged.slots, vec![Some(0), Some(1)]);
+        assert!(
+            unchanged.fresh.is_empty(),
+            "unchanged patch must carry no fresh elements"
+        );
+        assert_eq!(unchanged.resolve(&held).unwrap(), held);
+    }
+
+    #[test]
+    fn patched_same_index_fast_path_requires_matching_identity() {
+        #[derive(Debug, Clone)]
+        struct PayloadOnlyEq {
+            id: &'static str,
+            payload: u32,
+        }
+        impl PartialEq for PayloadOnlyEq {
+            fn eq(&self, other: &Self) -> bool {
+                self.payload == other.payload
+            }
+        }
+
+        let held = vec![PayloadOnlyEq {
+            id: "old",
+            payload: 7,
+        }];
+        let next = vec![PayloadOnlyEq {
+            id: "new",
+            payload: 7,
+        }];
+        let patch = Patched::of(&next, &held, |item| item.id);
+        assert_eq!(patch.slots, vec![None]);
+        assert_eq!(patch.fresh.len(), 1);
+        assert_eq!(patch.fresh[0].id, "new");
+        let resolved = patch.clone().resolve(&held).unwrap();
+        assert_eq!(resolved[0].id, "new");
+        let taken = patch.resolve_taking(held).unwrap();
+        assert_eq!(taken[0].id, "new");
     }
 }
