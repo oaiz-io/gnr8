@@ -56,6 +56,7 @@ type GoFacts struct {
 	LoadedHasAdjustedPositions     bool               `json:"loaded_has_adjusted_positions,omitempty"`
 	LoadedVendorDirPresent         *bool              `json:"loaded_vendor_dir_present,omitempty"`
 	LoadedRelPatternDirsDigest     string             `json:"loaded_rel_pattern_dirs_digest,omitempty"`
+	LoadedImportCandidateDirs      []string           `json:"loaded_import_candidate_dirs,omitempty"`
 	Routes                         []RouteFact        `json:"routes"`
 	Schemas                        []SchemaFact       `json:"schemas"`
 	Diagnostics                    []DiagnosticFact   `json:"diagnostics"`
@@ -408,6 +409,7 @@ func sortDoc(doc *GoFacts) {
 	doc.LoadedGomodcacheShadowRelPaths = sortDedupStrings(doc.LoadedGomodcacheShadowRelPaths)
 	doc.LoadedParsedLocalFiles = sortDedupParsedFileDigests(doc.LoadedParsedLocalFiles)
 	doc.LoadedPackagePaths = sortDedupStrings(doc.LoadedPackagePaths)
+	doc.LoadedImportCandidateDirs = sortDedupStrings(doc.LoadedImportCandidateDirs)
 	sort.Slice(doc.Schemas, func(i, j int) bool {
 		return doc.Schemas[i].ID < doc.Schemas[j].ID
 	})

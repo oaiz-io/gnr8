@@ -529,6 +529,9 @@ fn commit_go_gin_cache(
     ) else {
         return;
     };
+    if !import_candidate_dirs_hold_no_go_files(&loaded.loaded_import_candidate_dirs) {
+        return;
+    }
     let Some(external_root_deps) = compute_external_root_deps_digest(
         extractor.goroot(),
         &loaded.loaded_goroot_rel_dirs,
@@ -554,6 +557,51 @@ fn commit_go_gin_cache(
         loaded.loaded_has_adjusted_positions,
         &loaded.graph,
     );
+}
+
+/// Whether every competing import candidate directory `goextract` proved free of `.go` files
+/// still holds none.
+///
+/// `cmd/go` reports `ambiguous import` when more than one module offers a directory holding any
+/// entry named `*.go` (build constraints and the `_`/`.` prefixes play no part). `goextract`
+/// reports the candidates it checked after its load. A `.go` file that was missing only while
+/// `go list` ran, and is back now, would make a fresh load fail, so its graph must not be cached.
+/// A directory that is missing, or is not a directory, holds no candidate.
+fn import_candidate_dirs_hold_no_go_files(dirs: &[String]) -> bool {
+    dirs.iter().all(|dir| {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return true;
+            }
+            Err(_) => return false,
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            if !entry.file_name().as_encoded_bytes().ends_with(b".go") {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else {
+                return false;
+            };
+            if kind.is_dir() {
+                continue;
+            }
+            if kind.is_symlink() && std::fs::metadata(entry.path()).is_ok_and(|meta| meta.is_dir())
+            {
+                continue;
+            }
+            return false;
+        }
+        true
+    })
 }
 
 fn single_input_cache_root(
@@ -1397,6 +1445,26 @@ fn record_visited_dir_forms(
         if with_canon_root != norm {
             visited_dirs.push(with_canon_root);
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OptionalManifestState {
+    Absent,
+    Regular,
+    Invalid,
+}
+
+/// Inspect an optional Go module manifest (`go.mod`, `go.sum`, `vendor/modules.txt`, or a local
+/// replacement's `go.mod`) the way `cmd/go` opens it, following symlinks. A missing file or a
+/// dangling symlink is absent. Anything else that is not a regular file (a directory, a FIFO, an
+/// entry below a non-directory) is invalid and declines caching, so it never collides with an
+/// absent manifest.
+fn inspect_optional_manifest_path(path: &Path) -> OptionalManifestState {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() => OptionalManifestState::Regular,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => OptionalManifestState::Absent,
+        Ok(_) | Err(_) => OptionalManifestState::Invalid,
     }
 }
 
@@ -2495,6 +2563,56 @@ fn go_gin_scope_surface(input: &Path, cx: &Cx) -> Option<GoScopeSurface> {
     go_gin_scope_surface_with(input, cx, false)
 }
 
+/// Whether the main module's `vendor` entry and manifests have kinds that `cmd/go` can read.
+///
+/// A regular file named `vendor` fails a vendored build (`vendor/modules.txt: not a directory`),
+/// and a directory or FIFO at a manifest path fails any build, yet both would hash like an absent
+/// entry. Declining caching for them keeps a broken tree from sharing a key with a clean one.
+fn main_module_manifest_kinds_cacheable(scope: &Path) -> bool {
+    if std::fs::symlink_metadata(scope.join("vendor")).is_ok_and(|meta| meta.file_type().is_file())
+    {
+        return false;
+    }
+    [
+        scope.join("go.mod"),
+        scope.join("go.sum"),
+        scope.join("vendor").join("modules.txt"),
+    ]
+    .iter()
+    .all(|manifest| inspect_optional_manifest_path(manifest) != OptionalManifestState::Invalid)
+}
+
+/// Record the SHA-256 of `bytes` read from `path` under both its lexical form and its
+/// canonical-parent form, the two shapes `goextract` may report it under.
+fn record_sha256_path_forms(map: &mut HashMap<PathBuf, String>, path: &Path, bytes: &[u8]) {
+    let sha = sha256_hex(bytes);
+    let norm = normalize_lexical_go_path(path);
+    if let Some(canon) = canonicalize_parent_keep_leaf(&norm) {
+        map.insert(canon, sha.clone());
+    }
+    map.insert(norm, sha);
+}
+
+/// The key digest of a local replacement's `go.mod` (a fixed marker when it is missing), or
+/// `None` when it is unreadable or not a regular file. With `sha256` given, the file's SHA-256 is
+/// recorded too: `goextract` reports the `go.mod` of every declared local replacement, imported
+/// or not, so the bracket must be able to match each one.
+fn replacement_go_mod_digest(
+    path: &Path,
+    sha256: Option<&mut HashMap<PathBuf, String>>,
+) -> Option<String> {
+    match read_regular_file_nonblocking(path) {
+        NonblockingFileRead::Bytes(bytes) => {
+            if let Some(map) = sha256 {
+                record_sha256_path_forms(map, path, &bytes);
+            }
+            Some(digest_file_bytes(&bytes))
+        }
+        NonblockingFileRead::NotFound => Some(UNREADABLE_FILE_DIGEST.to_string()),
+        NonblockingFileRead::UnreadableRegular | NonblockingFileRead::SpecialOrDirectory => None,
+    }
+}
+
 fn go_gin_scope_surface_with(
     input: &Path,
     cx: &Cx,
@@ -2502,8 +2620,11 @@ fn go_gin_scope_surface_with(
 ) -> Option<GoScopeSurface> {
     let scope = go_gin_cache_scope(&cx.project_root, input)?;
     let canon_project_root = std::fs::canonicalize(&cx.project_root).ok()?;
+    if !main_module_manifest_kinds_cacheable(&scope) {
+        return None;
+    }
     let main_walk = go_gin_cache_scope_walk(&scope)?;
-    let main_hash = hash_go_scope_walk(
+    let mut main_hash = hash_go_scope_walk(
         &main_walk,
         &scope,
         &cx.project_root,
@@ -2548,13 +2669,10 @@ fn go_gin_scope_surface_with(
         manifest_hasher.update(b"\0");
         manifest_hasher.update(canon_rel_dir.as_bytes());
         manifest_hasher.update(b"\0");
-        let go_mod_digest = match read_regular_file_nonblocking(&rep.dir.join("go.mod")) {
-            NonblockingFileRead::Bytes(b) => digest_file_bytes(&b),
-            NonblockingFileRead::NotFound => UNREADABLE_FILE_DIGEST.to_string(),
-            NonblockingFileRead::UnreadableRegular | NonblockingFileRead::SpecialOrDirectory => {
-                return None;
-            }
-        };
+        let go_mod_digest = replacement_go_mod_digest(
+            &rep.dir.join("go.mod"),
+            record_file_sha256.then_some(&mut main_hash.full_go_file_sha256),
+        )?;
         manifest_hasher.update(go_mod_digest.as_bytes());
         manifest_hasher.update(b"\0");
         if !is_covered_by_main_scope_walk(&scope, &rep.dir) {
@@ -3818,17 +3936,36 @@ fn verify_go_gin_cache_bracket(
         reported_paths.contains(&norm)
             || canonicalize_parent_keep_leaf(&norm).is_some_and(|c| reported_paths.contains(&c))
     };
-    // Unconditionally require `go.mod`, `go.sum`, and `vendor/modules.txt` (when present on disk)
-    // to have been verified and reported by `goextract`, and unconditionally validate pattern
-    // coverage even when `loaded_package_dirs` is empty (e.g. a remote package loaded while the
-    // sole local `.go` file temporarily disappeared).
+    // Unconditionally verify the root manifests (`go.mod`, `go.sum`, `vendor/modules.txt`) and the
+    // `go.mod` of every declared local replacement, imported or not, against what `goextract`
+    // reported. A manifest present now must have been verified; one absent now must not have
+    // been seen (with `go 1.16` an unimported replacement's `go.mod` that existed only while
+    // `go list` ran still decides whether the load succeeds); and an entry that is neither (a
+    // directory or FIFO at a manifest path) declines caching.
     for manifest in [
         after.scope.join("go.mod"),
         after.scope.join("go.sum"),
         after.scope.join("vendor").join("modules.txt"),
-    ] {
-        if manifest.is_file() && !path_reported(&manifest) {
-            return None;
+    ]
+    .into_iter()
+    .chain(
+        after
+            .all_local_replacements
+            .iter()
+            .map(|rep| rep.dir.join("go.mod")),
+    ) {
+        match inspect_optional_manifest_path(&manifest) {
+            OptionalManifestState::Regular => {
+                if !path_reported(&manifest) {
+                    return None;
+                }
+            }
+            OptionalManifestState::Absent => {
+                if path_reported(&manifest) {
+                    return None;
+                }
+            }
+            OptionalManifestState::Invalid => return None,
         }
     }
     // Reject any loaded package directory that resides inside an undeclared nested `go.mod`
@@ -14428,7 +14565,7 @@ func (s Server) create(c *gin.Context) {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn go_gin_cache_bracket_rejects_concurrent_main_or_replacement_mutation() {
-        let (root, core, used, _unused) = make_go_differential_workspace("toctou-bracket");
+        let (root, core, used, unused) = make_go_differential_workspace("toctou-bracket");
         let cx = Cx::new(root.clone());
         let before = go_gin_scope_surface(&core, &cx).expect("before surface");
         let pat_dirs = super::relative_pattern_dir_presence_digest(&core, &[], &[])
@@ -14452,6 +14589,8 @@ func (s Server) create(c *gin.Context) {
             sha(&core.join("pkg/app_test.go")),
             sha(&used.join("go.mod")),
             sha(&used.join("used.go")),
+            // `goextract` reports the `go.mod` of every declared local replacement.
+            sha(&unused.join("go.mod")),
         ];
         let loaded_dirs = vec![
             core.join("pkg").to_string_lossy().into_owned(),
@@ -17757,7 +17896,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_cache_bracket_rejects_concurrent_pattern_dir_change() {
-        let (root, core, _used, _unused) = make_go_differential_workspace("toctou-pat-dir");
+        let (root, core, used, unused) = make_go_differential_workspace("toctou-pat-dir");
         let cx = Cx::new(root.clone());
         let extra_pats = vec![".".to_string(), "./extra/...".to_string()];
         let before = go_gin_scope_surface(&core, &cx).expect("before surface");
@@ -17784,6 +17923,9 @@ func (s Server) create(c *gin.Context) {
             sha(&core.join("go.mod")),
             sha(&core.join("pkg/app.go")),
             sha(&core.join("pkg/app_test.go")),
+            // `goextract` reports the `go.mod` of every declared local replacement.
+            sha(&used.join("go.mod")),
+            sha(&unused.join("go.mod")),
         ];
         let pkg_dir = vec![core.join("pkg").to_string_lossy().into_owned()];
 
@@ -17848,7 +17990,7 @@ func (s Server) create(c *gin.Context) {
 
     #[test]
     fn go_gin_bracket_declines_loaded_has_cgo_from_dependency() {
-        let (root, core, _used, _unused) = make_go_differential_workspace("dep-loaded-cgo");
+        let (root, core, used, unused) = make_go_differential_workspace("dep-loaded-cgo");
         let cx = Cx::new(root.clone());
         let surface = go_gin_scope_surface(&core, &cx).expect("surface");
         assert!(!surface.main_has_cgo);
@@ -17867,6 +18009,9 @@ func (s Server) create(c *gin.Context) {
             sha(&core.join("go.mod")),
             sha(&core.join("pkg/app.go")),
             sha(&core.join("pkg/app_test.go")),
+            // `goextract` reports the `go.mod` of every declared local replacement.
+            sha(&used.join("go.mod")),
+            sha(&unused.join("go.mod")),
         ];
         let pkg_dir = vec![core.join("pkg").to_string_lossy().into_owned()];
 
@@ -23369,7 +23514,7 @@ func (s Server) create(c *gin.Context) {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn go_gin_r29_local_aba_edit_and_temp_deletion_decline_caches() {
-        let (root, core, used, _unused) = make_go_differential_workspace("r29-local-aba");
+        let (root, core, used, unused) = make_go_differential_workspace("r29-local-aba");
         std::fs::create_dir_all(core.join("pkg2")).expect("mkdir pkg2");
         let pkg2_go = core.join("pkg2/extra.go");
         std::fs::write(&pkg2_go, "package pkg2\n\ntype Extra struct{}\n").expect("write pkg2");
@@ -23398,6 +23543,9 @@ func (s Server) create(c *gin.Context) {
         let used_go = used.join("used.go");
         let core_mod_sha = super::sha256_hex(&std::fs::read(&core_mod).expect("read go.mod"));
         let used_mod_sha = super::sha256_hex(&std::fs::read(&used_mod).expect("read used go.mod"));
+        let unused_mod = unused.join("go.mod");
+        let unused_mod_sha =
+            super::sha256_hex(&std::fs::read(&unused_mod).expect("read unused go.mod"));
         let app_sha = super::sha256_hex(&std::fs::read(&app_go).expect("read app.go"));
         let pkg2_sha = super::sha256_hex(&std::fs::read(&pkg2_go).expect("read extra.go"));
         let pkg_test_sha =
@@ -23413,6 +23561,7 @@ func (s Server) create(c *gin.Context) {
         let exact_parsed = vec![
             mk(&core_mod, &core_mod_sha),
             mk(&used_mod, &used_mod_sha),
+            mk(&unused_mod, &unused_mod_sha),
             mk(&app_go, &app_sha),
             mk(&pkg_test_go, &pkg_test_sha),
             mk(&pkg2_go, &pkg2_sha),
@@ -23544,6 +23693,7 @@ func (s Server) create(c *gin.Context) {
         let parsed_without_pkg2 = vec![
             mk(&core_mod, &core_mod_sha),
             mk(&used_mod, &used_mod_sha),
+            mk(&unused_mod, &unused_mod_sha),
             mk(&app_go, &app_sha),
             mk(&pkg_test_go, &pkg_test_sha),
             mk(&used_go, &used_sha),
@@ -25280,5 +25430,404 @@ func (s Server) create(c *gin.Context) {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A fresh R37 test root under the temp dir, canonicalized after creation.
+    fn r37_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-r37-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        std::fs::create_dir_all(root.join("app")).expect("mkdir app");
+        std::fs::create_dir_all(root.join("helper-store")).expect("mkdir helper store");
+        std::fs::create_dir_all(root.join("gomodcache")).expect("mkdir gomodcache");
+        std::fs::canonicalize(&root).expect("canon root")
+    }
+
+    /// A hermetic `go` environment for one R37 test (no workspace, no proxy, a private module
+    /// cache) and the extractor resolved under it. The `goextract` binary is built into a helper
+    /// Store first, under the ambient environment, so it never needs the network.
+    fn r37_go_env(
+        root: &std::path::Path,
+        app: &std::path::Path,
+        goflags: &str,
+    ) -> (
+        crate::analyze::helper::TestGoEnvIsolationGuard,
+        crate::analyze::helper::TestGoEnvOverrideGuard,
+        crate::analyze::helper::ExtractorIdentity,
+    ) {
+        let helper_store = crate::store::Store::at(root.join("helper-store"));
+        let _ =
+            crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&helper_store))
+                .expect("prewarm goextract");
+        let iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let env = crate::analyze::helper::test_override_go_env(vec![
+            ("GOWORK".to_string(), std::ffi::OsString::from("off")),
+            ("GOFLAGS".to_string(), std::ffi::OsString::from(goflags)),
+            (
+                "GOMODCACHE".to_string(),
+                root.join("gomodcache").into_os_string(),
+            ),
+            ("GOPROXY".to_string(), std::ffi::OsString::from("off")),
+            ("GOSUMDB".to_string(), std::ffi::OsString::from("off")),
+        ]);
+        let extractor =
+            crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&helper_store))
+                .expect("extractor");
+        (iso, env, extractor)
+    }
+
+    /// A fresh, empty source-cache Store for one phase of an R37 test.
+    fn r37_store(root: &std::path::Path, phase: &str) -> crate::store::Store {
+        let dir = root.join(format!("store-{phase}"));
+        std::fs::create_dir_all(&dir).expect("mkdir phase store");
+        crate::store::Store::at(dir)
+    }
+
+    /// Run one real extraction of `app` with `during` applied after the cache key is computed and
+    /// `after` applied once extraction finishes, then commit it. Returns the loaded graph, whether
+    /// the local cache holds an entry, and whether the key resolves from the local cache or Store.
+    #[allow(clippy::too_many_arguments)]
+    fn r37_commit_across(
+        app: &std::path::Path,
+        cx: &Cx,
+        store: &crate::store::Store,
+        extractor: &crate::analyze::helper::ExtractorIdentity,
+        patterns: &[String],
+        during: impl FnOnce(),
+        after: impl FnOnce(),
+    ) -> (crate::analyze::LoadedGoGraph, bool, bool) {
+        let _ = std::fs::remove_dir_all(cache_dir(cx).join("sources"));
+        let surface_before = super::go_gin_scope_surface(app, cx).expect("before surface");
+        let key = super::go_gin_cache_key_for_load(
+            app,
+            patterns,
+            patterns,
+            extractor,
+            cx,
+            Some(&surface_before),
+        )
+        .expect("cache key");
+        let pre_reps =
+            super::snapshot_external_replacement_digests(&surface_before, &cx.project_root)
+                .expect("pre reps");
+        let local_binding = super::LocalProvenanceBinding::new(
+            &surface_before.canon_project_root,
+            extractor.goroot(),
+            extractor.gomodcache(),
+        );
+        during();
+        let loaded = crate::analyze::build_go_graph_with_package_scopes(
+            &app.to_string_lossy(),
+            extractor,
+            patterns,
+            patterns,
+        )
+        .expect("extract");
+        after();
+        super::commit_go_gin_cache(
+            app,
+            cx,
+            Some(store),
+            &surface_before,
+            &key,
+            Some(&pre_reps),
+            extractor,
+            Some(&local_binding),
+            &loaded,
+            patterns,
+            patterns,
+        );
+        let local = !go_gin_cache_entries(cx).is_empty();
+        let resolvable = super::load_go_gin_cache(
+            cx,
+            &key.key,
+            Some(store),
+            Some(&surface_before),
+            Some(&local_binding),
+        )
+        .is_some();
+        (loaded, local, resolvable)
+    }
+
+    /// Why a fresh extraction, never served from any cache, fails: the helper's stderr or its
+    /// `source.load.*` diagnostics. Panics when the fresh extraction is clean.
+    fn r37_cold_failure(
+        app: &std::path::Path,
+        extractor: &crate::analyze::helper::ExtractorIdentity,
+        patterns: &[String],
+    ) -> String {
+        match crate::analyze::build_go_graph_with_package_scopes(
+            &app.to_string_lossy(),
+            extractor,
+            patterns,
+            patterns,
+        ) {
+            Err(crate::CoreError::HelperExit { stderr, .. }) => stderr,
+            Err(err) => panic!("unexpected cold extraction error: {err:?}"),
+            Ok(loaded) => {
+                let errors: Vec<String> = loaded
+                    .graph
+                    .diagnostics
+                    .iter()
+                    .filter(|d| d.code.starts_with("source.load."))
+                    .map(|d| d.message.clone())
+                    .collect();
+                assert!(!errors.is_empty(), "the fresh extraction must fail");
+                errors.join("\n")
+            }
+        }
+    }
+
+    /// R36 finding 1: under `-mod=vendor`, a regular file named `vendor` makes a fresh load fail
+    /// (`vendor/modules.txt: not a directory`) but used to hash exactly like an absent `vendor/`.
+    #[test]
+    fn r37_regular_vendor_file_never_shares_a_key_with_absent_vendor() {
+        let root = r37_root("vendor-file");
+        let app = root.join("app");
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("go.mod");
+        std::fs::write(app.join("a.go"), "package app\n\ntype A struct{}\n").expect("a.go");
+        let (_iso, _env, extractor) = r37_go_env(&root, &app, "-mod=vendor");
+        let cx = Cx::new(app.clone());
+        let pats = vec![".".to_string()];
+
+        // Control: a dependency-free module loads and caches cleanly without `vendor/`.
+        let store = r37_store(&root, "control");
+        let (loaded, local, resolvable) =
+            r37_commit_across(&app, &cx, &store, &extractor, &pats, || {}, || {});
+        assert!(
+            !r37_has_load_error(&loaded.graph),
+            "{:?}",
+            loaded.graph.diagnostics
+        );
+        assert!(local && resolvable, "control must cache");
+
+        std::fs::write(app.join("vendor"), "not a directory\n").expect("vendor file");
+        assert!(
+            super::go_gin_scope_surface(&app, &cx).is_none(),
+            "a regular `vendor` file must decline the Go source cache key"
+        );
+        let failure = r37_cold_failure(&app, &extractor, &pats);
+        assert!(failure.contains("not a directory"), "{failure}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R36 finding 2: with `go 1.16`, every required module's `go.mod` is read, so an unimported
+    /// local replacement whose `go.mod` exists only while `go list` runs decides whether the load
+    /// succeeds. It must be reported by `goextract` and verified by the host.
+    #[test]
+    fn r37_unimported_replacement_go_mod_present_only_during_extraction_declines_caching() {
+        let root = r37_root("unused-rep-gomod");
+        let app = root.join("app");
+        let unused = root.join("unused");
+        std::fs::create_dir_all(&unused).expect("mkdir unused");
+        std::fs::write(unused.join("u.go"), "package unused\n\ntype U struct{}\n").expect("u.go");
+        std::fs::write(
+            app.join("go.mod"),
+            "module example.org/app\n\ngo 1.16\n\nrequire example.org/unused v0.0.0\n\nreplace example.org/unused => ../unused\n",
+        )
+        .expect("go.mod");
+        std::fs::write(app.join("a.go"), "package app\n\ntype A struct{}\n").expect("a.go");
+        let unused_mod = unused.join("go.mod");
+        let unused_mod_text = "module example.org/unused\n\ngo 1.16\n";
+        let (_iso, _env, extractor) = r37_go_env(&root, &app, "");
+        let cx = Cx::new(app.clone());
+        let pats = vec![".".to_string()];
+
+        // Control: with the manifest present throughout, the same flow caches.
+        std::fs::write(&unused_mod, unused_mod_text).expect("unused go.mod");
+        let store = r37_store(&root, "control");
+        let (loaded, local, resolvable) =
+            r37_commit_across(&app, &cx, &store, &extractor, &pats, || {}, || {});
+        assert!(
+            !r37_has_load_error(&loaded.graph),
+            "{:?}",
+            loaded.graph.diagnostics
+        );
+        assert!(local && resolvable, "control must cache");
+
+        // The manifest is absent at key time and after extraction, present only during it.
+        std::fs::remove_file(&unused_mod).expect("remove unused go.mod");
+        let failure = r37_cold_failure(&app, &extractor, &pats);
+        assert!(failure.contains("reading ../unused/go.mod"), "{failure}");
+        let store = r37_store(&root, "temporary");
+        let (loaded, local, resolvable) = r37_commit_across(
+            &app,
+            &cx,
+            &store,
+            &extractor,
+            &pats,
+            || std::fs::write(&unused_mod, unused_mod_text).expect("temporary go.mod"),
+            || std::fs::remove_file(&unused_mod).expect("remove temporary go.mod"),
+        );
+        assert!(
+            !r37_has_load_error(&loaded.graph),
+            "extraction with the temporary manifest succeeds: {:?}",
+            loaded.graph.diagnostics
+        );
+        assert!(
+            !local,
+            "temporary replacement go.mod must never populate the local cache"
+        );
+        assert!(
+            !resolvable,
+            "temporary replacement go.mod must never populate Store"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R36 finding 3: overlapping local replacements `example.org/dep => ../dep` and
+    /// `example.org/dep/p => ../dep_p` both offer `example.org/dep/p`. Removing `../dep/p/p.go`
+    /// only while `go list` runs hides the `ambiguous import` a fresh load reports.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r37_competing_import_candidate_removed_only_during_extraction_declines_caching() {
+        let root = r37_root("ambiguous");
+        let app = root.join("app");
+        let dep = root.join("dep");
+        let dep_p = root.join("dep_p");
+        std::fs::create_dir_all(dep.join("p")).expect("mkdir dep/p");
+        std::fs::create_dir_all(&dep_p).expect("mkdir dep_p");
+        std::fs::write(dep.join("go.mod"), "module example.org/dep\n\ngo 1.22\n").expect("dep mod");
+        std::fs::write(dep.join("d.go"), "package dep\n\ntype D struct{}\n").expect("d.go");
+        std::fs::write(
+            dep_p.join("go.mod"),
+            "module example.org/dep/p\n\ngo 1.22\n",
+        )
+        .expect("dep_p mod");
+        std::fs::write(dep_p.join("p.go"), "package p\n\ntype P struct{ N int }\n")
+            .expect("dep_p p.go");
+        std::fs::write(
+            app.join("go.mod"),
+            "module example.org/app\n\ngo 1.22\n\nrequire (\n\texample.org/dep v0.0.0\n\texample.org/dep/p v0.0.0\n)\n\nreplace example.org/dep => ../dep\n\nreplace example.org/dep/p => ../dep_p\n",
+        )
+        .expect("go.mod");
+        std::fs::write(
+            app.join("a.go"),
+            "package app\n\nimport \"example.org/dep/p\"\n\ntype A struct{ p.P }\n",
+        )
+        .expect("a.go");
+        let candidate = dep.join("p");
+        let competing = candidate.join("p.go");
+        let competing_text = "package p\n\ntype P struct{ M string }\n";
+        let (_iso, _env, extractor) = r37_go_env(&root, &app, "");
+        let cx = Cx::new(app.clone());
+        let pats = vec![".".to_string()];
+
+        // Control: with `../dep/p` empty throughout, the import is unambiguous and caches, and
+        // `goextract` reports `../dep/p` as a checked competing candidate.
+        let store = r37_store(&root, "control");
+        let (loaded, local, resolvable) =
+            r37_commit_across(&app, &cx, &store, &extractor, &pats, || {}, || {});
+        assert!(
+            !r37_has_load_error(&loaded.graph),
+            "{:?}",
+            loaded.graph.diagnostics
+        );
+        assert!(local && resolvable, "control must cache");
+        assert_eq!(
+            loaded.loaded_import_candidate_dirs,
+            vec![candidate.to_string_lossy().into_owned()],
+            "goextract must report exactly ../dep/p as a competing candidate"
+        );
+
+        // A fresh load with both candidates present reports the ambiguity.
+        std::fs::write(&competing, competing_text).expect("competing p.go");
+        let failure = r37_cold_failure(&app, &extractor, &pats);
+        assert!(failure.contains("ambiguous import"), "{failure}");
+
+        // The competing file is missing only while `go list` runs.
+        let store = r37_store(&root, "temporary");
+        let (loaded, local, resolvable) = r37_commit_across(
+            &app,
+            &cx,
+            &store,
+            &extractor,
+            &pats,
+            || std::fs::remove_file(&competing).expect("temporarily remove competing p.go"),
+            || std::fs::write(&competing, competing_text).expect("restore competing p.go"),
+        );
+        assert!(
+            !r37_has_load_error(&loaded.graph),
+            "extraction without the competing file succeeds: {:?}",
+            loaded.graph.diagnostics
+        );
+        assert!(
+            !local,
+            "hidden ambiguous import must never populate the local cache"
+        );
+        assert!(
+            !resolvable,
+            "hidden ambiguous import must never populate Store"
+        );
+
+        // `cmd/go` counts any `*.go` entry, including `_`-prefixed and test-only files.
+        std::fs::remove_file(&competing).expect("remove competing p.go");
+        let dirs = [candidate.to_string_lossy().into_owned()];
+        assert!(super::import_candidate_dirs_hold_no_go_files(&dirs));
+        for name in ["_hidden.go", "only_test.go", ".dot.go"] {
+            let extra = candidate.join(name);
+            std::fs::write(&extra, "package p\n").expect("extra go file");
+            assert!(
+                !super::import_candidate_dirs_hold_no_go_files(&dirs),
+                "{name} in a competing candidate must decline caching"
+            );
+            std::fs::remove_file(&extra).expect("remove extra go file");
+        }
+        std::fs::create_dir_all(candidate.join("sub.go")).expect("dir named sub.go");
+        assert!(
+            super::import_candidate_dirs_hold_no_go_files(&[
+                candidate.to_string_lossy().into_owned(),
+                root.join("missing").to_string_lossy().into_owned(),
+            ]),
+            "directories named *.go and missing candidates hold no Go files"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R36 finding 4: a directory at `vendor/modules.txt` makes a fresh load fail (`is a
+    /// directory`) but used to hash like an absent manifest.
+    #[test]
+    fn r37_directory_at_vendor_modules_txt_declines_caching() {
+        let root = r37_root("modtxt-dir");
+        let app = root.join("app");
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("go.mod");
+        std::fs::write(app.join("a.go"), "package app\n\ntype A struct{}\n").expect("a.go");
+        let (_iso, _env, extractor) = r37_go_env(&root, &app, "");
+        let cx = Cx::new(app.clone());
+        let pats = vec![".".to_string()];
+
+        std::fs::create_dir_all(app.join("vendor").join("modules.txt")).expect("dir modules.txt");
+        assert!(
+            super::go_gin_scope_surface(&app, &cx).is_none(),
+            "a directory at vendor/modules.txt must decline the Go source cache key"
+        );
+        let failure = r37_cold_failure(&app, &extractor, &pats);
+        assert!(failure.contains("is a directory"), "{failure}");
+        std::fs::remove_dir_all(app.join("vendor")).expect("remove vendor");
+
+        std::fs::create_dir_all(app.join("go.sum")).expect("dir go.sum");
+        assert!(
+            super::go_gin_scope_surface(&app, &cx).is_none(),
+            "a directory at go.sum must decline the Go source cache key"
+        );
+        std::fs::remove_dir(app.join("go.sum")).expect("remove dir go.sum");
+
+        // A symlinked `go.mod` still caches, as `cmd/go` follows it.
+        let real_mod = root.join("real.go.mod");
+        std::fs::rename(app.join("go.mod"), &real_mod).expect("move go.mod");
+        std::os::unix::fs::symlink(&real_mod, app.join("go.mod")).expect("symlink go.mod");
+        assert!(super::go_gin_scope_surface(&app, &cx).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn r37_has_load_error(graph: &ApiGraph) -> bool {
+        graph
+            .diagnostics
+            .iter()
+            .any(|d| d.code.starts_with("source.load."))
     }
 }

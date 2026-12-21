@@ -255,8 +255,12 @@ const (
 	vendorDirInvalid vendorDirKind = iota
 	vendorDirAbsent
 	vendorDirDir
-	vendorDirNonDir
 )
+
+type localModuleRoot struct {
+	modPath string
+	dir     string
+}
 
 type metaFileState struct {
 	kind metaFileKind
@@ -288,6 +292,10 @@ type preLoadModuleGraph struct {
 	goWorkPath            string
 	goWorkSumPath         string
 	mainModules           []string
+	mainModuleRoots       []localModuleRoot
+	localReplaceRoots     []localModuleRoot
+	allLocalReplaceGoMods []string
+	preLoadGoModStates    map[string]metaFileState
 	localReplacePaths     []string
 	remoteModules         []remoteGraphModule
 	preLoadModMeta        map[string]preLoadMetaSnap
@@ -307,16 +315,10 @@ func inspectVendorDir(path string) vendorDirKind {
 		}
 		return vendorDirInvalid
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return vendorDirInvalid
 	}
-	if fi.IsDir() {
-		return vendorDirDir
-	}
-	if fi.Mode().IsRegular() {
-		return vendorDirNonDir
-	}
-	return vendorDirInvalid
+	return vendorDirDir
 }
 
 // computeRelPatternDirsDigest matches the Rust host's `relative_pattern_dir_presence_digest`
@@ -411,6 +413,30 @@ func inspectOptionalManifest(path string) metaFileState {
 		return metaFileState{kind: metaFileInvalid}
 	}
 	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return metaFileState{kind: metaFileInvalid}
+	}
+	raw, ok := readRegularFileBytes(path)
+	if !ok {
+		return metaFileState{kind: metaFileInvalid}
+	}
+	return metaFileState{kind: metaFileRegular, sum: sha256.Sum256(raw)}
+}
+
+// inspectGoModManifest inspects a `go.mod` the way `cmd/go` reads one: symlinks are followed,
+// a missing file or dangling symlink is absent, and anything that does not resolve to a
+// readable regular file is invalid.
+func inspectGoModManifest(path string) metaFileState {
+	if path == "" {
+		return metaFileState{kind: metaFileInvalid}
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return metaFileState{kind: metaFileAbsent}
+		}
+		return metaFileState{kind: metaFileInvalid}
+	}
+	if !fi.Mode().IsRegular() {
 		return metaFileState{kind: metaFileInvalid}
 	}
 	raw, ok := readRegularFileBytes(path)
@@ -970,6 +996,7 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 		preLoadUnpackedMod:    make(map[string]metaFileState),
 		preLoadManifestHashes: make(map[string][32]byte),
 		preLoadManifestStates: make(map[string]metaFileState),
+		preLoadGoModStates:    make(map[string]metaFileState),
 	}
 	out.relPatternDirsDigest, out.relPatternDirsOK = computeRelPatternDirsDigest(
 		targetDir,
@@ -1053,6 +1080,10 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 			if parsed.modulePath != "" && !seenMain[parsed.modulePath] {
 				seenMain[parsed.modulePath] = true
 				out.mainModules = append(out.mainModules, parsed.modulePath)
+				out.mainModuleRoots = append(out.mainModuleRoots, localModuleRoot{
+					modPath: parsed.modulePath,
+					dir:     filepath.Clean(baseDir),
+				})
 			}
 			queue = append(queue, parsed.requires...)
 			memberReplaces = append(memberReplaces, parsed.replaces...)
@@ -1115,6 +1146,37 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 	}
 	for _, r := range memberReplaces {
 		recordReplace(memberExact, memberAny, r)
+	}
+	// Snapshot the `go.mod` of EVERY declared local replacement, imported or not and in vendor
+	// mode too, so a replacement manifest that exists only while `go list` runs is reported and
+	// caught by the host. Each replacement's module path and directory is also a root `cmd/go`
+	// consults when resolving an import (see `collectImportCandidateDirs`).
+	seenLocalRepRoot := make(map[[2]string]bool)
+	recordAllLocalReplace := func(r goReplaceDirective) {
+		if !r.isLocal || r.dir == "" {
+			return
+		}
+		cleanDir := filepath.Clean(r.dir)
+		if r.oldMod != "" && !seenLocalRepRoot[[2]string{r.oldMod, cleanDir}] {
+			seenLocalRepRoot[[2]string{r.oldMod, cleanDir}] = true
+			out.localReplaceRoots = append(out.localReplaceRoots, localModuleRoot{modPath: r.oldMod, dir: cleanDir})
+		}
+		repGoMod := filepath.Clean(filepath.Join(cleanDir, "go.mod"))
+		if _, seen := out.preLoadGoModStates[repGoMod]; seen {
+			return
+		}
+		st := inspectGoModManifest(repGoMod)
+		out.preLoadGoModStates[repGoMod] = st
+		out.allLocalReplaceGoMods = append(out.allLocalReplaceGoMods, repGoMod)
+		if st.kind == metaFileRegular {
+			out.preLoadManifestHashes[repGoMod] = st.sum
+		}
+	}
+	for _, r := range workReplaces {
+		recordAllLocalReplace(r)
+	}
+	for _, r := range memberReplaces {
+		recordAllLocalReplace(r)
 	}
 	// Match Go's exact `modload.replacementFrom` precedence:
 	// 1. `go.work` exact `(modPath, modVer)`, then `go.work` wildcard `(modPath, "")`;
@@ -1504,6 +1566,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		loadedHasAdjustedPositions     bool
 		loadedVendorDirPresent         *bool
 		loadedRelPatternDirsDigest     string
+		loadedImportCandidateDirs      []string
 		extDigestBefore                string
 		integrity                      *extDepsLoadIntegrity
 	)
@@ -1600,14 +1663,16 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 			effectiveBuildCtx.GOROOT = scopes.goroot
 		}
 		var localFilesOK bool
+		var importCandidateDirs []string
 		if parsedHashesOK && implicitDepsOK && buildCtxOK && !loadedHasEmbed && !loadedHasCgo {
-			loadedParsedLocalFiles, localFilesOK = collectVerifiedLocalFiles(
+			loadedParsedLocalFiles, importCandidateDirs, localFilesOK = collectVerifiedLocalFiles(
 				targetDir,
 				scopes.goroot,
 				scopes.gomodcache,
 				effectiveEnv,
 				effectiveBuildCtx,
 				parsedRawHashes,
+				loadedPackagePaths,
 				scopes,
 				preGraph,
 				routeRes,
@@ -1659,6 +1724,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 			vendorPresent := preGraph.vendorDirState == vendorDirDir
 			loadedVendorDirPresent = &vendorPresent
 			loadedRelPatternDirsDigest = preGraph.relPatternDirsDigest
+			loadedImportCandidateDirs = importCandidateDirs
 		}
 	}
 
@@ -1687,6 +1753,7 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		LoadedHasAdjustedPositions:     loadedHasAdjustedPositions,
 		LoadedVendorDirPresent:         loadedVendorDirPresent,
 		LoadedRelPatternDirsDigest:     loadedRelPatternDirsDigest,
+		LoadedImportCandidateDirs:      loadedImportCandidateDirs,
 		Routes:                         routeFacts,
 		Schemas:                        schemas,
 		Diagnostics:                    diags.Items(),
@@ -2329,7 +2396,9 @@ func collectGoBuildOtherFiles(bpkg *build.Package) []string {
 // (`.c`, `.h`, `.s`, `.cc`, `.syso`, `.swig`, ...) in loaded or pattern-covered directories
 // (verified independently per load result via `go/build.Context.ImportDir`), and every local
 // module manifest (`go.mod` / `vendor/modules.txt`), and re-verifies non-main module bindings
-// against `cmd/go`. Returns `(nil, false)` on any mismatch or inconsistency.
+// against `cmd/go`. It also returns every competing local import candidate directory it proved
+// free of `.go` files (see `collectImportCandidateDirs`), for the host to re-check before caching.
+// Returns `(nil, nil, false)` on any mismatch or inconsistency.
 func collectVerifiedLocalFiles(
 	targetDir string,
 	goroot string,
@@ -2337,12 +2406,13 @@ func collectVerifiedLocalFiles(
 	effectiveEnv []string,
 	baseCtx build.Context,
 	parsedRawHashes map[string][32]byte,
+	loadedPackagePaths []string,
 	scopes packageScopes,
 	preGraph preLoadModuleGraph,
 	routeRes *load.Result,
 	schemaRes *load.Result,
 	allResults []*load.Result,
-) ([]facts.ParsedFileDigest, bool) {
+) ([]facts.ParsedFileDigest, []string, bool) {
 	cleanAndEval := func(dir string) (string, string) {
 		if dir == "" {
 			return "", ""
@@ -2609,7 +2679,9 @@ func collectVerifiedLocalFiles(
 
 	externalParsedFiles := make(map[string]bool)
 	verifiedManifests := make(map[string]bool)
+	verifiedModuleMeta := make(map[string]bool)
 	verifiedAbsentManifests := make(map[string]bool)
+	verifiedAbsentGoMods := make(map[string]bool)
 	loadedNonMainMods := make(map[string]*packages.Module)
 	loadedNonMainPkgs := make(map[string]*packages.Package)
 	verifiedByImportPath := make(map[string]*load.VerifiedPackage)
@@ -2647,7 +2719,7 @@ func collectVerifiedLocalFiles(
 		cleanRootGM := filepath.Clean(preGraph.rootGoModPath)
 		raw, ok := verifyManifest(cleanRootGM, "", "", false, false)
 		if !ok {
-			return nil, false
+			return nil, nil, false
 		}
 		verifiedManifests[cleanRootGM] = true
 		rootGoModBytes = raw
@@ -2656,16 +2728,34 @@ func collectVerifiedLocalFiles(
 		!verifyOptionalManifest(preGraph.vendorModulesTxtPath) ||
 		!verifyOptionalManifest(preGraph.goWorkPath) ||
 		!verifyOptionalManifest(preGraph.goWorkSumPath) {
-		return nil, false
+		return nil, nil, false
+	}
+	for _, repGoMod := range preGraph.allLocalReplaceGoMods {
+		pre, hasPre := preGraph.preLoadGoModStates[repGoMod]
+		if !hasPre || pre.kind == metaFileInvalid {
+			return nil, nil, false
+		}
+		cur := inspectGoModManifest(repGoMod)
+		if cur.kind != pre.kind || cur.sum != pre.sum {
+			return nil, nil, false
+		}
+		if cur.kind == metaFileAbsent {
+			verifiedAbsentGoMods[repGoMod] = true
+			continue
+		}
+		if !recordDigest(repGoMod, cur.sum) {
+			return nil, nil, false
+		}
+		verifiedManifests[repGoMod] = true
 	}
 	if preGraph.vendorDirState == vendorDirInvalid || inspectVendorDir(preGraph.vendorDirPath) != preGraph.vendorDirState {
-		return nil, false
+		return nil, nil, false
 	}
 	if !preGraph.relPatternDirsOK {
-		return nil, false
+		return nil, nil, false
 	}
 	if curRelPatternDirs, ok := computeRelPatternDirsDigest(targetDir, scopes.routePatterns, scopes.schemaPatterns); !ok || curRelPatternDirs != preGraph.relPatternDirsDigest {
-		return nil, false
+		return nil, nil, false
 	}
 
 	verifyResult := func(res *load.Result, checkParsedHashes bool, patterns []string, checkPatternDirs bool) bool {
@@ -2826,7 +2916,8 @@ func collectVerifiedLocalFiles(
 						}
 						if gm != "" {
 							cleanGM := filepath.Clean(gm)
-							if !verifiedManifests[cleanGM] {
+							if !verifiedModuleMeta[cleanGM] {
+								verifiedModuleMeta[cleanGM] = true
 								verifiedManifests[cleanGM] = true
 								if _, ok := verifyManifest(cleanGM, pkg.Module.Path, pkg.Module.GoVersion, true, true); !ok {
 									okAll = false
@@ -2839,7 +2930,8 @@ func collectVerifiedLocalFiles(
 							gm = filepath.Join(pkg.Module.Replace.Dir, "go.mod")
 						}
 						cleanGM := filepath.Clean(gm)
-						if !verifiedManifests[cleanGM] {
+						if !verifiedModuleMeta[cleanGM] {
+							verifiedModuleMeta[cleanGM] = true
 							verifiedManifests[cleanGM] = true
 							if _, ok := verifyManifest(cleanGM, "", pkg.Module.Replace.GoVersion, false, true); !ok {
 								okAll = false
@@ -2893,11 +2985,11 @@ func collectVerifiedLocalFiles(
 	}
 
 	if !verifyResult(routeRes, true, scopes.routePatterns, true) {
-		return nil, false
+		return nil, nil, false
 	}
 	if schemaRes != routeRes {
 		if !verifyResult(schemaRes, true, scopes.schemaPatterns, true) {
-			return nil, false
+			return nil, nil, false
 		}
 	}
 	for _, res := range allResults {
@@ -2905,7 +2997,7 @@ func collectVerifiedLocalFiles(
 			continue
 		}
 		if !verifyResult(res, false, nil, false) {
-			return nil, false
+			return nil, nil, false
 		}
 	}
 
@@ -2934,43 +3026,65 @@ func collectVerifiedLocalFiles(
 			if activeRep != nil {
 				if activeRep.isLocal {
 					if loadedMod.Replace == nil || loadedMod.Replace.Version != "" || !sameCleanOrEvalPath(loadedMod.Replace.Dir, activeRep.dir) {
-						return nil, false
+						return nil, nil, false
 					}
 				} else {
 					if loadedMod.Replace == nil || loadedMod.Replace.Path != activeRep.newMod || loadedMod.Replace.Version != activeRep.newVer {
-						return nil, false
+						return nil, nil, false
 					}
 				}
 			} else if loadedMod.Replace != nil {
-				return nil, false
+				return nil, nil, false
 			}
 		}
 		for pp, want := range loadedNonMainPkgs {
 			got, ok := verifiedByImportPath[pp]
 			if !ok || !sameCleanOrEvalPath(want.Dir, got.Dir) || !sameResolvedModule(want.Module, got.Module) {
-				return nil, false
+				return nil, nil, false
 			}
 		}
 	}
+	candidateDirs, shieldGoMods, ok := collectImportCandidateDirs(
+		loadedPackagePaths,
+		allResults,
+		preGraph,
+		cleanGoroot,
+		evalGoroot,
+	)
+	if !ok {
+		return nil, nil, false
+	}
+	for _, gm := range shieldGoMods {
+		if !recordDigest(gm.path, gm.sum) {
+			return nil, nil, false
+		}
+		verifiedManifests[gm.path] = true
+	}
+
 	// Bracket all post-load `VerifyPatternClosure` queries against `verifiedManifests` and
 	// `verifiedAbsentManifests` to confirm no manifest appeared, vanished, or changed during
 	// closure verification.
 	for cleanGM := range verifiedManifests {
 		raw, ok := readRegularFileBytes(cleanGM)
 		if !ok || !recordDigest(cleanGM, sha256.Sum256(raw)) {
-			return nil, false
+			return nil, nil, false
 		}
 	}
 	for cleanAbsent := range verifiedAbsentManifests {
 		if inspectOptionalManifest(cleanAbsent).kind != metaFileAbsent {
-			return nil, false
+			return nil, nil, false
+		}
+	}
+	for cleanAbsent := range verifiedAbsentGoMods {
+		if inspectGoModManifest(cleanAbsent).kind != metaFileAbsent {
+			return nil, nil, false
 		}
 	}
 	if inspectVendorDir(preGraph.vendorDirPath) != preGraph.vendorDirState {
-		return nil, false
+		return nil, nil, false
 	}
 	if curRelPatternDirs, ok := computeRelPatternDirsDigest(targetDir, scopes.routePatterns, scopes.schemaPatterns); !ok || curRelPatternDirs != preGraph.relPatternDirsDigest {
-		return nil, false
+		return nil, nil, false
 	}
 
 	for clean, sum := range parsedRawHashes {
@@ -2978,7 +3092,7 @@ func collectVerifiedLocalFiles(
 			continue
 		}
 		if !recordDigest(clean, sum) {
-			return nil, false
+			return nil, nil, false
 		}
 	}
 
@@ -2992,7 +3106,238 @@ func collectVerifiedLocalFiles(
 		}
 		return out[i].Sha256 < out[j].Sha256
 	})
-	return out, true
+	return out, candidateDirs, true
+}
+
+type shieldGoMod struct {
+	path string
+	sum  [32]byte
+}
+
+// collectImportCandidateDirs returns every competing local import candidate directory of the
+// loaded packages, after proving each one holds no `.go` file, plus the digest of every nested
+// `go.mod` that removed a would-be candidate from its module.
+//
+// `cmd/go` resolves an import path by asking every module whose path prefixes it, and reports
+// `ambiguous import` when more than one candidate directory holds a `.go` file. That test ignores
+// build constraints and the `_`/`.` name prefixes: any directory entry named `*.go` that is (or
+// links to) a regular file counts. In a local module tree (a main module or a local replacement)
+// a directory below the module root that holds its own `go.mod` belongs to another module and is
+// not a candidate. In vendor mode the candidates are the main modules and `vendor/` alone.
+//
+// A clean load therefore proves that, while `go list` ran, every candidate directory other than
+// the one a package was loaded from held no `.go` file. Checking that again here, and having the
+// host check the returned directories once more before it caches, means a competing package
+// that was only missing while `go list` ran (and so hid an `ambiguous import`) cannot leave a
+// clean graph behind. Standard-library packages are resolved from GOROOT before any module is
+// consulted, so they have no competing candidates.
+//
+// The candidate roots are a superset of the modules `cmd/go` actually consults (a declared but
+// unrequired replacement is included), so this can only decline more often, never less.
+func collectImportCandidateDirs(
+	loadedPackagePaths []string,
+	allResults []*load.Result,
+	preGraph preLoadModuleGraph,
+	cleanGoroot string,
+	evalGoroot string,
+) ([]string, []shieldGoMod, bool) {
+	loadedDirs := make(map[string]map[string]bool)
+	stdPaths := make(map[string]bool)
+	loadedFromVendor := false
+	visited := make(map[*packages.Package]bool)
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if pkg == nil || visited[pkg] {
+			return
+		}
+		visited[pkg] = true
+		if pkg.PkgPath != "" && pkg.Dir != "" {
+			clean := filepath.Clean(pkg.Dir)
+			eval := ""
+			if resolved, err := filepath.EvalSymlinks(clean); err == nil {
+				eval = filepath.Clean(resolved)
+			}
+			if (cleanGoroot != "" && isPathUnderDir(clean, cleanGoroot)) ||
+				(evalGoroot != "" && isPathUnderDir(clean, evalGoroot)) {
+				stdPaths[pkg.PkgPath] = true
+			}
+			if preGraph.vendorDirPath != "" && isPathUnderDir(clean, preGraph.vendorDirPath) {
+				loadedFromVendor = true
+			}
+			set := loadedDirs[pkg.PkgPath]
+			if set == nil {
+				set = make(map[string]bool)
+				loadedDirs[pkg.PkgPath] = set
+			}
+			set[clean] = true
+			if eval != "" {
+				set[eval] = true
+			}
+		}
+		for _, imp := range pkg.Imports {
+			visit(imp)
+		}
+	}
+	for _, res := range allResults {
+		if res == nil {
+			continue
+		}
+		for _, pkg := range res.Packages {
+			visit(pkg)
+		}
+	}
+
+	type candidateRoot struct {
+		modPath string
+		dir     string
+		// local is `cmd/go`'s `isLocal`: nested `go.mod` files split the tree into modules.
+		local bool
+	}
+	roots := make([]candidateRoot, 0, len(preGraph.mainModuleRoots)+len(preGraph.localReplaceRoots)+1)
+	for _, mr := range preGraph.mainModuleRoots {
+		roots = append(roots, candidateRoot{modPath: mr.modPath, dir: mr.dir, local: true})
+	}
+	// A package loaded from `vendor/` proves vendor mode, where replacements are never
+	// consulted. Otherwise keep them, even when vendor mode was predicted.
+	if !(preGraph.vendorMode && loadedFromVendor) {
+		for _, rr := range preGraph.localReplaceRoots {
+			roots = append(roots, candidateRoot{modPath: rr.modPath, dir: rr.dir, local: true})
+		}
+	}
+	if preGraph.vendorMode && preGraph.vendorDirPath != "" {
+		roots = append(roots, candidateRoot{modPath: "", dir: preGraph.vendorDirPath, local: false})
+	}
+
+	candidates := make(map[string]bool)
+	shields := make(map[string][32]byte)
+	for _, pkgPath := range loadedPackagePaths {
+		if pkgPath == "" || pkgPath == "command-line-arguments" || pkgPath == "unsafe" || pkgPath == "C" || stdPaths[pkgPath] {
+			continue
+		}
+		loaded := loadedDirs[pkgPath]
+		for _, root := range roots {
+			rel := ""
+			switch {
+			case root.modPath == "":
+				rel = pkgPath
+			case pkgPath == root.modPath:
+			case strings.HasPrefix(pkgPath, root.modPath+"/"):
+				rel = pkgPath[len(root.modPath)+1:]
+			default:
+				continue
+			}
+			cand := filepath.Clean(filepath.Join(root.dir, filepath.FromSlash(rel)))
+			if loaded[cand] {
+				continue
+			}
+			if eval, err := filepath.EvalSymlinks(cand); err == nil && loaded[filepath.Clean(eval)] {
+				continue
+			}
+			if candidates[cand] {
+				continue
+			}
+			shielded := false
+			exists := true
+			cur := root.dir
+			for _, seg := range strings.Split(rel, "/") {
+				if seg == "" {
+					continue
+				}
+				if seg == "." || seg == ".." {
+					return nil, nil, false
+				}
+				cur = filepath.Join(cur, seg)
+				fi, err := os.Lstat(cur)
+				if err != nil {
+					if os.IsNotExist(err) {
+						exists = false
+						break
+					}
+					return nil, nil, false
+				}
+				if fi.Mode()&os.ModeSymlink != 0 {
+					return nil, nil, false
+				}
+				if !fi.IsDir() {
+					exists = false
+					break
+				}
+				if !root.local {
+					continue
+				}
+				gm := filepath.Join(cur, "go.mod")
+				st := inspectGoModManifest(gm)
+				switch st.kind {
+				case metaFileInvalid:
+					return nil, nil, false
+				case metaFileRegular:
+					shields[gm] = st.sum
+					shielded = true
+				}
+				if shielded {
+					break
+				}
+			}
+			if shielded {
+				continue
+			}
+			if exists {
+				hasGo, ok := dirHasAnyGoEntry(cand)
+				if !ok || hasGo {
+					return nil, nil, false
+				}
+			}
+			candidates[cand] = true
+		}
+	}
+
+	dirs := make([]string, 0, len(candidates))
+	for d := range candidates {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	shieldList := make([]shieldGoMod, 0, len(shields))
+	for p, sum := range shields {
+		shieldList = append(shieldList, shieldGoMod{path: p, sum: sum})
+	}
+	sort.Slice(shieldList, func(i, j int) bool { return shieldList[i].path < shieldList[j].path })
+	return dirs, shieldList, true
+}
+
+// dirHasAnyGoEntry reports whether `dir` holds a directory entry named `*.go` that is not a
+// directory, matching `cmd/go`'s `IsDirWithGoFiles` (no build constraints, no `_`/`.` filter).
+// A missing or non-directory `dir` holds none. Entries that are neither directories nor regular
+// files (dangling links, FIFOs) count as present, which can only decline caching.
+func dirHasAnyGoEntry(dir string) (bool, bool) {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, true
+		}
+		return false, false
+	}
+	if !fi.IsDir() {
+		return false, true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, false
+	}
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		if entry.IsDir() {
+			continue
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			if fi, err := os.Stat(filepath.Join(dir, entry.Name())); err == nil && fi.IsDir() {
+				continue
+			}
+		}
+		return true, true
+	}
+	return false, true
 }
 
 func loadedModulesOf(results ...*load.Result) []string {

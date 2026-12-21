@@ -316,6 +316,8 @@ pub(crate) struct GoExtractOutput {
     pub(crate) loaded_has_adjusted_positions: bool,
     pub(crate) loaded_vendor_dir_present: Option<bool>,
     pub(crate) loaded_rel_pattern_dirs_digest: String,
+    /// Competing local import candidate directories `goextract` proved free of `.go` files.
+    pub(crate) loaded_import_candidate_dirs: Vec<String>,
     pub(crate) env_bracket_valid: bool,
 }
 
@@ -361,6 +363,8 @@ struct GoExtractWire {
     loaded_vendor_dir_present: Option<bool>,
     #[serde(default)]
     loaded_rel_pattern_dirs_digest: String,
+    #[serde(default)]
+    loaded_import_candidate_dirs: Vec<String>,
     routes: Vec<facts::RouteFact>,
     schemas: Vec<facts::SchemaFact>,
     diagnostics: Vec<facts::DiagnosticFact>,
@@ -392,6 +396,7 @@ impl From<GoExtractWire> for GoExtractOutput {
             loaded_has_adjusted_positions: wire.loaded_has_adjusted_positions,
             loaded_vendor_dir_present: wire.loaded_vendor_dir_present,
             loaded_rel_pattern_dirs_digest: wire.loaded_rel_pattern_dirs_digest,
+            loaded_import_candidate_dirs: wire.loaded_import_candidate_dirs,
             env_bracket_valid: false,
         }
     }
@@ -1542,12 +1547,13 @@ fn finish_linux_drains_after_kill(
 ///   on named FIFOs for both direct descendants and reparented pipe-holders even under Yama
 ///   `ptrace_scope = 1`.
 /// - When `wchan` is unavailable (`CONFIG_KALLSYMS=n` or `allow_wchan = false`) under Yama
-///   `ptrace_scope >= 1`, `/proc/<pid>/task/<tid>/syscall` (`PTRACE_MODE_ATTACH`) remains readable
+///   `ptrace_scope = 1`, `/proc/<pid>/task/<tid>/syscall` (`PTRACE_MODE_ATTACH`) remains readable
 ///   for all descendants of this process — including reparented `go list` / wrapper descendants
 ///   inside `goextract`, because `goextract/subreaper_linux.go` marks the short-lived `goextract`
 ///   child itself as a subreaper. Non-`goextract` commands (`go env`, `go version`, `go build`,
 ///   `cc`) that double-fork an orphan blocked in `open(2)` outside this process tree require
-///   readable `wchan` or `ptrace_scope = 0` for syscall inspection.
+///   readable `wchan` or `ptrace_scope = 0` for syscall inspection (and stricter Yama levels `2`
+///   and `3` disallow unprivileged `PTRACE_MODE_ATTACH` altogether).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines)]
 fn run_command_with_linux_fifo_guard_inner(

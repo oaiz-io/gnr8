@@ -1798,13 +1798,14 @@ func TestCollectPatternDirsPartialWildcardAndSeparateScopeVerification(t *testin
 	if !okMerge {
 		t.Fatal("expected parsed hash merge ok")
 	}
-	if _, ok := collectVerifiedLocalFiles(
+	if _, _, ok := collectVerifiedLocalFiles(
 		app,
 		goroot,
 		"",
 		effEnv,
 		buildCtx,
 		rawHashes,
+		loadedPackagePathsOf([]*load.Result{routeRes, schemaResMissingPkg2}...),
 		scopes,
 		preGraph,
 		routeRes,
@@ -1835,13 +1836,14 @@ func TestCollectPatternDirsPartialWildcardAndSeparateScopeVerification(t *testin
 		schemaPatterns:       []string{"./pkg..."},
 	}
 	preFullGraph := collectPreLoadModuleGraph(app, fullScopes)
-	files, ok := collectVerifiedLocalFiles(
+	files, _, ok := collectVerifiedLocalFiles(
 		app,
 		goroot,
 		"",
 		effEnv,
 		buildCtx,
 		rawFull,
+		loadedPackagePathsOf([]*load.Result{fullRes}...),
 		fullScopes,
 		preFullGraph,
 		fullRes,
@@ -1865,13 +1867,14 @@ func TestCollectPatternDirsPartialWildcardAndSeparateScopeVerification(t *testin
 	if err := os.WriteFile(cPath, []byte("int x(void) { return 0; }\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := collectVerifiedLocalFiles(
+	if _, _, ok := collectVerifiedLocalFiles(
 		app,
 		goroot,
 		"",
 		effEnv,
 		buildCtx,
 		rawFull,
+		loadedPackagePathsOf([]*load.Result{fullRes}...),
 		packageScopes{
 			includeLoadedModules: true,
 			goroot:               goroot,
@@ -2101,7 +2104,7 @@ func TestR32OverlappingReplaceSubpackageSeparateScopesMissingGoDirectiveAndTestC
 			t.Fatal("mergeParsedFileHashes failed")
 		}
 		// Window B: pkg2 is still a symlink at verification time -> must decline caching.
-		if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preGraph, routeRes, schemaRes, []*load.Result{routeRes, schemaRes}); ok {
+		if _, _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, loadedPackagePathsOf([]*load.Result{routeRes, schemaRes}...), scopes, preGraph, routeRes, schemaRes, []*load.Result{routeRes, schemaRes}); ok {
 			t.Fatal("symlinked imported pkg2 must decline caching even before restoration (Window B)")
 		}
 		// Window A: restore pkg2 to a real directory before verification -> must decline caching.
@@ -2114,7 +2117,7 @@ func TestR32OverlappingReplaceSubpackageSeparateScopesMissingGoDirectiveAndTestC
 		if err := os.WriteFile(filepath.Join(pkg2Path, "b.go"), bSrc, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preGraph, routeRes, schemaRes, []*load.Result{routeRes, schemaRes}); ok {
+		if _, _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, loadedPackagePathsOf([]*load.Result{routeRes, schemaRes}...), scopes, preGraph, routeRes, schemaRes, []*load.Result{routeRes, schemaRes}); ok {
 			t.Fatal("restored pkg2 omitted from schemaRes root packages must decline caching (Window A)")
 		}
 	}
@@ -2161,7 +2164,7 @@ func TestR32OverlappingReplaceSubpackageSeparateScopesMissingGoDirectiveAndTestC
 			t.Fatal(err)
 		}
 		_, rawHashes, _ := mergeParsedFileHashes(res)
-		if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preGraph, res, res, []*load.Result{res}); ok {
+		if _, _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, loadedPackagePathsOf([]*load.Result{res}...), scopes, preGraph, res, res, []*load.Result{res}); ok {
 			t.Fatal("missing go directive restored after go 1.22 load must fail collectVerifiedLocalFiles")
 		}
 	}
@@ -2216,7 +2219,7 @@ func TestR32OverlappingReplaceSubpackageSeparateScopesMissingGoDirectiveAndTestC
 			t.Fatal(err)
 		}
 		_, rawHashes, _ := mergeParsedFileHashes(res)
-		if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preGraph, res, res, []*load.Result{res}); ok {
+		if _, _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, loadedPackagePathsOf([]*load.Result{res}...), scopes, preGraph, res, res, []*load.Result{res}); ok {
 			t.Fatal("restored case-insensitive test collision must fail collectVerifiedLocalFiles")
 		}
 	}
@@ -2520,7 +2523,7 @@ func TestR35QuotedIgnoreAndManifestVerification(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, rawHashes, _ := mergeParsedFileHashes(res)
-	if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preGraph, res, res, []*load.Result{res}); !ok {
+	if _, _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, loadedPackagePathsOf([]*load.Result{res}...), scopes, preGraph, res, res, []*load.Result{res}); !ok {
 		t.Fatal("dependency-free module with vendor/v.go and legitimately absent vendor/modules.txt must verify cleanly")
 	}
 
@@ -2533,7 +2536,7 @@ func TestR35QuotedIgnoreAndManifestVerification(t *testing.T) {
 	if err := os.Remove(filepath.Join(app, "go.sum")); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preWithSum, res, res, []*load.Result{res}); ok {
+	if _, _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, loadedPackagePathsOf([]*load.Result{res}...), scopes, preWithSum, res, res, []*load.Result{res}); ok {
 		t.Fatal("go.sum removed after pre-load must fail collectVerifiedLocalFiles")
 	}
 
@@ -2551,7 +2554,7 @@ func TestR35QuotedIgnoreAndManifestVerification(t *testing.T) {
 	if err := os.WriteFile(modTxt, []byte("## explicit; go 1.25\n# changed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, explicitVendorScopes, preExplicitVendor, res, res, []*load.Result{res}); ok {
+	if _, _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, loadedPackagePathsOf([]*load.Result{res}...), explicitVendorScopes, preExplicitVendor, res, res, []*load.Result{res}); ok {
 		t.Fatal("vendor/modules.txt modified under explicit -mod=vendor must fail collectVerifiedLocalFiles")
 	}
 }
@@ -2652,7 +2655,7 @@ func TestLoadedVendorDirPresenceAndRelPatternDirsDigest(t *testing.T) {
 	if err := os.Remove(filepath.Join(app, "vendor")); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preVendor, res, res, []*load.Result{res}); ok {
+	if _, _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, loadedPackagePathsOf([]*load.Result{res}...), scopes, preVendor, res, res, []*load.Result{res}); ok {
 		t.Fatal("removing empty vendor/ after pre-load must fail collectVerifiedLocalFiles")
 	}
 
@@ -2687,7 +2690,7 @@ func TestLoadedVendorDirPresenceAndRelPatternDirsDigest(t *testing.T) {
 	if err := os.Remove(filepath.Join(app, "extra")); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawExtraHashes, extraScopes, preExtra, resExtra, resExtra, []*load.Result{resExtra}); ok {
+	if _, _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawExtraHashes, loadedPackagePathsOf([]*load.Result{resExtra}...), extraScopes, preExtra, resExtra, resExtra, []*load.Result{resExtra}); ok {
 		t.Fatal("removing ./extra/ after pre-load must fail collectVerifiedLocalFiles")
 	}
 
