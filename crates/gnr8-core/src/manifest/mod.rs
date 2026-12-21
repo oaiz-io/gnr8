@@ -205,13 +205,78 @@ pub fn blake3_file(path: &Path) -> Result<(u64, String), std::io::Error> {
     })
     .map_err(|err| std::io::Error::other(err.to_string()))?;
 
+    Ok((len, fold_file_block_digests(len, &digests)))
+}
+
+/// Same two-level block digest as [`blake3_file`], computed directly from an already-open regular
+/// file handle without re-opening its path (avoiding symlink/replacement races on the path).
+pub(crate) fn blake3_open_file(file: &std::fs::File) -> Result<(u64, String), std::io::Error> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cannot hash non-regular file",
+        ));
+    }
+    let len = meta.len();
+    let blocks: Vec<(u64, usize)> = (0..len.div_ceil(FILE_BLOCK_BYTES))
+        .map(|block| {
+            let offset = block * FILE_BLOCK_BYTES;
+            let length = FILE_BLOCK_BYTES.min(len - offset);
+            (offset, usize::try_from(length).unwrap_or(usize::MAX))
+        })
+        .collect();
+
+    #[cfg(unix)]
+    let digests = {
+        use std::os::unix::fs::FileExt as _;
+        crate::parallel::map_ordered_blocks(&blocks, |(offset, length)| {
+            let mut block = vec![0u8; *length];
+            file.read_exact_at(&mut block, *offset)
+                .map_err(|source| crate::CoreError::Io {
+                    message: format!("failed to read open file to identify it: {source}"),
+                })?;
+            Ok(blake3::hash(&block))
+        })
+        .map_err(|err| std::io::Error::other(err.to_string()))?
+    };
+
+    #[cfg(not(unix))]
+    let digests = {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let mut reader = file.try_clone()?;
+        reader.seek(SeekFrom::Start(0))?;
+        let mut out = Vec::with_capacity(blocks.len());
+        for (_, length) in &blocks {
+            let mut block = vec![0u8; *length];
+            reader.read_exact(&mut block)?;
+            out.push(blake3::hash(&block));
+        }
+        let mut trailing = [0u8; 1];
+        if reader.read(&mut trailing)? != 0 {
+            return Err(std::io::Error::other(
+                "file grew while computing content digest",
+            ));
+        }
+        out
+    };
+
+    if file.metadata()?.len() != len {
+        return Err(std::io::Error::other(
+            "file length changed while computing content digest",
+        ));
+    }
+    Ok((len, fold_file_block_digests(len, &digests)))
+}
+
+fn fold_file_block_digests(len: u64, digests: &[blake3::Hash]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"gnr8-file-blocks-v1\n");
     hasher.update(&len.to_le_bytes());
-    for digest in &digests {
+    for digest in digests {
         hasher.update(digest.as_bytes());
     }
-    Ok((len, hasher.finalize().to_hex().to_string()))
+    hasher.finalize().to_hex().to_string()
 }
 
 fn io_error(path: &Path) -> impl Fn(std::io::Error) -> crate::CoreError + '_ {
@@ -585,6 +650,29 @@ mod tests {
 
         assert!(!interrupted.exists());
         assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn blake3_open_file_matches_blake3_file_across_block_boundaries() {
+        let root = temp_root("blake3-open-file");
+        std::fs::create_dir_all(&root).unwrap();
+        for (name, len) in [
+            ("empty.bin", 0usize),
+            ("small.bin", 27),
+            ("exact-block.bin", 256 * 1024),
+            ("multi-block.bin", 256 * 1024 * 2 + 137),
+        ] {
+            let path = root.join(name);
+            let data: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i.wrapping_mul(31).wrapping_add(7)) % 251).unwrap())
+                .collect();
+            std::fs::write(&path, &data).unwrap();
+            let by_path = super::blake3_file(&path).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let by_handle = super::blake3_open_file(&file).unwrap();
+            assert_eq!(by_handle, by_path, "mismatch for {name} ({len} bytes)");
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 }

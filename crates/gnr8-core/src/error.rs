@@ -68,26 +68,27 @@ pub enum CoreError {
         stderr: String,
     },
 
-    /// A `go env` reading could not be matched to the settings that were requested.
+    /// A `go env -json` reading could not be matched to the settings that were requested.
     ///
-    /// `go env NAME...` prints exactly one line per requested setting, in the order requested, and
-    /// an UNSET setting prints an EMPTY line. That correspondence is the only thing that says which
-    /// value is which, so a reading with a different number of lines cannot be interpreted at all.
-    /// Raised instead of guessing: a misread here silently pins the `goextract` build to another
-    /// setting's value (issue #79 — an unset `GOTOOLCHAIN` read as `CGO_ENABLED`'s `1`, which
-    /// `go build` then rejects as `invalid GOTOOLCHAIN "1"`).
+    /// `go env -json NAME...` returns a JSON object containing one string value per requested
+    /// setting. Raised instead of guessing when the output is malformed or omits requested keys:
+    /// a misread here silently pins the `goextract` build to another setting's value (issue #79 —
+    /// an unset `GOTOOLCHAIN` read as `CGO_ENABLED`'s `1`, which `go build` then rejects as
+    /// `invalid GOTOOLCHAIN "1"`). `stdout` carries a redacted summary so credentials in download
+    /// settings such as `GOPROXY` or `GOAUTH` never leak into diagnostics.
     #[error(
-        "`go env {requested}` returned {found} value line(s) for {expected} requested setting(s), \
-         so the reading cannot be matched to the settings that produced it. Output was:\n{stdout}"
+        "`go env -json {requested}` provided {found} valid setting(s) for {expected} requested \
+         setting(s), so the reading cannot be matched to the settings that produced it. Summary: \
+         {stdout}"
     )]
     GoEnvUnreadable {
         /// The settings that were requested, space-separated and in the order requested.
         requested: String,
-        /// How many value lines the requested settings imply.
+        /// How many settings were requested.
         expected: usize,
-        /// How many value lines the reading actually carried.
+        /// How many valid string settings the reading actually carried.
         found: usize,
-        /// The verbatim `go env` standard output, so the mismatch is diagnosable.
+        /// A redacted summary of the `go env -json` standard output (keys/length only, no values).
         stdout: String,
     },
 
@@ -465,12 +466,12 @@ mod tests {
                 requested: "GOVERSION GOTOOLCHAIN".to_string(),
                 expected: 2,
                 found: 1,
-                stdout: "go1.26.5\n".to_string(),
+                stdout: "keys=[GOVERSION] (24 bytes)".to_string(),
             };
             let msg = err.to_string();
             assert!(msg.contains("GOVERSION GOTOOLCHAIN"), "{msg}");
-            assert!(msg.contains("1 value line(s) for 2"), "{msg}");
-            assert!(msg.contains("go1.26.5"), "{msg}");
+            assert!(msg.contains("1 valid setting(s) for 2"), "{msg}");
+            assert!(msg.contains("keys=[GOVERSION]"), "{msg}");
         }
 
         #[test]

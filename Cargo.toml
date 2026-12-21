@@ -63,8 +63,8 @@ same-file = "1.0"
 # rejected consistently before reaching case-insensitive or normalization-insensitive filesystems.
 unicode-normalization = "0.1"
 unicode-casefold = "0.2"
-# Atomic no-clobber rename is the commit primitive for staged generated files on Unix.
-rustix = { version = "1.1", features = ["fs", "pipe"] }
+# Atomic no-clobber rename, no-follow opens, and EUID trust checks on Unix.
+rustix = { version = "1.1", features = ["fs", "pipe", "process"] }
 # A focused Windows-only wrapper supplies MoveFileExW's atomic fail-if-destination-exists move on
 # filesystems that do not support hard links. windows-sys constants configure directory durability.
 atomicwrites = "0.4"

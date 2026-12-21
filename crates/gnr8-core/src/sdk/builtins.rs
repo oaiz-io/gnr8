@@ -420,7 +420,7 @@ impl SourceExec for GoGin {
         // cache means walking and hashing the analyzed module. Neither needs the other's answer, so
         // they are read at the same time.
         let (extractor, scope_digest) = crate::parallel::join(
-            || crate::analyze::helper::goextract_identity(&target),
+            || crate::analyze::helper::goextract_identity(&target, store),
             || Ok(go_gin_scope_digest(&resolved, cx)),
         )?;
         let cache_key = go_gin_cache_key(
@@ -5442,8 +5442,8 @@ mod tests {
     /// The toolchain the extractor runs under is still a key input in its own right.
     ///
     /// It decides which files the build constraints select and what stdlib type information comes
-    /// back, so a `GOOS`/`GOARCH`/`GOFLAGS`/`CGO_ENABLED`/`GOTOOLCHAIN` change must miss the cache
-    /// even when the same binary runs.
+    /// back, so a `GOOS`/`GOARCH`/`GOFLAGS`/`GOEXPERIMENT`/`GOFIPS140`/`GO111MODULE`/`CGO_ENABLED`/
+    /// `GOTOOLCHAIN`/arch-feature change must miss the cache even when the same binary runs.
     #[test]
     fn go_gin_cache_key_changes_with_the_toolchain_the_extractor_runs_under() {
         let cx = go_module_cx("cache-key-run-toolchain");
