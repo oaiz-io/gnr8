@@ -45,12 +45,13 @@ func Extract(res *load.Result, diags *diag.Accumulator) []facts.SchemaFact {
 			continue
 		}
 		scope := pkg.Types.Scope()
+		enumIndex := indexPackageEnumValues(scope)
 		for _, name := range scope.Names() {
 			named, ok := declaredNamed(scope.Lookup(name))
 			if !ok {
 				continue
 			}
-			if fact, ok := schemaFor(named, modulePath, res.Fset, scope, decoders, diags); ok {
+			if fact, ok := schemaFor(named, modulePath, res.Fset, enumIndex, decoders, diags); ok {
 				schemas = append(schemas, fact)
 			}
 		}
@@ -141,7 +142,7 @@ func schemaFor(
 	named *gotypes.Named,
 	modulePath string,
 	fset *token.FileSet,
-	scope *gotypes.Scope,
+	enumIndex map[*gotypes.TypeName][]string,
 	decoders map[*gotypes.TypeName][]string,
 	diags *diag.Accumulator,
 ) (facts.SchemaFact, bool) {
@@ -167,8 +168,8 @@ func schemaFor(
 	case *gotypes.Basic:
 		body := mapType(under, namedSchemaCtx(named, modulePath, fset, diags))
 		if under.Kind() == gotypes.String {
-			if values := enumValues(named, scope); len(values) > 0 {
-				body = facts.EnumType(values)
+			if values := enumIndex[named.Obj()]; len(values) > 0 {
+				body = facts.EnumType(append([]string(nil), values...))
 			}
 		}
 		return facts.SchemaFact{
@@ -1208,23 +1209,25 @@ func structHasPayloadTag(st *gotypes.Struct) bool {
 	return false
 }
 
-// enumValues collects the sorted-by-caller string const values whose type is the
-// given named string type, scanning the package scope (RESEARCH Pattern 6).
-func enumValues(named *gotypes.Named, scope *gotypes.Scope) []string {
-	values := make([]string, 0)
+// indexPackageEnumValues scans scope once and groups constant values by their
+// named type so every enum in the package resolves in O(1) instead of rescanning
+// and re-sorting scope.Names() per type. Preserves ExactString quote-trimming
+// semantics identically to the single-type scan.
+func indexPackageEnumValues(scope *gotypes.Scope) map[*gotypes.TypeName][]string {
+	byType := make(map[*gotypes.TypeName][]string)
 	for _, name := range scope.Names() {
 		c, ok := scope.Lookup(name).(*gotypes.Const)
 		if !ok {
 			continue
 		}
 		cn, ok := gotypes.Unalias(c.Type()).(*gotypes.Named)
-		if !ok || cn.Obj() != named.Obj() {
+		if !ok {
 			continue
 		}
 		// Const value is a quoted Go string literal; strip the quotes.
-		values = append(values, strings.Trim(c.Val().ExactString(), `"`))
+		byType[cn.Obj()] = append(byType[cn.Obj()], strings.Trim(c.Val().ExactString(), `"`))
 	}
-	return values
+	return byType
 }
 
 func embeddedStruct(t gotypes.Type) (*gotypes.Struct, bool) {
@@ -1578,26 +1581,31 @@ func typeNameMatches(obj *gotypes.TypeName, pkgPath string, name string) bool {
 	return obj.Pkg() != nil && obj.Pkg().Path() == pkgPath && obj.Name() == name
 }
 
-func hasJSONMethod(t gotypes.Type, name string) bool {
-	if methodSetHas(t, name) {
-		return true
-	}
+var (
+	jsonBytesSliceType = gotypes.NewSlice(gotypes.Typ[gotypes.Byte])
+	jsonErrorType      = gotypes.Universe.Lookup("error").Type()
+)
+
+func typeCanHaveMethods(t gotypes.Type) bool {
 	unaliased := gotypes.Unalias(t)
-	if _, ok := unaliased.(*gotypes.Pointer); ok {
+	if ptr, ok := unaliased.(*gotypes.Pointer); ok {
+		unaliased = gotypes.Unalias(ptr.Elem())
+	}
+	switch unaliased.(type) {
+	case *gotypes.Named, *gotypes.Struct, *gotypes.Interface, *gotypes.TypeParam:
+		return true
+	default:
 		return false
 	}
-	return methodSetHas(gotypes.NewPointer(t), name)
 }
 
-func methodSetHas(t gotypes.Type, name string) bool {
-	methodSet := gotypes.NewMethodSet(t)
-	for index := 0; index < methodSet.Len(); index++ {
-		method, ok := methodSet.At(index).Obj().(*gotypes.Func)
-		if ok && method.Name() == name && hasJSONMethodSignature(method, name) {
-			return true
-		}
+func hasJSONMethod(t gotypes.Type, name string) bool {
+	if !typeCanHaveMethods(t) {
+		return false
 	}
-	return false
+	obj, _, _ := gotypes.LookupFieldOrMethod(t, true, nil, name)
+	method, ok := obj.(*gotypes.Func)
+	return ok && hasJSONMethodSignature(method, name)
 }
 
 func hasJSONMethodSignature(method *gotypes.Func, name string) bool {
@@ -1605,19 +1613,17 @@ func hasJSONMethodSignature(method *gotypes.Func, name string) bool {
 	if !ok {
 		return false
 	}
-	bytesType := gotypes.NewSlice(gotypes.Typ[gotypes.Byte])
-	errorType := gotypes.Universe.Lookup("error").Type()
 	switch name {
 	case "MarshalJSON":
 		return signature.Params().Len() == 0 &&
 			signature.Results().Len() == 2 &&
-			gotypes.Identical(signature.Results().At(0).Type(), bytesType) &&
-			gotypes.Identical(signature.Results().At(1).Type(), errorType)
+			gotypes.Identical(signature.Results().At(0).Type(), jsonBytesSliceType) &&
+			gotypes.Identical(signature.Results().At(1).Type(), jsonErrorType)
 	case "UnmarshalJSON":
 		return signature.Params().Len() == 1 &&
 			signature.Results().Len() == 1 &&
-			gotypes.Identical(signature.Params().At(0).Type(), bytesType) &&
-			gotypes.Identical(signature.Results().At(0).Type(), errorType)
+			gotypes.Identical(signature.Params().At(0).Type(), jsonBytesSliceType) &&
+			gotypes.Identical(signature.Results().At(0).Type(), jsonErrorType)
 	default:
 		return false
 	}

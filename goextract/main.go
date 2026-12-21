@@ -5,7 +5,7 @@
 //
 // Usage:
 //
-//	goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>]
+//	goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>] [--compact]
 //
 // 02-01 extracts DTO struct/enum schemas + float64/free-form-map diagnostics.
 // Routes/handlers (02-02) and the Rust ApiGraph/inspect (02-03) build on this.
@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gnr8/goextract/internal/diag"
 	"github.com/gnr8/goextract/internal/facts"
@@ -28,7 +29,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>]")
+		fmt.Fprintln(os.Stderr, "usage: goextract <target-dir> [--route-package <pattern>] [--schema-package <pattern>] [--compact]")
 		os.Exit(1)
 	}
 	targetDir := os.Args[1]
@@ -47,6 +48,7 @@ func main() {
 type packageScopes struct {
 	routePatterns  []string
 	schemaPatterns []string
+	compact        bool
 }
 
 func parseScopes(args []string) (packageScopes, error) {
@@ -65,6 +67,8 @@ func parseScopes(args []string) (packageScopes, error) {
 				return scopes, fmt.Errorf("--schema-package requires a pattern")
 			}
 			scopes.schemaPatterns = append(scopes.schemaPatterns, args[i])
+		case "--compact":
+			scopes.compact = true
 		default:
 			return scopes, fmt.Errorf("unknown argument %q", args[i])
 		}
@@ -94,25 +98,43 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		addLoadDiagnostics(schemaRes, diags)
 	}
 
-	schemas := types.Extract(schemaRes, diags)
-
 	module := moduleOf(routeRes)
 	if module == "" {
 		module = moduleOf(schemaRes)
 	}
 
-	// Recognize the Gin route table, then enrich each route with handler-inferred
-	// request/response/param facts. buildRoutes owns the wiring + the per-route
-	// diagnostics (untyped query params, dynamic responses). Every fact is derived
-	// PURELY from Go code — there is no annotation source and no fallback path
-	// (AGENTS.md rules 1 & 3).
-	//
-	// The Analyzer carries the module prefix as per-invocation context (WR-03), so
-	// the analysis is reentrant rather than depending on process-global setup
-	// ordering. The analyzer keeps duplicate bare-name collisions so they can be
-	// reported after route recognition only when they affect a route (WR-02).
-	analyzer := handlers.NewAnalyzer(routeRes, module, diags)
-	recognized := routes.RecognizeWithDiagnostics(routeRes, diags)
+	// Schema extraction and route/handler indexing may only run concurrently when
+	// routeRes and schemaRes are distinct go/packages loads with disjoint go/types
+	// graphs. Sharing one go/types graph across goroutines races on lazy generic
+	// alias expansion inside go/types.Unalias.
+	var (
+		schemas    []facts.SchemaFact
+		analyzer   *handlers.Analyzer
+		recognized []routes.Route
+	)
+	if schemaRes == routeRes {
+		schemas = types.Extract(schemaRes, diags)
+		analyzer = handlers.NewAnalyzer(routeRes, module, diags)
+		recognized = routes.RecognizeWithDiagnostics(routeRes, diags)
+	} else {
+		typeDiags := diag.New()
+		routeDiags := diag.New()
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			schemas = types.Extract(schemaRes, typeDiags)
+		}()
+		go func() {
+			defer wg.Done()
+			analyzer = handlers.NewAnalyzer(routeRes, module, routeDiags)
+			recognized = routes.RecognizeWithDiagnostics(routeRes, routeDiags)
+		}()
+		wg.Wait()
+		mergeDiagnostics(diags, typeDiags)
+		mergeDiagnostics(diags, routeDiags)
+	}
+
 	analyzer.ReportRouteHandlerCollisions(recognized, diags)
 	routeFacts, syntheticSchemas := buildRoutes(analyzer, recognized, diags)
 	schemas = append(schemas, syntheticSchemas...)
@@ -131,7 +153,14 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		Diagnostics:        diags.Items(),
 	}
 
+	if scopes.compact {
+		return facts.MarshalCompact(doc, w)
+	}
 	return facts.Marshal(doc, w)
+}
+
+func mergeDiagnostics(dst, src *diag.Accumulator) {
+	dst.Append(src.Items())
 }
 
 // addLoadDiagnostics turns each per-package loader error into a diagnostic, naming the
@@ -164,38 +193,17 @@ func sameStrings(a, b []string) bool {
 // method/path/handler come from the route recognizer, the operationId is the
 // handler symbol, and the request body / responses / params come from analyzing
 // the handler body. There is no annotation source and no fallback anywhere.
+//
+// Route analysis runs serially on the loaded go/types graph because concurrent
+// calls to go/types.Unalias on lazily instantiated generic aliases race inside
+// the standard library's Alias.actual cache.
 func buildRoutes(analyzer *handlers.Analyzer, recognized []routes.Route, diags *diag.Accumulator) ([]facts.RouteFact, []facts.SchemaFact) {
 	out := make([]facts.RouteFact, 0, len(recognized))
 	schemas := []facts.SchemaFact{}
 	seenSchema := map[string]bool{}
 	for _, r := range recognized {
-		rf := facts.RouteFact{
-			Method: r.Method,
-			Path:   r.Path,
-			// operationId is derived deterministically from the handler symbol in
-			// code (e.g. "createGoal", "updateGoal") — there is no override source.
-			Handler:             r.Handler,
-			OperationID:         r.Handler,
-			Group:               r.Group,
-			Middleware:          r.Middleware,
-			Params:              []facts.ParamFact{},
-			Responses:           []facts.ResponseFact{},
-			RequestBodyRequired: true,
-			Span:                r.Span,
-		}
-
-		// Code-inferred request/response/param facts — the only source.
 		cf := analyzer.Analyze(r, diags)
-		// Handler doc-comment prose (rule 0.1 category 2): human words only. It cannot
-		// state or override any structural fact assembled above or below it.
-		rf.Summary = cf.Summary
-		rf.Description = cf.Description
-		rf.RequestBody = cf.RequestBody
-		rf.RequestBodyRequired = cf.RequestBodyRequired
-		rf.RequestBodyContentType = cf.RequestBodyContentType
-		rf.RequestBodyVariants = cf.RequestBodyVariants
-		rf.Responses = cf.Responses
-		rf.Params = mergeRoutePathParams(r.Path, r.Span, cf.Params)
+		out = append(out, buildRouteFact(r, cf))
 		for _, schema := range cf.Schemas {
 			if seenSchema[schema.ID] {
 				continue
@@ -203,10 +211,30 @@ func buildRoutes(analyzer *handlers.Analyzer, recognized []routes.Route, diags *
 			seenSchema[schema.ID] = true
 			schemas = append(schemas, schema)
 		}
-
-		out = append(out, rf)
 	}
 	return out, schemas
+}
+
+func buildRouteFact(r routes.Route, cf handlers.CodeFacts) facts.RouteFact {
+	return facts.RouteFact{
+		Method: r.Method,
+		Path:   r.Path,
+		// operationId is derived deterministically from the handler symbol in
+		// code (e.g. "createGoal", "updateGoal") — there is no override source.
+		Handler:                r.Handler,
+		OperationID:            r.Handler,
+		Group:                  r.Group,
+		Middleware:             r.Middleware,
+		Summary:                cf.Summary,
+		Description:            cf.Description,
+		RequestBody:            cf.RequestBody,
+		RequestBodyRequired:    cf.RequestBodyRequired,
+		RequestBodyContentType: cf.RequestBodyContentType,
+		RequestBodyVariants:    cf.RequestBodyVariants,
+		Responses:              cf.Responses,
+		Params:                 mergeRoutePathParams(r.Path, r.Span, cf.Params),
+		Span:                   r.Span,
+	}
 }
 
 func mergeRoutePathParams(path string, span facts.SourceSpan, params []facts.ParamFact) []facts.ParamFact {

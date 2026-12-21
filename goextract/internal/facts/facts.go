@@ -348,10 +348,22 @@ type SourceSpan struct {
 //   - Diagnostics by (File, Line, Message)
 //   - Routes by (Path, Method)
 func Marshal(doc GoFacts, w io.Writer) error {
+	return marshalDoc(doc, w, true)
+}
+
+// MarshalCompact writes the same deterministically sorted facts document without
+// indentation whitespace, for the private helper-to-host pipe transport.
+func MarshalCompact(doc GoFacts, w io.Writer) error {
+	return marshalDoc(doc, w, false)
+}
+
+func marshalDoc(doc GoFacts, w io.Writer, indent bool) error {
 	sortDoc(&doc)
 
 	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
+	if indent {
+		enc.SetIndent("", "  ")
+	}
 	// SetEscapeHTML(false) keeps message text (e.g. "->") readable and stable.
 	enc.SetEscapeHTML(false)
 	return enc.Encode(doc)
