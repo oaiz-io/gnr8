@@ -301,6 +301,8 @@ pub(crate) struct LoadedGoGraph {
     pub(crate) loaded_has_cgo: bool,
     pub(crate) loaded_has_embed: bool,
     pub(crate) loaded_has_adjusted_positions: bool,
+    pub(crate) loaded_vendor_dir_present: Option<bool>,
+    pub(crate) loaded_rel_pattern_dirs_digest: String,
     pub(crate) env_bracket_valid: bool,
 }
 
@@ -343,6 +345,8 @@ pub(crate) fn build_go_graph_with_package_scopes(
         loaded_has_cgo: extracted.loaded_has_cgo,
         loaded_has_embed: extracted.loaded_has_embed,
         loaded_has_adjusted_positions: extracted.loaded_has_adjusted_positions,
+        loaded_vendor_dir_present: extracted.loaded_vendor_dir_present,
+        loaded_rel_pattern_dirs_digest: extracted.loaded_rel_pattern_dirs_digest,
         env_bracket_valid: extracted.env_bracket_valid,
     })
 }

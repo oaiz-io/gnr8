@@ -1825,6 +1825,16 @@ func TestCollectPatternDirsPartialWildcardAndSeparateScopeVerification(t *testin
 		t.Fatal(err)
 	}
 	_, rawFull, _ := mergeParsedFileHashes(fullRes)
+	fullScopes := packageScopes{
+		includeLoadedModules: true,
+		goroot:               goroot,
+		hasGoRoot:            true,
+		gowork:               "off",
+		hasGoWork:            true,
+		routePatterns:        []string{"./pkg..."},
+		schemaPatterns:       []string{"./pkg..."},
+	}
+	preFullGraph := collectPreLoadModuleGraph(app, fullScopes)
 	files, ok := collectVerifiedLocalFiles(
 		app,
 		goroot,
@@ -1832,16 +1842,8 @@ func TestCollectPatternDirsPartialWildcardAndSeparateScopeVerification(t *testin
 		effEnv,
 		buildCtx,
 		rawFull,
-		packageScopes{
-			includeLoadedModules: true,
-			goroot:               goroot,
-			hasGoRoot:            true,
-			gowork:               "off",
-			hasGoWork:            true,
-			routePatterns:        []string{"./pkg..."},
-			schemaPatterns:       []string{"./pkg..."},
-		},
-		preGraph,
+		fullScopes,
+		preFullGraph,
 		fullRes,
 		fullRes,
 		[]*load.Result{fullRes},
@@ -2551,5 +2553,175 @@ func TestR35QuotedIgnoreAndManifestVerification(t *testing.T) {
 	}
 	if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, explicitVendorScopes, preExplicitVendor, res, res, []*load.Result{res}); ok {
 		t.Fatal("vendor/modules.txt modified under explicit -mod=vendor must fail collectVerifiedLocalFiles")
+	}
+}
+
+func TestLoadedVendorDirPresenceAndRelPatternDirsDigest(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	if err := os.MkdirAll(app, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "go.mod"), []byte("module example.org/app\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "a.go"), []byte("package app\n\ntype A struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+
+	runDoc := func(routePats, schemaPats []string) facts.GoFacts {
+		t.Helper()
+		f, err := os.CreateTemp(root, "doc-*.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := run(app, packageScopes{
+			routePatterns:        routePats,
+			schemaPatterns:       schemaPats,
+			includeLoadedModules: true,
+			compact:              true,
+			goroot:               goroot,
+			hasGoRoot:            true,
+			gowork:               "off",
+			hasGoWork:            true,
+			goflags:              "",
+			hasGoFlags:           true,
+		}, f); err != nil {
+			t.Fatalf("run: %v", err)
+		}
+		raw, err := os.ReadFile(f.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc facts.GoFacts
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+
+	// 1. No vendor/ directory -> LoadedVendorDirPresent = false, and LoadedRelPatternDirsDigest
+	//    matches computeRelPatternDirsDigest.
+	docNoVendor := runDoc([]string{"."}, []string{"."})
+	if docNoVendor.LoadedVendorDirPresent == nil || *docNoVendor.LoadedVendorDirPresent {
+		t.Fatalf("expected LoadedVendorDirPresent=false without vendor/, got %v", docNoVendor.LoadedVendorDirPresent)
+	}
+	wantPatDot, ok := computeRelPatternDirsDigest(app, []string{"."}, []string{"."})
+	if !ok || docNoVendor.LoadedRelPatternDirsDigest != wantPatDot {
+		t.Fatalf("LoadedRelPatternDirsDigest=%q, want %q", docNoVendor.LoadedRelPatternDirsDigest, wantPatDot)
+	}
+
+	// 2. Empty vendor/ directory in a dependency-free module -> LoadedVendorDirPresent = true.
+	if err := os.MkdirAll(filepath.Join(app, "vendor"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	docEmptyVendor := runDoc([]string{"."}, []string{"."})
+	if docEmptyVendor.LoadedVendorDirPresent == nil || !*docEmptyVendor.LoadedVendorDirPresent {
+		t.Fatalf("expected LoadedVendorDirPresent=true with empty vendor/, got %v", docEmptyVendor.LoadedVendorDirPresent)
+	}
+
+	// 3. Removing empty vendor/ between pre-load and collectVerifiedLocalFiles MUST fail verification.
+	scopes := packageScopes{
+		routePatterns:        []string{"."},
+		schemaPatterns:       []string{"."},
+		includeLoadedModules: true,
+		goroot:               goroot,
+		hasGoRoot:            true,
+		gowork:               "off",
+		hasGoWork:            true,
+		goflags:              "",
+		hasGoFlags:           true,
+	}
+	effEnv := buildEffectiveGoEnv(scopes)
+	buildCtx, err := load.QueryBuildContext(app, effEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	preVendor := collectPreLoadModuleGraph(app, scopes)
+	res, err := load.LoadWithEnv(app, effEnv, true, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rawHashes, _ := mergeParsedFileHashes(res)
+	if err := os.Remove(filepath.Join(app, "vendor")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preVendor, res, res, []*load.Result{res}); ok {
+		t.Fatal("removing empty vendor/ after pre-load must fail collectVerifiedLocalFiles")
+	}
+
+	// 4. Relative pattern dir digest distinguishes missing, empty dir, regular file, dangling
+	//    symlink, and symlink-to-dir, and temporary creation of ./extra/ changes the reported digest.
+	extraPats := []string{".", "./extra/..."}
+	dMissing, ok := computeRelPatternDirsDigest(app, extraPats, extraPats)
+	if !ok {
+		t.Fatal("missing extra/ must digest cleanly")
+	}
+	if err := os.MkdirAll(filepath.Join(app, "extra"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dDir, ok := computeRelPatternDirsDigest(app, extraPats, extraPats)
+	if !ok || dDir == dMissing {
+		t.Fatalf("empty extra/ digest must differ from missing: missing=%q dir=%q", dMissing, dDir)
+	}
+	docWithExtra := runDoc(extraPats, extraPats)
+	if docWithExtra.LoadedRelPatternDirsDigest != dDir {
+		t.Fatalf("LoadedRelPatternDirsDigest with empty extra/ = %q, want %q", docWithExtra.LoadedRelPatternDirsDigest, dDir)
+	}
+	// Removing extra/ after pre-load must fail collectVerifiedLocalFiles.
+	extraScopes := scopes
+	extraScopes.routePatterns = extraPats
+	extraScopes.schemaPatterns = extraPats
+	preExtra := collectPreLoadModuleGraph(app, extraScopes)
+	resExtra, err := load.LoadWithEnv(app, effEnv, true, extraPats...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rawExtraHashes, _ := mergeParsedFileHashes(resExtra)
+	if err := os.Remove(filepath.Join(app, "extra")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawExtraHashes, extraScopes, preExtra, resExtra, resExtra, []*load.Result{resExtra}); ok {
+		t.Fatal("removing ./extra/ after pre-load must fail collectVerifiedLocalFiles")
+	}
+
+	if err := os.WriteFile(filepath.Join(app, "extra"), []byte("file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dFile, ok := computeRelPatternDirsDigest(app, extraPats, extraPats)
+	if !ok || dFile == dMissing || dFile == dDir {
+		t.Fatalf("file extra digest must be distinct: %q", dFile)
+	}
+	if err := os.Remove(filepath.Join(app, "extra")); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(filepath.Join(root, "does-not-exist"), filepath.Join(app, "extra")); err != nil {
+			t.Fatal(err)
+		}
+		dDangling, ok := computeRelPatternDirsDigest(app, extraPats, extraPats)
+		if !ok || dDangling == dMissing || dDangling == dDir || dDangling == dFile {
+			t.Fatalf("dangling symlink extra digest must be distinct: %q", dDangling)
+		}
+		realTarget := filepath.Join(root, "real-extra")
+		if err := os.MkdirAll(realTarget, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(app, "extra")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realTarget, filepath.Join(app, "extra")); err != nil {
+			t.Fatal(err)
+		}
+		dSymDir, ok := computeRelPatternDirsDigest(app, extraPats, extraPats)
+		if !ok || dSymDir == dDangling || dSymDir == dDir {
+			t.Fatalf("symlink-to-dir extra digest must be distinct: %q", dSymDir)
+		}
 	}
 }

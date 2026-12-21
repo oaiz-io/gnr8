@@ -249,6 +249,15 @@ const (
 	metaFileInvalid
 )
 
+type vendorDirKind uint8
+
+const (
+	vendorDirInvalid vendorDirKind = iota
+	vendorDirAbsent
+	vendorDirDir
+	vendorDirNonDir
+)
+
 type metaFileState struct {
 	kind metaFileKind
 	sum  [32]byte
@@ -269,7 +278,11 @@ type remoteGraphModule struct {
 
 type preLoadModuleGraph struct {
 	vendorMode            bool
+	vendorDirPath         string
+	vendorDirState        vendorDirKind
 	vendorModulesTxtPath  string
+	relPatternDirsDigest  string
+	relPatternDirsOK      bool
 	rootGoModPath         string
 	rootGoSumPath         string
 	goWorkPath            string
@@ -281,6 +294,100 @@ type preLoadModuleGraph struct {
 	preLoadUnpackedMod    map[string]metaFileState
 	preLoadManifestHashes map[string][32]byte
 	preLoadManifestStates map[string]metaFileState
+}
+
+func inspectVendorDir(path string) vendorDirKind {
+	if path == "" {
+		return vendorDirInvalid
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return vendorDirAbsent
+		}
+		return vendorDirInvalid
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return vendorDirInvalid
+	}
+	if fi.IsDir() {
+		return vendorDirDir
+	}
+	if fi.Mode().IsRegular() {
+		return vendorDirNonDir
+	}
+	return vendorDirInvalid
+}
+
+// computeRelPatternDirsDigest matches the Rust host's `relative_pattern_dir_presence_digest`
+// byte-for-byte so temporary creation, deletion, or retargeting of fixed relative-pattern
+// directories (such as `./extra/...`) during extraction cannot be hidden by a matching host
+// before/after snapshot.
+func computeRelPatternDirsDigest(targetDir string, routePatterns, schemaPatterns []string) (string, bool) {
+	h := sha256.New()
+	_, _ = h.Write([]byte("gnr8-go-rel-pattern-dirs-v1\x00"))
+	groups := []struct {
+		tag      string
+		patterns []string
+	}{
+		{"routes\x00", routePatterns},
+		{"schemas\x00", schemaPatterns},
+	}
+	for _, g := range groups {
+		_, _ = h.Write([]byte(g.tag))
+		for _, pattern := range g.patterns {
+			rel, ok := strings.CutPrefix(pattern, "./")
+			if !ok {
+				continue
+			}
+			head := rel
+			if idx := strings.Index(rel, "..."); idx >= 0 {
+				head = rel[:idx]
+			}
+			cur := targetDir
+			for _, seg := range strings.Split(head, "/") {
+				if seg == "" || seg == "." {
+					continue
+				}
+				if seg == ".." {
+					return "", false
+				}
+				cur = filepath.Join(cur, seg)
+				fi, err := os.Lstat(cur)
+				var code byte
+				if err != nil {
+					if !os.IsNotExist(err) {
+						return "", false
+					}
+					code = 0
+				} else if fi.Mode()&os.ModeSymlink != 0 {
+					target, serr := os.Stat(cur)
+					if serr != nil {
+						if !os.IsNotExist(serr) {
+							return "", false
+						}
+						code = 5
+					} else if target.IsDir() {
+						code = 3
+					} else if target.Mode().IsRegular() {
+						code = 4
+					} else {
+						return "", false
+					}
+				} else if fi.IsDir() {
+					code = 1
+				} else if fi.Mode().IsRegular() {
+					code = 2
+				} else {
+					return "", false
+				}
+				_, _ = h.Write([]byte(seg))
+				_, _ = h.Write([]byte{0, code})
+			}
+			_, _ = h.Write([]byte{'\n'})
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
 }
 
 func inspectOptionalManifest(path string) metaFileState {
@@ -864,6 +971,11 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 		preLoadManifestHashes: make(map[string][32]byte),
 		preLoadManifestStates: make(map[string]metaFileState),
 	}
+	out.relPatternDirsDigest, out.relPatternDirsOK = computeRelPatternDirsDigest(
+		targetDir,
+		scopes.routePatterns,
+		scopes.schemaPatterns,
+	)
 	goflags := scopes.goflags
 	goWorkPath := findGoWorkPath(targetDir, scopes.gowork)
 
@@ -972,7 +1084,10 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 		}
 	}
 	if vendorBase != "" {
-		modTxt := filepath.Clean(filepath.Join(vendorBase, "vendor", "modules.txt"))
+		vendorDir := filepath.Clean(filepath.Join(vendorBase, "vendor"))
+		out.vendorDirPath = vendorDir
+		out.vendorDirState = inspectVendorDir(vendorDir)
+		modTxt := filepath.Clean(filepath.Join(vendorDir, "modules.txt"))
 		out.vendorModulesTxtPath = modTxt
 		out.preLoadManifestStates[modTxt] = inspectOptionalManifest(modTxt)
 	}
@@ -1387,6 +1502,8 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		loadedHasCgo                   bool
 		loadedHasEmbed                 bool
 		loadedHasAdjustedPositions     bool
+		loadedVendorDirPresent         *bool
+		loadedRelPatternDirsDigest     string
 		extDigestBefore                string
 		integrity                      *extDepsLoadIntegrity
 	)
@@ -1538,6 +1655,10 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		}
 		if loadedExternalDepsDigest == "" {
 			loadedParsedLocalFiles = nil
+		} else if localFilesOK {
+			vendorPresent := preGraph.vendorDirState == vendorDirDir
+			loadedVendorDirPresent = &vendorPresent
+			loadedRelPatternDirsDigest = preGraph.relPatternDirsDigest
 		}
 	}
 
@@ -1564,6 +1685,8 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 		LoadedHasCgo:                   loadedHasCgo,
 		LoadedHasEmbed:                 loadedHasEmbed,
 		LoadedHasAdjustedPositions:     loadedHasAdjustedPositions,
+		LoadedVendorDirPresent:         loadedVendorDirPresent,
+		LoadedRelPatternDirsDigest:     loadedRelPatternDirsDigest,
 		Routes:                         routeFacts,
 		Schemas:                        schemas,
 		Diagnostics:                    diags.Items(),
@@ -2535,6 +2658,15 @@ func collectVerifiedLocalFiles(
 		!verifyOptionalManifest(preGraph.goWorkSumPath) {
 		return nil, false
 	}
+	if preGraph.vendorDirState == vendorDirInvalid || inspectVendorDir(preGraph.vendorDirPath) != preGraph.vendorDirState {
+		return nil, false
+	}
+	if !preGraph.relPatternDirsOK {
+		return nil, false
+	}
+	if curRelPatternDirs, ok := computeRelPatternDirsDigest(targetDir, scopes.routePatterns, scopes.schemaPatterns); !ok || curRelPatternDirs != preGraph.relPatternDirsDigest {
+		return nil, false
+	}
 
 	verifyResult := func(res *load.Result, checkParsedHashes bool, patterns []string, checkPatternDirs bool) bool {
 		if res == nil {
@@ -2833,6 +2965,12 @@ func collectVerifiedLocalFiles(
 		if inspectOptionalManifest(cleanAbsent).kind != metaFileAbsent {
 			return nil, false
 		}
+	}
+	if inspectVendorDir(preGraph.vendorDirPath) != preGraph.vendorDirState {
+		return nil, false
+	}
+	if curRelPatternDirs, ok := computeRelPatternDirsDigest(targetDir, scopes.routePatterns, scopes.schemaPatterns); !ok || curRelPatternDirs != preGraph.relPatternDirsDigest {
+		return nil, false
 	}
 
 	for clean, sum := range parsedRawHashes {

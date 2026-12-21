@@ -314,6 +314,8 @@ pub(crate) struct GoExtractOutput {
     pub(crate) loaded_has_cgo: bool,
     pub(crate) loaded_has_embed: bool,
     pub(crate) loaded_has_adjusted_positions: bool,
+    pub(crate) loaded_vendor_dir_present: Option<bool>,
+    pub(crate) loaded_rel_pattern_dirs_digest: String,
     pub(crate) env_bracket_valid: bool,
 }
 
@@ -355,6 +357,10 @@ struct GoExtractWire {
     loaded_has_embed: bool,
     #[serde(default)]
     loaded_has_adjusted_positions: bool,
+    #[serde(default)]
+    loaded_vendor_dir_present: Option<bool>,
+    #[serde(default)]
+    loaded_rel_pattern_dirs_digest: String,
     routes: Vec<facts::RouteFact>,
     schemas: Vec<facts::SchemaFact>,
     diagnostics: Vec<facts::DiagnosticFact>,
@@ -384,6 +390,8 @@ impl From<GoExtractWire> for GoExtractOutput {
             loaded_has_cgo: wire.loaded_has_cgo,
             loaded_has_embed: wire.loaded_has_embed,
             loaded_has_adjusted_positions: wire.loaded_has_adjusted_positions,
+            loaded_vendor_dir_present: wire.loaded_vendor_dir_present,
+            loaded_rel_pattern_dirs_digest: wire.loaded_rel_pattern_dirs_digest,
             env_bracket_valid: false,
         }
     }
@@ -1522,6 +1530,24 @@ fn finish_linux_drains_after_kill(
     }
 }
 
+/// Run `cmd` on Linux while monitoring its process tree and any reparented holders of its unique
+/// stdout/stderr pipe write ends for blocking or idle-writer named-pipe (`FIFO`) accesses.
+///
+/// Detection coverage and kernel boundary (preserving `unsafe_code = "forbid"` and avoiding
+/// host-process `PR_SET_CHILD_SUBREAPER` mutations):
+/// - Open named-FIFO descriptors (`/proc/<pid>/fd`) are detected for every direct descendant and
+///   reparented pipe-holder regardless of `wchan` or `ptrace_scope`.
+/// - On standard `CONFIG_KALLSYMS=y` Linux kernels (`allow_wchan = true`), `/proc/<pid>/task/<tid>/wchan`
+///   (`wait_for_partner` / `fifo_open`, governed by `PTRACE_MODE_READ`) detects blocking `open(2)`
+///   on named FIFOs for both direct descendants and reparented pipe-holders even under Yama
+///   `ptrace_scope = 1`.
+/// - When `wchan` is unavailable (`CONFIG_KALLSYMS=n` or `allow_wchan = false`) under Yama
+///   `ptrace_scope >= 1`, `/proc/<pid>/task/<tid>/syscall` (`PTRACE_MODE_ATTACH`) remains readable
+///   for all descendants of this process — including reparented `go list` / wrapper descendants
+///   inside `goextract`, because `goextract/subreaper_linux.go` marks the short-lived `goextract`
+///   child itself as a subreaper. Non-`goextract` commands (`go env`, `go version`, `go build`,
+///   `cc`) that double-fork an orphan blocked in `open(2)` outside this process tree require
+///   readable `wchan` or `ptrace_scope = 0` for syscall inspection.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_lines)]
 fn run_command_with_linux_fifo_guard_inner(
@@ -9258,6 +9284,151 @@ mod tests {
                 .expect("normal guarded sleep must succeed");
             assert!(out.status.success());
             assert_eq!(out.stdout, b"ok\n");
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        #[cfg(target_os = "linux")]
+        #[allow(clippy::too_many_lines)]
+        fn r36_linux_fifo_guard_subreaper_child_and_goextract_reparented_fifo_without_wchan() {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let root = std::env::temp_dir().join(format!(
+                "gnr8-r36-linux-subreaper-guard-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos()),
+            ));
+            std::fs::create_dir_all(&root).expect("mkdir root");
+            let root = std::fs::canonicalize(&root).expect("canon root");
+            let fifo = root.join("blocked.go");
+            let st = std::process::Command::new("mkfifo")
+                .args(["-m", "644"])
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(st.success());
+
+            let wait_pid_gone = |pid: u32, timeout_ms: u64, context: &str| {
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                while std::path::Path::new(&format!("/proc/{pid}")).exists()
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                assert!(
+                    !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+                    "{context}: PID {pid} must exit and be reaped without lingering zombies"
+                );
+            };
+
+            // 1. A child that enables `PR_SET_CHILD_SUBREAPER` (mirroring
+            //    `goextract/subreaper_linux.go`) keeps double-forked reparented FIFO readers inside
+            //    our descendant tree so `/proc/<pid>/task/<tid>/syscall` detects blocking `open(2)`
+            //    even when `allow_wchan = false` and Yama `ptrace_scope = 1`.
+            let subreaper_pid_file = root.join("subreaper-orphan.pid");
+            let mut subreaper_fifo_cmd = std::process::Command::new("python3");
+            subreaper_fifo_cmd
+                .args([
+                    "-c",
+                    concat!(
+                        "import ctypes, subprocess, sys\n",
+                        "ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)\n",
+                        "p = subprocess.Popen(['/bin/sh', '-c', '(/bin/cat \"$1\" & echo $! > \"$2\") & exit 0', '--', sys.argv[1], sys.argv[2]], stdout=subprocess.PIPE)\n",
+                        "p.stdout.read()\n",
+                        "p.wait()\n",
+                    ),
+                ])
+                .arg(&fifo)
+                .arg(&subreaper_pid_file);
+            let err =
+                super::super::run_command_with_linux_fifo_guard_inner(subreaper_fifo_cmd, false)
+                    .expect_err(
+                        "subreaper-hosted reparented FIFO reader must fail cleanly without wchan",
+                    );
+            assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
+            if let Ok(pid_str) = std::fs::read_to_string(&subreaper_pid_file) {
+                if let Ok(orphan_pid) = pid_str.trim().parse::<u32>() {
+                    wait_pid_gone(orphan_pid, 1500, "subreaper-hosted FIFO orphan");
+                }
+            }
+
+            // 2. A benign sleeping reparented orphan inside a `PR_SET_CHILD_SUBREAPER` child
+            //    succeeds cleanly under `allow_wchan = false` + `ptrace_scope = 1`.
+            let mut subreaper_ok_cmd = std::process::Command::new("python3");
+            subreaper_ok_cmd.args([
+                "-c",
+                concat!(
+                    "import ctypes, subprocess, sys\n",
+                    "ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)\n",
+                    "p = subprocess.Popen(['/bin/sh', '-c', '(sleep 0.4; echo ok) & exit 0'], stdout=subprocess.PIPE)\n",
+                    "sys.stdout.buffer.write(p.stdout.read())\n",
+                    "p.wait()\n",
+                ),
+            ]);
+            let ok_out =
+                super::super::run_command_with_linux_fifo_guard_inner(subreaper_ok_cmd, false)
+                    .expect("subreaper-hosted quiet sleeping orphan must succeed without wchan");
+            assert!(ok_out.status.success());
+            assert_eq!(ok_out.stdout, b"ok\n");
+
+            // 3. Real end-to-end `goextract` binary (which calls `enableLinuxChildSubreaper` in
+            //    `goextract/subreaper_linux.go`) invoked with `allow_wchan = false`: a `go` wrapper
+            //    on `PATH` that double-forks a reparented FIFO reader and exits is caught cleanly
+            //    via `/proc/.../syscall` even under Yama `ptrace_scope = 1`.
+            let app = root.join("app");
+            std::fs::create_dir_all(&app).expect("mkdir app");
+            std::fs::write(app.join("go.mod"), "module example.org/r36\n\ngo 1.22\n")
+                .expect("write go.mod");
+            std::fs::write(app.join("a.go"), "package r36\n\ntype A struct{}\n")
+                .expect("write a.go");
+            let identity = super::super::goextract_identity(&app.to_string_lossy(), None)
+                .expect("build/resolve goextract identity");
+
+            let fake_bin = root.join("fake-bin");
+            std::fs::create_dir_all(&fake_bin).expect("mkdir fake-bin");
+            let goextract_orphan_pid = root.join("goextract-orphan.pid");
+            let fake_go = fake_bin.join("go");
+            std::fs::write(
+                &fake_go,
+                format!(
+                    "#!/bin/sh\n(/bin/cat \"{}\" & echo $! > \"{}\") &\nexit 0\n",
+                    fifo.display(),
+                    goextract_orphan_pid.display(),
+                ),
+            )
+            .expect("write fake go wrapper");
+            std::fs::set_permissions(&fake_go, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake go");
+
+            let mut path_entries = vec![fake_bin];
+            if let Some(existing) = std::env::var_os("PATH") {
+                path_entries.extend(std::env::split_paths(&existing));
+            }
+            let joined_path = std::env::join_paths(path_entries).expect("join PATH");
+            let mut goextract_cmd = super::super::build_goextract_invocation(
+                &identity.binary,
+                &app.to_string_lossy(),
+                &identity.toolchain.goroot,
+                &identity.toolchain.gomodcache,
+                &[],
+                &[],
+            );
+            super::super::append_goextract_toolchain_flags(&mut goextract_cmd, &identity.toolchain);
+            goextract_cmd.env("PATH", joined_path).env("GOENV", "off");
+            let err = super::super::run_command_with_linux_fifo_guard_inner(goextract_cmd, false)
+                .expect_err(
+                    "real goextract with reparented FIFO orphan must fail cleanly without wchan",
+                );
+            assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
+            if let Ok(pid_str) = std::fs::read_to_string(&goextract_orphan_pid) {
+                if let Ok(orphan_pid) = pid_str.trim().parse::<u32>() {
+                    wait_pid_gone(orphan_pid, 1500, "goextract reparented FIFO orphan");
+                }
+            }
 
             let _ = std::fs::remove_dir_all(&root);
         }

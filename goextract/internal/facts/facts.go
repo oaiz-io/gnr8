@@ -54,6 +54,8 @@ type GoFacts struct {
 	LoadedHasCgo                   bool               `json:"loaded_has_cgo,omitempty"`
 	LoadedHasEmbed                 bool               `json:"loaded_has_embed,omitempty"`
 	LoadedHasAdjustedPositions     bool               `json:"loaded_has_adjusted_positions,omitempty"`
+	LoadedVendorDirPresent         *bool              `json:"loaded_vendor_dir_present,omitempty"`
+	LoadedRelPatternDirsDigest     string             `json:"loaded_rel_pattern_dirs_digest,omitempty"`
 	Routes                         []RouteFact        `json:"routes"`
 	Schemas                        []SchemaFact       `json:"schemas"`
 	Diagnostics                    []DiagnosticFact   `json:"diagnostics"`

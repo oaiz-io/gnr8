@@ -125,7 +125,7 @@ func TestEmptySlicesMarshalAsArrays(t *testing.T) {
 // fails INSIDE 01-01 rather than surfacing as a deny_unknown_fields rejection in 01-02.
 var canonicalFieldNames = []string{
 	// GoFacts
-	"module", "extractor_toolchain", "loaded_modules", "loaded_package_dirs", "loaded_route_root_dirs", "loaded_schema_root_dirs", "loaded_goroot_rel_dirs", "loaded_gomodcache_rel_dirs", "loaded_gomodcache_meta_rel_paths", "loaded_gomodcache_shadow_rel_paths", "loaded_external_deps_digest", "loaded_parsed_local_files", "sha256", "loaded_package_paths", "loaded_has_cgo", "loaded_has_embed", "loaded_has_adjusted_positions", "routes", "schemas", "diagnostics",
+	"module", "extractor_toolchain", "loaded_modules", "loaded_package_dirs", "loaded_route_root_dirs", "loaded_schema_root_dirs", "loaded_goroot_rel_dirs", "loaded_gomodcache_rel_dirs", "loaded_gomodcache_meta_rel_paths", "loaded_gomodcache_shadow_rel_paths", "loaded_external_deps_digest", "loaded_parsed_local_files", "sha256", "loaded_package_paths", "loaded_has_cgo", "loaded_has_embed", "loaded_has_adjusted_positions", "loaded_vendor_dir_present", "loaded_rel_pattern_dirs_digest", "routes", "schemas", "diagnostics",
 	// RouteFact ("description" is shared with FieldFact below; "summary" is route-only)
 	"method", "path", "handler", "operation_id", "summary", "group", "middleware", "params",
 	"request_body", "request_body_required", "request_body_content_type", "request_body_variants", "responses", "span",
@@ -224,6 +224,7 @@ func fullyPopulatedDoc() facts.GoFacts {
 		{JSONName: "free", Schema: facts.AnyType()},
 	}
 
+	vendorDirPresent := true
 	return facts.GoFacts{
 		Module:                         "github.com/acme/svc",
 		ExtractorToolchain:             "go1.26.2",
@@ -243,6 +244,8 @@ func fullyPopulatedDoc() facts.GoFacts {
 		LoadedHasCgo:               true,
 		LoadedHasEmbed:             true,
 		LoadedHasAdjustedPositions: true,
+		LoadedVendorDirPresent:     &vendorDirPresent,
+		LoadedRelPatternDirsDigest: "0000000000000000000000000000000000000000000000000000000000000000",
 		Routes: []facts.RouteFact{
 			{
 				Method: "PUT", Path: "/{uuid}", Handler: "updateGoal", OperationID: "updateGoal",

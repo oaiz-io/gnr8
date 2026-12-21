@@ -522,6 +522,8 @@ fn commit_go_gin_cache(
         &loaded.loaded_parsed_local_files,
         &loaded.graph.diagnostics,
         loaded.loaded_has_cgo,
+        loaded.loaded_vendor_dir_present,
+        &loaded.loaded_rel_pattern_dirs_digest,
         route_package_patterns,
         schema_package_patterns,
     ) else {
@@ -716,6 +718,8 @@ struct GoScopeSurface {
     /// Whether any non-test source or companion file in `scope` may invoke cgo (requiring full
     /// hashing of `*_test.go` files across both `scope` and used replacements).
     main_has_cgo: bool,
+    /// Whether `scope/vendor` existed as a real non-symlink directory when `main_digest` was taken.
+    main_vendor_dir_present: bool,
     /// Directories actually visited while hashing `main_digest` (both lexical and root-canonical),
     /// used to prove every loaded local package directory was enumerated and never skipped beneath
     /// e.g. `.git`, `.gnr8`, or an unwalked directory symlink.
@@ -1420,9 +1424,10 @@ fn go_gin_cache_scope_walk(scope: &Path) -> Option<GoScopeWalk> {
     let canon_scope = std::fs::canonicalize(scope).ok()?;
     let vendor_dir_present = match std::fs::symlink_metadata(scope.join("vendor")) {
         Ok(meta) if meta.file_type().is_symlink() => return None,
-        Ok(meta) => meta.file_type().is_dir(),
+        Ok(meta) if meta.file_type().is_dir() => true,
+        Ok(meta) if meta.file_type().is_file() => false,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => return None,
+        Ok(_) | Err(_) => return None,
     };
 
     // Reading one directory says nothing about any other, and a module is hundreds of them holding
@@ -2585,6 +2590,7 @@ fn go_gin_scope_surface_with(
         remote_module_paths,
         main_digest: main_hash.digest,
         main_has_cgo: main_hash.has_cgo,
+        main_vendor_dir_present: main_walk.vendor_dir_present,
         main_visited_dirs: main_walk.visited_dirs,
         main_unwalked_symlink_dirs,
         all_local_replacements: replacements,
@@ -2596,20 +2602,24 @@ fn go_gin_scope_surface_with(
 }
 
 /// Digest the filesystem presence and entry kind along the fixed directory prefixes of configured
-/// relative patterns (`./extra/...`, `./a/b`), so creating or removing an empty target directory
-/// invalidates the key (matching Go's `lstat ./extra/: no such file or directory`).
+/// relative patterns (`./extra/...`, `./a/b`), so creating, removing, or retargeting an empty
+/// target directory invalidates the key (matching Go's `lstat ./extra/: no such file or directory`).
+///
+/// Uses the exact same SHA-256 framing as `goextract`'s `computeRelPatternDirsDigest` so
+/// `verify_go_gin_cache_bracket` can verify the helper-observed state directly against the host
+/// snapshot and reject temporary-directory ABA races during extraction.
 fn relative_pattern_dir_presence_digest(
     input: &Path,
     route_package_patterns: &[String],
     schema_package_patterns: &[String],
 ) -> Option<String> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gnr8-go-rel-pattern-dirs-v1\0");
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"gnr8-go-rel-pattern-dirs-v1\0");
     for (tag, patterns) in [
         (b"routes\0".as_slice(), route_package_patterns),
         (b"schemas\0".as_slice(), schema_package_patterns),
     ] {
-        hasher.update(tag);
+        buf.extend_from_slice(tag);
         for pattern in patterns {
             let Some(rel) = pattern.strip_prefix("./") else {
                 continue;
@@ -2617,21 +2627,29 @@ fn relative_pattern_dir_presence_digest(
             let head = rel.split("...").next().unwrap_or(rel);
             let mut cur = input.to_path_buf();
             for seg in head.split('/').filter(|s| !s.is_empty() && *s != ".") {
+                if seg == ".." {
+                    return None;
+                }
                 cur.push(seg);
                 let code: u8 = match std::fs::symlink_metadata(&cur) {
-                    Ok(meta) if meta.file_type().is_symlink() => 3,
+                    Ok(meta) if meta.file_type().is_symlink() => match std::fs::metadata(&cur) {
+                        Ok(target) if target.file_type().is_dir() => 3,
+                        Ok(target) if target.file_type().is_file() => 4,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => 5,
+                        _ => return None,
+                    },
                     Ok(meta) if meta.file_type().is_dir() => 1,
                     Ok(meta) if meta.file_type().is_file() => 2,
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
                     _ => return None,
                 };
-                hasher.update(seg.as_bytes());
-                hasher.update(&[0, code]);
+                buf.extend_from_slice(seg.as_bytes());
+                buf.extend_from_slice(&[0, code]);
             }
-            hasher.update(b"\n");
+            buf.push(b'\n');
         }
     }
-    Some(hasher.finalize().to_hex().to_string())
+    Some(sha256_hex(&buf))
 }
 
 /// Whether `go/packages` would consult an external `GOPACKAGESDRIVER` binary instead of `go list`.
@@ -3594,6 +3612,8 @@ fn verify_go_gin_cache_bracket(
     loaded_parsed_local_files: &[crate::analyze::helper::ParsedLocalFileDigest],
     loaded_diagnostics: &[crate::graph::Diagnostic],
     loaded_has_cgo: bool,
+    loaded_vendor_dir_present: Option<bool>,
+    loaded_rel_pattern_dirs_digest: &str,
     route_package_patterns: &[String],
     schema_package_patterns: &[String],
 ) -> Option<(bool, Vec<RecordedReplacementDigest>)> {
@@ -3629,13 +3649,17 @@ fn verify_go_gin_cache_bracket(
         route_package_patterns,
         schema_package_patterns,
     )?;
-    if after_pattern_dirs != before_pattern_dirs {
+    if after_pattern_dirs != before_pattern_dirs
+        || loaded_rel_pattern_dirs_digest != after_pattern_dirs
+    {
         return None;
     }
     let after = go_gin_scope_surface_with(resolved_input, cx, true)?;
     if after.main_has_cgo
         || after.main_digest != before.main_digest
         || after.replacement_manifests_digest != before.replacement_manifests_digest
+        || after.main_vendor_dir_present != before.main_vendor_dir_present
+        || loaded_vendor_dir_present != Some(after.main_vendor_dir_present)
     {
         return None;
     }
@@ -14452,6 +14476,8 @@ func (s Server) create(c *gin.Context) {
                 &reported,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[]
             )
@@ -14475,6 +14501,8 @@ func (s Server) create(c *gin.Context) {
                 &reported,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[]
             )
@@ -14504,6 +14532,8 @@ func (s Server) create(c *gin.Context) {
                 &reported,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[]
             )
@@ -14536,6 +14566,8 @@ func (s Server) create(c *gin.Context) {
                 &reported,
                 &[],
                 false,
+                Some(before2.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[]
             )
@@ -16483,6 +16515,8 @@ func (s Server) create(c *gin.Context) {
                 &[],
                 &[],
                 false,
+                Some(surface.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -16506,6 +16540,8 @@ func (s Server) create(c *gin.Context) {
                 &[],
                 &[],
                 false,
+                Some(surface.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -16800,6 +16836,8 @@ func (s Server) create(c *gin.Context) {
                 &[],
                 &[],
                 false,
+                Some(surface.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -16983,6 +17021,8 @@ func (s Server) create(c *gin.Context) {
                 &[],
                 &[],
                 false,
+                Some(surface.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -17770,6 +17810,8 @@ func (s Server) create(c *gin.Context) {
                 &reported,
                 &[],
                 false,
+                Some(before_with_extra.main_vendor_dir_present),
+                &key.rel_pattern_dirs,
                 &extra_pats,
                 &[],
             )
@@ -17792,6 +17834,8 @@ func (s Server) create(c *gin.Context) {
                 &reported,
                 &[],
                 false,
+                Some(before_with_extra.main_vendor_dir_present),
+                &after_pat_dirs,
                 &extra_pats,
                 &[],
             )
@@ -17842,6 +17886,8 @@ func (s Server) create(c *gin.Context) {
                 &reported,
                 &[],
                 true,
+                Some(surface.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -17864,6 +17910,8 @@ func (s Server) create(c *gin.Context) {
                 &reported,
                 &[],
                 false,
+                Some(surface.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -23388,6 +23436,8 @@ func (s Server) create(c *gin.Context) {
                 &exact_parsed,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -23412,6 +23462,8 @@ func (s Server) create(c *gin.Context) {
                 &[],
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -23443,6 +23495,8 @@ func (s Server) create(c *gin.Context) {
                 &main_aba,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -23474,6 +23528,8 @@ func (s Server) create(c *gin.Context) {
                 &rep_aba,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -23508,6 +23564,8 @@ func (s Server) create(c *gin.Context) {
                 &parsed_without_pkg2,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -23537,6 +23595,8 @@ func (s Server) create(c *gin.Context) {
                 &parsed_without_pkg2,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &partial_pat_dirs,
                 &partial_wild,
                 &partial_wild,
             )
@@ -23565,6 +23625,8 @@ func (s Server) create(c *gin.Context) {
                 &exact_parsed,
                 &[],
                 false,
+                Some(before_with_c.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -23619,6 +23681,8 @@ func (s Server) create(c *gin.Context) {
                 &parsed_with_alt,
                 &[],
                 false,
+                Some(before_alt.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -23651,6 +23715,8 @@ func (s Server) create(c *gin.Context) {
                 &parsed_without_used_mod,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -23682,6 +23748,8 @@ func (s Server) create(c *gin.Context) {
                 &parsed_without_test,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -23707,6 +23775,8 @@ func (s Server) create(c *gin.Context) {
                 &exact_parsed,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -23735,6 +23805,8 @@ func (s Server) create(c *gin.Context) {
                 &parsed_without_gomod,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &[],
                 &[],
             )
@@ -24207,6 +24279,8 @@ func (s Server) create(c *gin.Context) {
             &reported,
             &[],
             false,
+            Some(before.main_vendor_dir_present),
+            &before_pattern_dirs,
             &["example.org/p/...".to_string()],
             &["example.org/p/...".to_string()],
         );
@@ -24346,6 +24420,8 @@ func (s Server) create(c *gin.Context) {
                 &reported,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &pat_rel,
                 &pat_wild,
             )
@@ -24370,6 +24446,8 @@ func (s Server) create(c *gin.Context) {
                 &reported,
                 &[],
                 false,
+                Some(before.main_vendor_dir_present),
+                &pat_dirs,
                 &pat_rel,
                 &pat_wild,
             )
@@ -24405,6 +24483,8 @@ func (s Server) create(c *gin.Context) {
                 &reported_only_target,
                 &[],
                 false,
+                Some(before_sym_test.main_vendor_dir_present),
+                &pat_dirs,
                 &pat_rel,
                 &pat_wild,
             )
@@ -24435,6 +24515,8 @@ func (s Server) create(c *gin.Context) {
                 &reported,
                 &[],
                 false,
+                Some(before_dupe.main_vendor_dir_present),
+                &pat_dirs,
                 &pat_rel,
                 &pat_wild,
             )
@@ -24637,6 +24719,8 @@ func (s Server) create(c *gin.Context) {
                 &reported_only_root,
                 &[],
                 false,
+                Some(surface.main_vendor_dir_present),
+                &pat_dirs,
                 &pat_rel,
                 &pat_rel,
             )
@@ -24789,6 +24873,8 @@ func (s Server) create(c *gin.Context) {
                 &reported_mod_only,
                 &[],
                 false,
+                Some(surface.main_vendor_dir_present),
+                &pat_dirs,
                 &pat_rel,
                 &pat_rel,
             )
@@ -24831,6 +24917,8 @@ func (s Server) create(c *gin.Context) {
                 &all_local_without_sum,
                 &[],
                 false,
+                Some(surface_sum.main_vendor_dir_present),
+                &pat_dirs,
                 &pat_rel,
                 &pat_rel,
             )
@@ -24855,6 +24943,8 @@ func (s Server) create(c *gin.Context) {
                 &with_sum,
                 &[],
                 false,
+                Some(surface_sum.main_vendor_dir_present),
+                &pat_dirs,
                 &pat_rel,
                 &pat_rel,
             )
@@ -24881,11 +24971,312 @@ func (s Server) create(c *gin.Context) {
                 &with_sum,
                 &[],
                 false,
+                Some(surface_vend.main_vendor_dir_present),
+                &pat_dirs,
                 &pat_rel,
                 &pat_rel,
             )
             .is_none(),
             "present vendor/modules.txt omitted from loaded_parsed_local_files must decline caching"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r36_empty_vendor_removal_and_temporary_wildcard_dir_decline_caching() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-r36-vendor-pat-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let app = root.join("app");
+        let store_dir = root.join("store");
+        let gomodcache = root.join("gomodcache");
+        let rem_dir = gomodcache.join("example.org/rem@v1.0.0");
+        let rem_dl = gomodcache.join("cache/download/example.org/rem/@v");
+        std::fs::create_dir_all(&app).expect("mkdir app");
+        std::fs::create_dir_all(&store_dir).expect("mkdir store");
+        std::fs::create_dir_all(&rem_dir).expect("mkdir rem");
+        std::fs::create_dir_all(&rem_dl).expect("mkdir rem dl");
+        std::fs::write(
+            rem_dir.join("go.mod"),
+            "module example.org/rem\n\ngo 1.22\n",
+        )
+        .expect("rem go.mod");
+        std::fs::write(rem_dir.join("rem.go"), "package rem\n\ntype R struct{}\n").expect("rem.go");
+        std::fs::write(
+            rem_dl.join("v1.0.0.mod"),
+            "module example.org/rem\n\ngo 1.22\n",
+        )
+        .expect("rem v1.0.0.mod");
+        std::fs::write(
+            rem_dl.join("v1.0.0.ziphash"),
+            "h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n",
+        )
+        .expect("rem ziphash");
+
+        std::fs::write(
+            app.join("go.mod"),
+            "module example.org/app\n\ngo 1.22\n\nrequire example.org/rem v1.0.0\n",
+        )
+        .expect("app go.mod");
+        std::fs::write(
+            app.join("go.sum"),
+            "example.org/rem v1.0.0 h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nexample.org/rem v1.0.0/go.mod h1:PtLj2Pppg5AqHV5E8Et2db4kjqWfx5MP/m2AxLIqK1c=\n",
+        )
+        .expect("app go.sum");
+        std::fs::write(
+            app.join("a.go"),
+            "package app\n\nimport _ \"example.org/rem\"\n\ntype A struct{}\n",
+        )
+        .expect("a.go");
+        std::fs::create_dir_all(app.join("vendor")).expect("mkdir empty vendor");
+
+        let root = std::fs::canonicalize(&root).expect("canon root");
+        let app = root.join("app");
+        let store_dir = root.join("store");
+        let gomodcache = root.join("gomodcache");
+
+        let cx = Cx::new(app.clone());
+        let store = crate::store::Store::at(store_dir.clone());
+        // Pre-warm the compiled `goextract` binary into `store` with the host's real GOMODCACHE
+        // before overriding `GOMODCACHE` + `GOPROXY=off` for the target module under test.
+        let _ = crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&store))
+            .expect("prewarm goextract binary in store");
+
+        let _iso_guard = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let _env_guard = crate::analyze::helper::test_override_go_env(vec![
+            ("GOWORK".to_string(), std::ffi::OsString::from("off")),
+            ("GOFLAGS".to_string(), std::ffi::OsString::from("")),
+            (
+                "GOMODCACHE".to_string(),
+                gomodcache.as_os_str().to_os_string(),
+            ),
+            ("GOPROXY".to_string(), std::ffi::OsString::from("off")),
+            ("GOSUMDB".to_string(), std::ffi::OsString::from("off")),
+        ]);
+        let pat_dot = vec![".".to_string()];
+
+        // 1. Finding 1 (temporary removal of empty `vendor/` with a required remote dependency):
+        //    Fresh extraction with empty `vendor/` fails with `source.load.failed` (inconsistent
+        //    vendoring). If empty `vendor/` is temporarily removed only during `goextract` and
+        //    restored before `commit_go_gin_cache`, `loaded_vendor_dir_present` (Some(false))
+        //    disagrees with `after.main_vendor_dir_present` (true), so NEITHER local cache NOR
+        //    Store persists the clean graph.
+        let extractor =
+            crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&store))
+                .expect("extractor");
+        let surface_before = super::go_gin_scope_surface(&app, &cx).expect("before surface");
+        assert!(surface_before.main_vendor_dir_present);
+        let key_vendor = super::go_gin_cache_key_for_load(
+            &app,
+            &pat_dot,
+            &pat_dot,
+            &extractor,
+            &cx,
+            Some(&surface_before),
+        )
+        .expect("cache key with empty vendor");
+        let pre_reps =
+            super::snapshot_external_replacement_digests(&surface_before, &cx.project_root)
+                .expect("pre reps");
+        let local_binding = super::LocalProvenanceBinding::new(
+            &surface_before.canon_project_root,
+            extractor.goroot(),
+            extractor.gomodcache(),
+        );
+
+        // Temporarily remove empty `vendor/` ONLY during extraction, then restore it before commit.
+        std::fs::remove_dir(app.join("vendor")).expect("temporarily remove empty vendor");
+        let loaded_without_vendor = crate::analyze::build_go_graph_with_package_scopes(
+            &app.to_string_lossy(),
+            &extractor,
+            &pat_dot,
+            &pat_dot,
+        )
+        .expect("extract while vendor temporarily absent");
+        assert!(
+            !loaded_without_vendor
+                .graph
+                .diagnostics
+                .iter()
+                .any(|d| d.code.starts_with("source.load.")),
+            "extraction while vendor/ absent must succeed cleanly: {:?}",
+            loaded_without_vendor.graph.diagnostics
+        );
+        assert_eq!(
+            loaded_without_vendor.loaded_vendor_dir_present,
+            Some(false),
+            "goextract must report loaded_vendor_dir_present=false when vendor/ was absent"
+        );
+        std::fs::create_dir_all(app.join("vendor")).expect("restore empty vendor");
+
+        super::commit_go_gin_cache(
+            &app,
+            &cx,
+            Some(&store),
+            &surface_before,
+            &key_vendor,
+            Some(&pre_reps),
+            &extractor,
+            Some(&local_binding),
+            &loaded_without_vendor,
+            &pat_dot,
+            &pat_dot,
+        );
+        assert!(
+            go_gin_cache_entries(&cx).is_empty(),
+            "temporary empty vendor/ removal must never populate local cache"
+        );
+        assert!(
+            super::load_go_gin_cache(
+                &cx,
+                &key_vendor.key,
+                Some(&store),
+                Some(&surface_before),
+                Some(&local_binding),
+            )
+            .is_none(),
+            "temporary empty vendor/ removal must never populate Store"
+        );
+        // Subsequent real load with empty vendor/ still fails with inconsistent vendoring.
+        let src_dot = GoGin::new()
+            .inputs(["."])
+            .route_packages(["."])
+            .schema_packages(["."]);
+        let fresh_vendor_err = src_dot
+            .load(&cx, Some(&store))
+            .expect_err("fresh load with empty vendor and required remote dep must fail");
+        assert!(
+            matches!(
+                &fresh_vendor_err,
+                crate::CoreError::HelperExit { stderr, .. } if stderr.contains("inconsistent vendoring")
+            ),
+            "expected HelperExit with inconsistent vendoring, got {fresh_vendor_err:?}"
+        );
+
+        // 2. Finding 2 (temporary creation of empty `./extra/` with patterns `.` and `./extra/...`):
+        //    Remove `vendor/` and remote require so `.` is clean while `./extra/...` fails when
+        //    `extra/` is missing. Creating empty `extra/` ONLY during extraction and removing it
+        //    before commit MUST be rejected because `loaded_rel_pattern_dirs_digest` disagrees
+        //    with `after_pattern_dirs`.
+        std::fs::remove_dir(app.join("vendor")).expect("remove empty vendor");
+        std::fs::remove_file(app.join("go.sum")).expect("remove go.sum");
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n")
+            .expect("clean go.mod");
+        std::fs::write(app.join("a.go"), "package app\n\ntype A struct{}\n").expect("clean a.go");
+
+        let extra_pats = vec![".".to_string(), "./extra/...".to_string()];
+        let surface_extra_before =
+            super::go_gin_scope_surface(&app, &cx).expect("before extra surface");
+        let key_extra = super::go_gin_cache_key_for_load(
+            &app,
+            &extra_pats,
+            &extra_pats,
+            &extractor,
+            &cx,
+            Some(&surface_extra_before),
+        )
+        .expect("cache key with missing extra");
+        let pre_reps_extra =
+            super::snapshot_external_replacement_digests(&surface_extra_before, &cx.project_root)
+                .expect("pre reps extra");
+
+        // Temporarily create empty `extra/` ONLY during extraction, then delete it before commit.
+        std::fs::create_dir_all(app.join("extra")).expect("temporarily create empty extra");
+        let loaded_with_extra = crate::analyze::build_go_graph_with_package_scopes(
+            &app.to_string_lossy(),
+            &extractor,
+            &extra_pats,
+            &extra_pats,
+        )
+        .expect("extract while empty extra/ exists");
+        assert!(
+            !loaded_with_extra
+                .graph
+                .diagnostics
+                .iter()
+                .any(|d| d.code.starts_with("source.load.")),
+            "extraction while empty extra/ exists must succeed cleanly: {:?}",
+            loaded_with_extra.graph.diagnostics
+        );
+        let digest_with_extra =
+            super::relative_pattern_dir_presence_digest(&app, &extra_pats, &extra_pats)
+                .expect("digest with extra");
+        assert_eq!(
+            loaded_with_extra.loaded_rel_pattern_dirs_digest,
+            digest_with_extra,
+            "goextract loaded_rel_pattern_dirs_digest must match Rust relative_pattern_dir_presence_digest byte-for-byte"
+        );
+        assert_ne!(
+            loaded_with_extra.loaded_rel_pattern_dirs_digest, key_extra.rel_pattern_dirs,
+            "extra/ present digest must differ from missing extra/ digest"
+        );
+        std::fs::remove_dir(app.join("extra")).expect("remove temporary extra");
+
+        super::commit_go_gin_cache(
+            &app,
+            &cx,
+            Some(&store),
+            &surface_extra_before,
+            &key_extra,
+            Some(&pre_reps_extra),
+            &extractor,
+            Some(&local_binding),
+            &loaded_with_extra,
+            &extra_pats,
+            &extra_pats,
+        );
+        assert!(
+            go_gin_cache_entries(&cx).is_empty(),
+            "temporary empty extra/ creation must never populate local cache"
+        );
+        assert!(
+            super::load_go_gin_cache(
+                &cx,
+                &key_extra.key,
+                Some(&store),
+                Some(&surface_extra_before),
+                Some(&local_binding),
+            )
+            .is_none(),
+            "temporary empty extra/ creation must never populate Store"
+        );
+        let src_extra = GoGin::new()
+            .inputs(["."])
+            .route_packages([".", "./extra/..."])
+            .schema_packages([".", "./extra/..."]);
+        let fresh_extra_graph = src_extra
+            .load(&cx, Some(&store))
+            .expect("fresh load with missing extra/");
+        assert!(
+            fresh_extra_graph
+                .diagnostics
+                .iter()
+                .any(|d| d.code.starts_with("source.load.")),
+            "fresh load with missing ./extra/ must still report source.load.*: {:?}",
+            fresh_extra_graph.diagnostics
+        );
+
+        // 3. When empty `extra/` genuinely exists throughout, both local cache and Store cache it
+        //    cleanly (proving Go and Rust digests agree end-to-end).
+        std::fs::create_dir_all(app.join("extra")).expect("create genuine empty extra");
+        let warm_graph = src_extra
+            .load(&cx, Some(&store))
+            .expect("warm load with genuine empty extra");
+        assert!(
+            warm_graph.diagnostics.is_empty(),
+            "{:?}",
+            warm_graph.diagnostics
+        );
+        assert_eq!(
+            go_gin_cache_entries(&cx).len(),
+            1,
+            "genuine empty extra/ must populate local cache cleanly"
         );
 
         let _ = std::fs::remove_dir_all(&root);
