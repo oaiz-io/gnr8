@@ -113,6 +113,9 @@ jobs:
           gnr8-binary: ${{ github.workspace }}/target/release/gnr8
           setup-go: ${{ matrix.setup_go }}
           go-version: "1.27"
+          go-cache-dependency-path: |
+            goextract/go.sum
+            examples/${{ matrix.project }}/go.sum
           setup-python: ${{ matrix.setup_python }}
           python-version: "3.13"
           setup-node: "false"

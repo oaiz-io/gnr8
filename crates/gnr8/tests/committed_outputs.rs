@@ -59,12 +59,19 @@ fn example(name: &str) -> PathBuf {
     root
 }
 
+mod common;
+
+fn shared_store() -> &'static Path {
+    static STORE: std::sync::OnceLock<common::PerProcessStore> = std::sync::OnceLock::new();
+    common::per_process_store(&STORE, "committed-outputs-store")
+}
+
 fn generate(root: &Path) {
     let output = Command::new(env!("CARGO_BIN_EXE_gnr8"))
         .args(["generate", "--force"])
         .current_dir(root)
         .env("GNR8_RESOURCE_DIR", repository())
-        .env("GNR8_CACHE_STORE", root.join(".gnr8/store"))
+        .env("GNR8_CACHE_STORE", shared_store())
         .output()
         .unwrap();
     assert!(

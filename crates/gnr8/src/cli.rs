@@ -110,6 +110,18 @@ pub(crate) enum Commands {
         /// Selects the report format, so it cannot be combined with the global --json.
         #[arg(long)]
         markdown: bool,
+
+        /// Write the Markdown report to a file (combinable with any stdout format).
+        #[arg(long)]
+        markdown_output: Option<std::path::PathBuf>,
+
+        /// Write the JSON report to a file (combinable with any stdout format).
+        #[arg(long)]
+        json_output: Option<std::path::PathBuf>,
+
+        /// Skip target emission and post-processors and compare the projected graph directly.
+        #[arg(long)]
+        graph_only: bool,
     },
     /// Explain inferred API facts and diagnostics.
     Inspect {
@@ -307,7 +319,10 @@ mod tests {
                 base,
                 exempt_tag,
                 gate_operation,
-                markdown: false
+                markdown: false,
+                markdown_output: None,
+                json_output: None,
+                graph_only: false,
             } if base == "origin/main"
                 && exempt_tag == ["internal", "beta"]
                 && gate_operation == [GateOperation::new("POST", "/events")]
@@ -507,5 +522,36 @@ mod tests {
     #[test]
     fn cli_rejects_unknown_command() {
         assert!(Cli::try_parse_from(["gnr8", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_changes_combined_outputs_and_graph_only() {
+        let combined = Cli::try_parse_from([
+            "gnr8",
+            "changes",
+            "--base",
+            "origin/main",
+            "--json",
+            "--markdown-output",
+            "report.md",
+            "--json-output",
+            "report.json",
+            "--graph-only",
+        ])
+        .unwrap();
+        assert!(combined.json);
+        assert!(matches!(
+            combined.command,
+            Commands::Changes {
+                base,
+                markdown: false,
+                markdown_output: Some(md),
+                json_output: Some(js),
+                graph_only: true,
+                ..
+            } if base == "origin/main"
+                && md.as_path() == std::path::Path::new("report.md")
+                && js.as_path() == std::path::Path::new("report.json")
+        ));
     }
 }

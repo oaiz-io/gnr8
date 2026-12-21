@@ -201,6 +201,7 @@ fn gnr8_sharing_through(root: &Path, args: &[&str], cargo: Option<&Path>, store:
 }
 
 /// Assert cargo ran again since `before`, and answer the new count.
+#[cfg(unix)]
 fn assert_built_since(log: &Path, before: usize, why: &str) -> usize {
     let now = cargo_invocations(log);
     assert!(now > before, "{why} ({before} -> {now})");
@@ -208,6 +209,7 @@ fn assert_built_since(log: &Path, before: usize, why: &str) -> usize {
 }
 
 /// Assert a run succeeded and reported the origin it should have obtained its worker from.
+#[cfg(unix)]
 fn assert_worker(output: &Output, origin: &str, why: &str) {
     let text = combined(output);
     assert!(output.status.success(), "{why}: {text}");
@@ -831,6 +833,7 @@ fn a_build_a_cargo_config_redirects_is_never_published() {
 /// to invoke cargo accepts the stamp it wrote — that equivalence is the whole claim. And the run that
 /// refuses to run anything from `.gnr8/` never reaches the store at all: entry or no entry, nothing
 /// is written into the checkout.
+#[cfg(unix)]
 fn assert_the_policies_that_govern_a_build_govern_a_restore(
     checkout: &Path,
     cargo: &Path,
@@ -860,6 +863,7 @@ const OPENAPI_PIPELINE: &str = "            .source(OpenApi::new().input(\"opena
 
 /// Copy the tracked half of a checkout — the project's source and the whole `.gnr8/` crate except
 /// gnr8's own build and cache directories — the way a second git worktree of one repository holds it.
+#[cfg(unix)]
 fn copy_checkout(from: &Path, to: &Path) {
     std::fs::create_dir_all(to.join(".gnr8/src")).unwrap();
     std::fs::copy(from.join("openapi.yaml"), to.join("openapi.yaml")).unwrap();
@@ -871,6 +875,7 @@ fn copy_checkout(from: &Path, to: &Path) {
 /// Leave a checkout with its `.gnr8/` sources and its warm build directory, but no worker.
 ///
 /// That is the state every fresh checkout is in, reached without paying for a cold compile.
+#[cfg(unix)]
 fn forget_worker(root: &Path, package: &str) {
     let _ = std::fs::remove_file(worker_binary(root, package));
     let _ = std::fs::remove_file(root.join(".gnr8/cache/worker.json"));
@@ -878,6 +883,7 @@ fn forget_worker(root: &Path, package: &str) {
 
 /// Every regular file under `dir`, so a test can find what the store published without knowing how
 /// the store files it.
+#[cfg(unix)]
 fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1035,7 +1041,21 @@ fn changes_uses_exit_one_only_for_a_gating_break() {
     let root = unique_dir("changes-exit");
     write_project(&root, "", OPENAPI_PIPELINE);
     std::fs::write(root.join("openapi.yaml"), TAGGED_OPENAPI_SOURCE).unwrap();
-    assert!(gnr8(&root, &["generate"], None).status.success());
+    // Seed generated artifacts through the engine directly so platforms whose atomic-rename
+    // commit primitive is unsupported (e.g. FreeBSD) still reach the `changes` assertions below.
+    let seed_run = gnr8_engine::worker::run_pipeline(
+        &root,
+        gnr8_engine::worker::WorkerPolicy::default(),
+        None,
+    )
+    .expect("seed fixture artifacts");
+    for artifact in &seed_run.outcome.artifacts {
+        let dest = root.join(&artifact.path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&dest, &artifact.text).unwrap();
+    }
 
     let git = |args: &[&str]| {
         Command::new("git")
@@ -1110,5 +1130,192 @@ fn changes_uses_exit_one_only_for_a_gating_break() {
         serde_json::Value::Null
     );
 
+    assert_combined_and_graph_only_changes(&root, &gating.stdout, &exempt.stdout);
+
     let _ = std::fs::remove_dir_all(root);
+}
+
+fn assert_combined_and_graph_only_changes(
+    root: &std::path::Path,
+    gating_json: &[u8],
+    exempt_json: &[u8],
+) {
+    // Combined file outputs + --graph-only must match full `changes` byte for byte on both
+    // gating (exit 1) and passing (exit 0) runs, and reject aliased output paths with exit 2.
+    let full_md = gnr8(root, &["changes", "--base", "HEAD", "--markdown"], None);
+    assert_eq!(full_md.status.code(), Some(1), "{}", combined(&full_md));
+
+    let out_dir = root.join("reports");
+    let md_file = out_dir.join("gating.md");
+    let json_file = out_dir.join("gating.json");
+    let combined_gating = gnr8(
+        root,
+        &[
+            "--json",
+            "changes",
+            "--base",
+            "HEAD",
+            "--graph-only",
+            "--markdown-output",
+            md_file.to_str().unwrap(),
+            "--json-output",
+            json_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+    {
+        assert_eq!(
+            combined_gating.status.code(),
+            Some(1),
+            "{}",
+            combined(&combined_gating)
+        );
+        assert_eq!(combined_gating.stdout, gating_json);
+        assert_eq!(std::fs::read(&json_file).unwrap(), gating_json);
+        assert_eq!(std::fs::read(&md_file).unwrap(), full_md.stdout);
+
+        let pass_md = out_dir.join("exempt.md");
+        let combined_exempt = gnr8(
+            root,
+            &[
+                "--json",
+                "changes",
+                "--base",
+                "HEAD",
+                "--exempt-tag",
+                "internal",
+                "--graph-only",
+                "--markdown-output",
+                pass_md.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert!(
+            combined_exempt.status.success(),
+            "{}",
+            combined(&combined_exempt)
+        );
+        assert_eq!(combined_exempt.stdout, exempt_json);
+        assert!(std::fs::read_to_string(&pass_md)
+            .unwrap()
+            .contains("Breaking — advisory or exempt"));
+    }
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple", windows)))]
+    {
+        let _ = (&gating_json, &full_md, &exempt_json);
+        assert_eq!(
+            combined_gating.status.code(),
+            Some(2),
+            "{}",
+            combined(&combined_gating)
+        );
+        assert!(
+            combined(&combined_gating).contains("atomic no-replace rename is not supported"),
+            "{}",
+            combined(&combined_gating)
+        );
+        assert!(!md_file.exists());
+        assert!(!json_file.exists());
+    }
+
+    let collided = gnr8(
+        root,
+        &[
+            "changes",
+            "--base",
+            "HEAD",
+            "--markdown-output",
+            "reports/same.out",
+            "--json-output",
+            "./reports/../reports/same.out",
+        ],
+        None,
+    );
+    assert_eq!(collided.status.code(), Some(2), "{}", combined(&collided));
+    assert!(
+        combined(&collided).contains("resolve to the same file"),
+        "{}",
+        combined(&collided)
+    );
+    #[cfg(unix)]
+    assert_stdio_conflict_rejected(root, &out_dir);
+}
+
+#[cfg(unix)]
+fn assert_stdio_conflict_rejected(root: &std::path::Path, out_dir: &std::path::Path) {
+    let stdout_log = out_dir.join("stdout-collision.log");
+    let stdout_file = std::fs::File::create(&stdout_log).unwrap();
+    let stdout_collision = Command::new(env!("CARGO_BIN_EXE_gnr8"))
+        .current_dir(root)
+        .args([
+            "--json",
+            "changes",
+            "--base",
+            "HEAD",
+            "--markdown-output",
+            stdout_log.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::from(stdout_file))
+        .output()
+        .unwrap();
+    assert_eq!(
+        stdout_collision.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&stdout_collision.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&stdout_collision.stderr).contains("same regular file as stdout"),
+        "{}",
+        String::from_utf8_lossy(&stdout_collision.stderr)
+    );
+
+    let stderr_log = out_dir.join("stderr-collision.log");
+    let stderr_file = std::fs::File::create(&stderr_log).unwrap();
+    let stderr_collision = Command::new(env!("CARGO_BIN_EXE_gnr8"))
+        .current_dir(root)
+        .args([
+            "changes",
+            "--base",
+            "HEAD",
+            "--json-output",
+            stderr_log.to_str().unwrap(),
+        ])
+        .stderr(std::process::Stdio::from(stderr_file))
+        .output()
+        .unwrap();
+    assert_eq!(stderr_collision.status.code(), Some(2));
+    let stderr_text = std::fs::read_to_string(&stderr_log).unwrap();
+    assert!(
+        stderr_text.contains("same regular file as stderr"),
+        "{stderr_text}"
+    );
+
+    // Cross-stream collision (stdout and stderr targeting the same regular file with
+    // `--markdown-output /dev/stderr`) must fail closed with a non-circular message.
+    let shared_log = out_dir.join("shared-stdio.log");
+    let shared_out = std::fs::File::create(&shared_log).unwrap();
+    let shared_err = shared_out.try_clone().unwrap();
+    let cross_collision = Command::new(env!("CARGO_BIN_EXE_gnr8"))
+        .current_dir(root)
+        .args([
+            "--json",
+            "changes",
+            "--base",
+            "HEAD",
+            "--markdown-output",
+            "/dev/stderr",
+        ])
+        .stdout(std::process::Stdio::from(shared_out))
+        .stderr(std::process::Stdio::from(shared_err))
+        .output()
+        .unwrap();
+    assert_eq!(cross_collision.status.code(), Some(2));
+    let shared_text = std::fs::read_to_string(&shared_log).unwrap();
+    assert!(
+        shared_text.contains("resolves to the same regular file as both stdout and stderr")
+            && !shared_text.contains("use /dev/"),
+        "{shared_text}"
+    );
 }

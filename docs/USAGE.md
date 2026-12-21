@@ -69,7 +69,7 @@ executes every built-in stage itself and asks the worker only for the stages you
 | `gnr8 generate` | `--force` | `.gnr8/` crate, the source dirs its `Source` reads | target paths, `generated/gnr8.graph.json`, `.gnr8/cache/manifest.json` | 0 reconciled; 1 protected output; 2 on error |
 | `gnr8 check` | — | `.gnr8/` crate, src, manifest | — (dry run) | **0 up-to-date; 1 stale/drifted**; 2 on error |
 | `gnr8 verify` | — | `.gnr8/` crate, src; the run's artifacts, materialized into a temporary tree | — (temporary tree only) | **0 at least one suite passed and none failed; 1 a suite failed or every suite skipped**; 2 on error or nothing to verify |
-| `gnr8 changes` | `--base <ref>`, repeatable `--exempt-tag <name>`, repeatable `--gate-operation "METHOD /path"`, `--markdown` | current pipeline plus the base commit's `generated/gnr8.graph.json` | — | **0 gate passed; 1 checked breaking finding**; 2 on error |
+| `gnr8 changes` | `--base <ref>`, repeatable `--exempt-tag <name>`, repeatable `--gate-operation "METHOD /path"`, `--markdown`, `--markdown-output <path>`, `--json-output <path>`, `--graph-only` | current pipeline plus the base commit's `generated/gnr8.graph.json` | optional `--markdown-output` / `--json-output` files | **0 gate passed; 1 checked breaking finding**; 2 on error |
 | `gnr8 watch` | `--debounce-ms N` (def 200) | `.gnr8/` crate (incl. `.gnr8/src/`), src | same as generate, on each change | 0 on Ctrl-C; 2 on error |
 | `gnr8 doctor` | — | `.gnr8/` crate, src, manifest | — | **0 healthy; 1 actionable problem**; 2 on error |
 | `gnr8 inspect routes\|schemas\|graph` | `[<dir>]` (positional, defaults to bundled fixture) | the `<dir>` Go module | — (prints) | 0; 2 on error |
@@ -90,6 +90,11 @@ Notes:
 - `watch` re-runs on a source-language edit (`.go`/`.py`/`.ts`, picked from the detected source language)
   OR a `*.rs` edit under `.gnr8/src/` (you changed the pipeline → recompile + re-run); it ignores its own
   outputs and the `.gnr8/target`/`.gnr8/cache` dirs (no regen loop).
+- `gnr8 changes --markdown-output` and `--json-output` publish regular files via atomic
+  no-replace/exchange renames on Linux and macOS (and atomic no-replace moves on Windows),
+  matching managed outputs. File destinations require a filesystem that supports them (such as
+  local ext4, xfs, btrfs, tmpfs, APFS, or NTFS); otherwise write to a local directory or stdout,
+  or place `RUNNER_TEMP` on a local filesystem in CI.
 - No command panics on bad input/missing toolchain — typed error → clean stderr + non-zero. A `.gnr8/`
   that is missing, won't compile, or whose `cargo` is absent surfaces as an actionable error.
 

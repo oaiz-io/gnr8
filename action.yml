@@ -22,6 +22,10 @@ inputs:
     description: Extra arguments passed to `gnr8 check`.
     required: false
     default: ""
+  skip-check:
+    description: Skip `gnr8 check` (for workflows that already run drift checks independently and only want API change reporting).
+    required: false
+    default: "false"
   report-api-changes:
     description: Run gnr8 changes, publish reports, and gate on checked breaking changes.
     required: false
@@ -73,6 +77,10 @@ inputs:
     description: Go version passed to actions/setup-go.
     required: false
     default: "stable"
+  go-cache-dependency-path:
+    description: Optional newline-separated go.sum paths passed to actions/setup-go cache-dependency-path.
+    required: false
+    default: ""
   setup-python:
     description: Install Python before running gnr8 check.
     required: false
@@ -127,6 +135,7 @@ runs:
         INSTALL_METHOD: ${{ inputs.install-method }}
         REQUESTED_VERSION: ${{ inputs.version }}
         REPORT_API_CHANGES: ${{ inputs.report-api-changes }}
+        SKIP_CHECK: ${{ inputs.skip-check }}
         FAIL_ON_BREAKING: ${{ inputs.fail-on-breaking }}
         ANNOTATE_API_CHANGES: ${{ inputs.annotate-api-changes }}
         BASE_REF: ${{ inputs.base-ref }}
@@ -147,6 +156,7 @@ runs:
         }
 
         validate_boolean cache "$CACHE_ENABLED"
+        validate_boolean skip-check "$SKIP_CHECK"
         validate_boolean report-api-changes "$REPORT_API_CHANGES"
         validate_boolean fail-on-breaking "$FAIL_ON_BREAKING"
         validate_boolean annotate-api-changes "$ANNOTATE_API_CHANGES"
@@ -157,6 +167,11 @@ runs:
 
         if [[ "$REPORT_API_CHANGES" == "true" && -z "$BASE_REF" ]]; then
           echo "gnr8 action: base-ref must not be empty when report-api-changes is true" >&2
+          exit 2
+        fi
+
+        if [[ "$SKIP_CHECK" == "true" && "$REPORT_API_CHANGES" != "true" ]]; then
+          echo "gnr8 action: skip-check cannot be true when report-api-changes is false (nothing would run)" >&2
           exit 2
         fi
 
@@ -217,6 +232,7 @@ runs:
       with:
         go-version: ${{ inputs.go-version }}
         check-latest: true
+        cache-dependency-path: ${{ inputs.go-cache-dependency-path }}
 
     - name: Set up Python
       if: ${{ inputs.setup-python == 'true' }}
@@ -311,6 +327,7 @@ runs:
         RELEASE_BIN: ${{ runner.temp }}/gnr8-bin/gnr8
       run: |
         set -euo pipefail
+        unset CDPATH
         if [[ -n "$INPUT_BINARY" ]]; then
           bin="$INPUT_BINARY"
         elif [[ "$INSTALL_METHOD" == "source" ]]; then
@@ -320,17 +337,56 @@ runs:
         fi
 
         if [[ "$INSTALL_METHOD" == "path" && -z "$INPUT_BINARY" ]]; then
-          if ! bin="$(command -v gnr8)"; then
+          if ! resolved_bin="$(type -P -- gnr8 && printf x)"; then
             echo "gnr8 action: install-method path requires an executable gnr8 on PATH" >&2
             exit 2
           fi
+          bin="${resolved_bin%$'\nx'}"
         fi
 
-        if [[ ! -x "$bin" ]]; then
+        if [[ "$bin" != */* ]]; then
+          if ! resolved_bin="$(type -P -- "$bin" && printf x)"; then
+            echo "gnr8 action: binary not found on PATH: $bin" >&2
+            exit 2
+          fi
+          resolved_bin="${resolved_bin%$'\nx'}"
+          if [[ "${resolved_bin##*/}" != "$bin" ]]; then
+            echo "gnr8 action: binary not found on PATH: $bin" >&2
+            exit 2
+          fi
+          bin="$resolved_bin"
+        fi
+
+        if [[ "$bin" != /* ]]; then
+          if [[ "$bin" == */* ]]; then
+            bin_dir="${bin%/*}"
+            bin_name="${bin##*/}"
+            if [[ -z "$bin_dir" ]]; then
+              bin_dir="."
+            fi
+          else
+            bin_dir="."
+            bin_name="$bin"
+          fi
+          [[ "$bin_dir" == "-" ]] && bin_dir="./-"
+          if ! bin_dir="$(cd -P -- "$bin_dir" && pwd -P && printf x)"; then
+            echo "gnr8 action: binary directory is inaccessible: $bin" >&2
+            exit 2
+          fi
+          bin_dir="${bin_dir%$'\nx'}"
+          bin="$bin_dir/$bin_name"
+        fi
+
+        if [[ ! -f "$bin" || ! -x "$bin" ]]; then
           echo "gnr8 action: binary is not executable: $bin" >&2
           exit 2
         fi
-        echo "path=$bin" >> "$GITHUB_OUTPUT"
+        if [[ "$bin" == *$'\n'* ]]; then
+          delimiter="gnr8_$(printf '%s' "$bin" | git hash-object --stdin)"
+          printf 'path<<%s\n%s\n%s\n' "$delimiter" "$bin" "$delimiter" >> "$GITHUB_OUTPUT"
+        else
+          printf 'path=%s\n' "$bin" >> "$GITHUB_OUTPUT"
+        fi
         "$bin" --version
 
     - name: Report API changes
@@ -384,6 +440,7 @@ runs:
         fi
 
     - name: Run gnr8 check
+      if: ${{ inputs.skip-check != 'true' }}
       shell: bash
       env:
         WORKING_DIRECTORIES: ${{ inputs.working-directories }}
@@ -393,6 +450,7 @@ runs:
         INSTALL_METHOD: ${{ inputs.install-method }}
       run: |
         set -euo pipefail
+        unset CDPATH
         if [[ -z "$INPUT_BINARY" && "$INSTALL_METHOD" == "source" ]]; then
           export GNR8_RESOURCE_DIR="$GITHUB_ACTION_PATH"
         fi
@@ -405,11 +463,17 @@ runs:
         done <<< "$WORKING_DIRECTORIES"
 
         for dir in "${dirs[@]}"; do
+          cd_dir="$dir"
+          [[ "$cd_dir" == "-" ]] && cd_dir="./-"
           echo "::group::gnr8 check $dir"
+          check_status=0
           # EXTRA_ARGS is intentionally shell-split so callers can pass flags like "--json -v".
           # shellcheck disable=SC2086
-          (cd "$dir" && "$GNR8_BIN" check $EXTRA_ARGS)
+          (cd -P -- "$cd_dir" && "$GNR8_BIN" check $EXTRA_ARGS) || check_status=$?
           echo "::endgroup::"
+          if [[ "$check_status" -ne 0 ]]; then
+            exit "$check_status"
+          fi
         done
 
     - name: Enforce API change gate

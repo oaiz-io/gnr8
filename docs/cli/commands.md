@@ -39,7 +39,7 @@ diagnostics.
 | `watch` | Regenerate after source changes | yes |
 | `check` | Detect generated drift without writing | no |
 | `verify` | Run generated SDK contract tests, Go/Python CLI help checks and docs code samples | no |
-| `changes` | Classify API changes against a committed graph artifact | no |
+| `changes` | Classify API changes against a committed graph artifact | no (optional `--markdown-output` / `--json-output` files) |
 | `inspect` | Explain extracted routes, schemas, or graph | no |
 | `doctor` | Diagnose workspace, output, and pipeline health | no |
 
@@ -251,6 +251,8 @@ gnr8 changes --base origin/main --gate-operation "POST /events" \
   --gate-operation "POST /events/integration/{provider}"
 gnr8 --json changes --base origin/main
 gnr8 changes --base origin/main --markdown
+gnr8 --json changes --base origin/main --markdown-output report.md
+gnr8 changes --base origin/main --graph-only
 ```
 
 Runs the current project pipeline without writing, then compares its projected graph with
@@ -281,8 +283,14 @@ comment: the base revision, operation and tag policy, the summary counts, and th
 indented code block with a `Code:` line, their affected SDK operations, and source locations.
 Non-empty groups appear in this order: `Breaking — protected surface`, `Breaking — advisory or
 exempt`, `Additive`, and `Documentation-only`, each with its count. Empty groups are omitted. It
-selects the report format, so it cannot be combined with `--json`. The GitHub Action publishes this
-output rather than formatting one of its own.
+selects the report format, so it cannot be combined with `--json`. To emit both formats from a
+single pipeline run, pass `--markdown-output <path>` and/or `--json-output <path>` alongside any
+stdout format (the two file paths must resolve to distinct destinations). Pass `--graph-only` to
+compare the projected, validated graph directly without running targets or post-processors (target
+and post-processor failures and post-processor diagnostics are skipped in that mode). The GitHub
+Action publishes the CLI's own Markdown output via `--markdown-output` in one invocation when
+supported by the installed CLI (earlier releases run `--json` and `--markdown` separately) rather
+than re-rendering JSON.
 
 JSON contains the requested and resolved base revision, sorted exempt-tag policy, summary counts,
 sorted exact operation policy, and deterministically sorted changes with stable dotted codes,

@@ -133,13 +133,21 @@ fn toolchains_available() -> bool {
     probe("go", "version") && probe("gofmt", "-h") && probe("cargo", "--version")
 }
 
-/// Run `gnr8 <args...>` in `root`, sharing through a store inside the staging dir so the run never
-/// reads or writes the developer's own.
+mod common;
+
+fn shared_store() -> &'static Path {
+    static STORE: std::sync::OnceLock<common::PerProcessStore> = std::sync::OnceLock::new();
+    common::per_process_store(&STORE, "verify-e2e-store")
+}
+
+/// Run `gnr8 <args...>` in `root`, sharing through a unique lock-owned per-process store inside
+/// `CARGO_TARGET_TMPDIR` so runs stay hermetic across edits and concurrent test processes while
+/// reusing `gofmt`, emission, and matching cache entries within one test run.
 fn run_gnr8_status(root: &Path, args: &[&str]) -> (i32, String, String) {
     let output = Command::new(GNR8_BIN)
         .args(args)
         .current_dir(root)
-        .env("GNR8_CACHE_STORE", root.join("gnr8-store"))
+        .env("GNR8_CACHE_STORE", shared_store())
         .output()
         .expect("spawn the gnr8 host binary");
     (

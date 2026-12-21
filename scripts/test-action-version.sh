@@ -88,6 +88,47 @@ cargo generate-lockfile --manifest-path "$tmp/project/.gnr8/Cargo.toml" --quiet
 assert_resolves "lock" "$tmp/project" "1.2.3+build.7"
 assert_resolves "v1.2.3+build.7" "$tmp/project" "1.2.3+build.7"
 
+# Literal `-` working directory passes `--manifest-path=-/.gnr8/Cargo.toml` cleanly to cargo tree.
+mkdir -p "$tmp/-/.gnr8/src"
+cp "$tmp/project/.gnr8/Cargo.toml" "$tmp/-/.gnr8/Cargo.toml"
+cp "$tmp/project/.gnr8/Cargo.lock" "$tmp/-/.gnr8/Cargo.lock"
+cp "$tmp/project/.gnr8/src/main.rs" "$tmp/-/.gnr8/src/main.rs"
+(
+  cd "$tmp"
+  assert_resolves "lock" "-" "1.2.3+build.7"
+)
+
+# Physical directory resolution matches the kernel when `WORKING_DIRECTORIES` uses `link/../proj`,
+# instead of letting Cargo collapse `..` lexically onto a sibling project.
+mkdir -p "$tmp/phys-root/shim" "$tmp/phys-root/proj/.gnr8/src" "$tmp/proj/.gnr8/src"
+ln -s "$tmp/phys-root/shim" "$tmp/phys-link"
+printf '%s\n' \
+  '[package]' \
+  'name = "action-phys-fixture"' \
+  'version = "0.1.0"' \
+  'edition = "2021"' \
+  '' \
+  '[dependencies]' \
+  'gnr8 = { path = "../../../direct" }' \
+  > "$tmp/phys-root/proj/.gnr8/Cargo.toml"
+printf 'fn main() {}\n' > "$tmp/phys-root/proj/.gnr8/src/main.rs"
+cargo generate-lockfile --manifest-path="$tmp/phys-root/proj/.gnr8/Cargo.toml" --quiet
+printf '%s\n' \
+  '[package]' \
+  'name = "action-decoy-fixture"' \
+  'version = "0.1.0"' \
+  'edition = "2021"' \
+  '' \
+  '[dependencies]' \
+  'gnr8 = { path = "../../transitive" }' \
+  > "$tmp/proj/.gnr8/Cargo.toml"
+printf 'fn main() {}\n' > "$tmp/proj/.gnr8/src/main.rs"
+cargo generate-lockfile --manifest-path="$tmp/proj/.gnr8/Cargo.toml" --quiet
+(
+  cd "$tmp"
+  assert_resolves "lock" "phys-link/../proj" "1.2.3+build.7"
+)
+
 mkdir -p "$tmp/other-project/.gnr8/src"
 printf '%s\n' \
   '[package]' \

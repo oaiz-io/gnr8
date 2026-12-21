@@ -33,5 +33,16 @@ anyhow = { workspace = true }   # anyhow ONLY here, never in the SDK or the engi
 notify-debouncer-full = { workspace = true } # debounced FS watcher for `gnr8 watch` (binary boundary, D-09)
 ctrlc = { workspace = true } # graceful Ctrl-C → AtomicBool stop flag for the watch loop (binary boundary)
 
+[target.'cfg(unix)'.dependencies]
+# Safe Unix file-descriptor primitives (`openat`/`O_NONBLOCK`, `fcntl` flag inspection/restoration,
+# and on Linux/Apple `RENAME_NOREPLACE`/`RENAME_EXCL` and `RENAME_EXCHANGE`/`RENAME_SWAP`) match
+# `gnr8-engine` with zero additional dependency entries.
+rustix = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 atomicwrites = { workspace = true }
+
+[dev-dependencies]
+# OS-held file locks let concurrent integration test processes own unique per-process cache stores
+# and reap exited stores safely on every platform without relying on PID namespaces or mtimes.
+fs2 = { workspace = true }

@@ -66,10 +66,6 @@ gates:
 	cargo test -p gnr8
 	cargo test -p gnr8-engine
 	cargo test -p gnr8-cli
-	cargo test -p gnr8-engine --test snapshot_graph --test snapshot_diagnostics --test snapshot_openapi --test snapshot_sdk --test determinism --test sdk_compile --test pysdk_compile --test tssdk_compile --test sdk_pipeline --test lifecycle --test operation_prose --test cli_emit --test snapshot_docs --test docs_emit --test docs_snippets_compile
-	cargo test -p gnr8-engine --test snapshot_nestjs_graph --test snapshot_nestjs_openapi
-	cargo test -p gnr8-engine --test sdk_lint
-	cargo test -p gnr8-engine --test rust_models
 
 # Restore the `typescript` toolchain for gnr8's OWN test suite (the nestjs snapshot extraction +
 # the tssdk_compile typecheck). gnr8 ships NO typescript — in real use `tsextract` borrows the user's

@@ -81,6 +81,10 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-cli-${{ matrix.target }}
+
       - name: Build and package gnr8
         shell: bash
         env:
@@ -114,6 +118,9 @@ jobs:
       - uses: actions/setup-go@v6
         with:
           go-version-file: goextract/go.mod
+          cache-dependency-path: |
+            goextract/go.sum
+            examples/*/go.sum
 
       - uses: actions/setup-python@v6
         with:

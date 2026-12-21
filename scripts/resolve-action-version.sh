@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset CDPATH
 
 requested_version="${REQUESTED_VERSION:-lock}"
 working_directories="${WORKING_DIRECTORIES:-.}"
@@ -16,8 +17,16 @@ fi
 
 locked_version() {
   local dir="$1"
-  local manifest="$dir/.gnr8/Cargo.toml"
-  local lock="$dir/.gnr8/Cargo.lock"
+  local cd_dir="$dir"
+  [[ "$cd_dir" == "-" ]] && cd_dir="./-"
+  local phys_dir
+  if ! phys_dir="$(cd -P -- "$cd_dir" && pwd -P && printf x)"; then
+    echo "gnr8 action: working directory is inaccessible: $dir" >&2
+    return 2
+  fi
+  phys_dir="${phys_dir%$'\nx'}"
+  local manifest="$phys_dir/.gnr8/Cargo.toml"
+  local lock="$phys_dir/.gnr8/Cargo.lock"
   local tree
 
   if [[ ! -f "$manifest" ]]; then
@@ -30,7 +39,7 @@ locked_version() {
   fi
   if ! tree="$(cargo tree \
     --locked \
-    --manifest-path "$manifest" \
+    --manifest-path="$manifest" \
     --depth 1 \
     --edges normal \
     --prefix depth 2>&1)"; then

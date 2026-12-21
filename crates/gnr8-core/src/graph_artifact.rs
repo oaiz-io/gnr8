@@ -74,15 +74,24 @@ impl serde::Serialize for GraphArtifact {
     }
 }
 
+/// Validate that `graph` has unambiguous comparison identities for the versioned graph artifact.
+///
+/// # Errors
+///
+/// Returns [`crate::CoreError::GraphArtifact`] if comparison identities are invalid.
+pub(crate) fn validate_graph(graph: &ApiGraph) -> Result<(), crate::CoreError> {
+    validate_comparison_identities(graph).map_err(|message| crate::CoreError::GraphArtifact {
+        message: format!("{GRAPH_ARTIFACT_PATH} contains an invalid graph: {message}"),
+    })
+}
+
 /// The one serialization both entry points above go through.
 ///
 /// `schema_version` is passed rather than assumed, so [`GraphArtifact::to_json`] still writes the
 /// envelope version the artifact it was called on actually carries — a serializer that substituted
 /// the current constant would quietly relabel an artifact read at another one.
 fn json_of(schema_version: u32, graph: &ApiGraph) -> Result<String, crate::CoreError> {
-    validate_comparison_identities(graph).map_err(|message| crate::CoreError::GraphArtifact {
-        message: format!("{GRAPH_ARTIFACT_PATH} contains an invalid graph: {message}"),
-    })?;
+    validate_graph(graph)?;
     let mut text = serde_json::to_string_pretty(&GraphArtifactRef {
         schema_version,
         graph,

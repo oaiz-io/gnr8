@@ -11,6 +11,12 @@ must move the minor version.
 
 ### Added
 
+- `gnr8 changes` supports `--markdown-output <path>`, `--json-output <path>`, and `--graph-only`
+  (backed by `gnr8_engine::pipeline::run_graph_only` and `gnr8_engine::worker::run_graph_pipeline`)
+  so callers and CI can emit both report formats from one pipeline run or skip target emission and
+  post-processors when comparing projected graphs.
+- Composite GitHub Action inputs `skip-check` and `go-cache-dependency-path` allow skipping
+  redundant `gnr8 check` steps and scoping Go module caching.
 - `Artifacts::get` looks up one artifact by exact project-relative path in `O(log n)` time.
 - `gnr8::protocol::Patched::unchanged` and `gnr8::protocol::write_frame_with_bodies` support
   zero-copy frame serialization for unchanged spans and borrowed artifact bodies under protocol
@@ -18,6 +24,12 @@ must move the minor version.
 
 ### Changed
 
+- **Single-pass Action change reporting and CI/test cache reuse.** `scripts/run-action-changes.sh`
+  renders JSON and Markdown in one `gnr8 changes --json --markdown-output` invocation when supported
+  by the installed CLI; CI workflows add explicit `go.sum` cache-dependency paths and release
+  dry-run Rust caching; CLI e2e test binaries share fresh per-process `CARGO_TARGET_TMPDIR` stores;
+  and `make gates` removes duplicate integration-test invocations already covered by
+  `cargo test -p gnr8-engine`.
 - **Warm host/worker IPC and `Artifacts` allocation reductions.** `WorkerSession` buffers worker
   stdio pipes, streams fresh artifact bodies without cloning text, tracks read-only built-in
   transform spans on terminal one-shot sessions, and preserves reusable session state across

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Run one API change report per project while preserving exit 1 for optional final enforcement.
 set -euo pipefail
+unset CDPATH
 
 : "${GNR8_BIN:?GNR8_BIN is required}"
 : "${BASE_REF:?BASE_REF is required}"
@@ -39,13 +40,13 @@ summary_failed() {
   summary_stopped=true
 }
 
-# Run one report for $dir into $1 and hand back the gate status. Only 0 and 1 are gate answers; any
-# other status is a failed analysis and stops the whole step.
+# Run one report for $phys_dir into $1 and hand back the gate status. Only 0 and 1 are gate answers;
+# any other status is a failed analysis and stops the whole step.
 report() {
   local destination="$1"
   shift
   local status=0
-  (cd "$dir" && "$GNR8_BIN" "$@") > "$destination" 2> "$stderr" || status=$?
+  (cd -- "$phys_dir" && "$GNR8_BIN" "$@") > "$destination" 2> "$stderr" || status=$?
   if [[ -s "$stderr" ]]; then
     cat "$stderr" >&2
   fi
@@ -55,6 +56,54 @@ report() {
   fi
   return "$status"
 }
+
+workspace_root="$(pwd -P && printf x)"
+workspace_root="${workspace_root%$'\nx'}"
+
+if [[ ! -d "$RUNNER_TEMP" ]]; then
+  echo "gnr8 action: RUNNER_TEMP '$RUNNER_TEMP' does not exist" >&2
+  exit 2
+fi
+runner_temp_target="$RUNNER_TEMP"
+[[ "$runner_temp_target" == "-" ]] && runner_temp_target="./-"
+RUNNER_TEMP="$(cd -P -- "$runner_temp_target" && pwd -P && printf x)"
+RUNNER_TEMP="${RUNNER_TEMP%$'\nx'}"
+
+if [[ "$GNR8_BIN" != */* ]]; then
+  if ! resolved_gnr8="$(type -P -- "$GNR8_BIN" && printf x)"; then
+    echo "gnr8 action: GNR8_BIN '$GNR8_BIN' was not found on PATH" >&2
+    exit 2
+  fi
+  resolved_gnr8="${resolved_gnr8%$'\nx'}"
+  if [[ "${resolved_gnr8##*/}" != "$GNR8_BIN" ]]; then
+    echo "gnr8 action: GNR8_BIN '$GNR8_BIN' was not found on PATH" >&2
+    exit 2
+  fi
+  GNR8_BIN="$resolved_gnr8"
+fi
+if [[ "$GNR8_BIN" != /* ]]; then
+  if [[ "$GNR8_BIN" == */* ]]; then
+    gnr8_bin_dir="${GNR8_BIN%/*}"
+    gnr8_bin_name="${GNR8_BIN##*/}"
+    if [[ -z "$gnr8_bin_dir" ]]; then
+      gnr8_bin_dir="."
+    fi
+  else
+    gnr8_bin_dir="."
+    gnr8_bin_name="$GNR8_BIN"
+  fi
+  [[ "$gnr8_bin_dir" == "-" ]] && gnr8_bin_dir="./-"
+  if ! gnr8_bin_dir="$(cd -P -- "$gnr8_bin_dir" && pwd -P && printf x)"; then
+    echo "gnr8 action: GNR8_BIN directory is inaccessible for '$GNR8_BIN'" >&2
+    exit 2
+  fi
+  gnr8_bin_dir="${gnr8_bin_dir%$'\nx'}"
+  GNR8_BIN="$gnr8_bin_dir/$gnr8_bin_name"
+fi
+if [[ ! -f "$GNR8_BIN" || ! -x "$GNR8_BIN" ]]; then
+  echo "gnr8 action: GNR8_BIN '$GNR8_BIN' is not executable" >&2
+  exit 2
+fi
 
 report_root="$(mktemp -d "$RUNNER_TEMP/gnr8-api-changes.XXXXXXXX")"
 # Intermediates live outside report_root, which is uploaded verbatim as the run's artifact.
@@ -115,7 +164,29 @@ if [[ "$annotate" == true ]] && ! command -v python3 >/dev/null 2>&1; then
   echo 'gnr8 action: annotate-api-changes requires python3; install python3 or set annotate-api-changes to "false"' >&2
   exit 2
 fi
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+script_source="${BASH_SOURCE[0]}"
+if [[ "$script_source" == */* ]]; then
+  script_parent="${script_source%/*}"
+  [[ -z "$script_parent" ]] && script_parent="/"
+else
+  script_parent="."
+fi
+[[ "$script_parent" == "-" ]] && script_parent="./-"
+script_dir="$(cd -P -- "$script_parent" && pwd -P && printf x)"
+script_dir="${script_dir%$'\nx'}"
+
+# Probe once whether this CLI release supports `--markdown-output`. Remove the two-invocation
+# branch once the composite Action drops support for pre-0.27 `version: lock` binaries.
+supports_markdown_output=false
+if ! changes_help="$("$GNR8_BIN" changes --help 2>&1)"; then
+  echo "gnr8 action: failed to inspect '$GNR8_BIN changes --help':" >&2
+  printf '%s\n' "$changes_help" >&2
+  exit 2
+fi
+md_opt_re='(^|[[:space:],])--markdown-output([[:space:]=]|$)'
+if [[ "$changes_help" =~ $md_opt_re ]]; then
+  supports_markdown_output=true
+fi
 
 gating=false
 breaking_changes=false
@@ -124,7 +195,21 @@ gating_count=0
 metadata_complete=true
 index=0
 for dir in "${dirs[@]}"; do
-  if ! (cd "$dir" && git rev-parse --verify --quiet --end-of-options "${BASE_REF}^{commit}" >/dev/null); then
+  cd_dir="$dir"
+  [[ "$cd_dir" == "-" ]] && cd_dir="./-"
+  if ! phys_dir="$(cd -P -- "$cd_dir" && pwd -P && printf x)"; then
+    echo "gnr8 action: working directory is inaccessible: '$dir'" >&2
+    exit 2
+  fi
+  phys_dir="${phys_dir%$'\nx'}"
+  if [[ "$phys_dir" == "$workspace_root" ]]; then
+    annotation_dir="."
+  elif [[ "$phys_dir" == "$workspace_root/"* ]]; then
+    annotation_dir="${phys_dir#"$workspace_root/"}"
+  else
+    annotation_dir="$phys_dir"
+  fi
+  if ! (cd -- "$phys_dir" && git rev-parse --verify --quiet --end-of-options "${BASE_REF}^{commit}" >/dev/null); then
     echo "gnr8 action: base ref '$BASE_REF' is unavailable from '$dir'; checkout with fetch-depth: 0 and ensure the ref exists" >&2
     exit 2
   fi
@@ -138,19 +223,36 @@ for dir in "${dirs[@]}"; do
   stderr="$project_root/stderr.txt"
 
   echo "::group::gnr8 changes project $index"
-  # Each format is rendered by the CLI. The Markdown report is a second invocation rather than a
-  # second implementation of the format here: `changes` is deterministic and this run reads the
-  # cache the first one just filled, so it costs a fraction of it and no formatting lives here.
-  status=0
-  report "$json" --json "${change_args[@]}" || status=$?
-  body_status=0
-  report "$body" "${change_args[@]}" --markdown || body_status=$?
-  if [[ "$status" -ne "$body_status" ]]; then
-    echo "gnr8 action: '$dir' reported gate status $status as JSON and $body_status as Markdown" >&2
+  if [[ "$supports_markdown_output" == true ]]; then
+    # Both formats come from one CLI invocation: JSON on stdout and Markdown via --markdown-output,
+    # rendered from the same report with a single gate exit code and no second pipeline run.
+    status=0
+    report "$json" --json "${change_args[@]}" --markdown-output "$body" || status=$?
+    if [[ "$status" -eq 1 ]]; then
+      gating=true
+    fi
+  else
+    # Earlier CLI builds render one format per invocation: collect JSON and Markdown separately and
+    # require identical gate status from both.
+    json_status=0
+    report "$json" --json "${change_args[@]}" || json_status=$?
+    markdown_status=0
+    report "$body" "${change_args[@]}" --markdown || markdown_status=$?
+    if [[ "$json_status" -ne "$markdown_status" ]]; then
+      echo "gnr8 action: JSON ($json_status) and Markdown ($markdown_status) change checks disagreed for '$dir'" >&2
+      exit 2
+    fi
+    if [[ "$json_status" -eq 1 ]]; then
+      gating=true
+    fi
+  fi
+  if [[ ! -s "$json" ]]; then
+    echo "gnr8 action: '$dir' produced an empty JSON report at '$json'" >&2
     exit 2
   fi
-  if [[ "$status" -eq 1 ]]; then
-    gating=true
+  if [[ ! -s "$body" ]]; then
+    echo "gnr8 action: '$dir' produced an empty Markdown report at '$body'" >&2
+    exit 2
   fi
 
   project_breaking="$(sed -n 's/^[[:space:]]*"breaking": \([0-9][0-9]*\),$/\1/p' "$json")"
@@ -199,11 +301,11 @@ for dir in "${dirs[@]}"; do
   if [[ "$annotate" == true ]]; then
     annotation_status=0
     if [[ "$fail_on_breaking" == true ]]; then
-      python3 "$script_dir/emit-action-annotations.py" "$json" "$dir" "$artifact_name" \
+      python3 "$script_dir/emit-action-annotations.py" -- "$json" "$annotation_dir" "$artifact_name" \
         || annotation_status=$?
     else
-      python3 "$script_dir/emit-action-annotations.py" --advisory \
-        "$json" "$dir" "$artifact_name" || annotation_status=$?
+      python3 "$script_dir/emit-action-annotations.py" --advisory -- \
+        "$json" "$annotation_dir" "$artifact_name" || annotation_status=$?
     fi
     if [[ "$annotation_status" -ne 0 ]]; then
       echo "::warning::gnr8 action: could not publish API change annotations; see the reports in the \"$artifact_name\" artifact. The API change gate is unchanged."
