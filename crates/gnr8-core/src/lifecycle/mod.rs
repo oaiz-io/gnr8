@@ -176,9 +176,13 @@ impl WritePlan {
     /// `gnr8 check`, which never writes and so has no lock to classify under, remains its caller.
     #[must_use]
     pub fn unclassified(artifacts: &[Artifact]) -> Self {
+        Self::unclassified_with_hashes(artifacts, artifact_hashes(artifacts))
+    }
+
+    fn unclassified_with_hashes(artifacts: &[Artifact], hashes: Vec<String>) -> Self {
         let files = artifacts
             .iter()
-            .zip(artifact_hashes(artifacts))
+            .zip(hashes)
             .map(|(artifact, new_hash)| PlannedFile {
                 path: artifact.path.clone(),
                 action: WriteAction::Write,
@@ -287,7 +291,7 @@ fn reconcile_manifest_path_aliases<'a>(
     project_dir: &Dir,
     manifest: &mut Manifest,
     current_paths: impl IntoIterator<Item = &'a str>,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let mut renamed = false;
     for path in current_paths {
         if manifest.recorded_hash(path).is_some() {
@@ -312,7 +316,7 @@ fn reconcile_manifest_path_aliases<'a>(
             .files
             .sort_by(|left, right| left.path.cmp(&right.path));
     }
-    Ok(())
+    Ok(renamed)
 }
 
 fn validate_manifest_paths(manifest: &Manifest) -> Result<(), crate::CoreError> {
@@ -423,7 +427,7 @@ pub fn apply_writes_with_anchors(
     let safe_paths = validate_write_plan(project_root, plan)?;
     let mut out = GenerateOutcome::default();
     let project_dir = open_project_dir(project_root)?;
-    reconcile_manifest_path_aliases(
+    let _ = reconcile_manifest_path_aliases(
         &project_dir,
         manifest,
         plan.files.iter().map(|file| file.path.as_str()),
@@ -1324,7 +1328,7 @@ fn recover_abandoned_generations_locked(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(recovery_io_error(err)),
         }
-        fs2::FileExt::unlock(&file).map_err(recovery_io_error)?;
+        fs2::FileExt::unlock(&file.0).map_err(recovery_io_error)?;
         drop(file);
     }
     sync_dir(&operation.journal_dir).map_err(recovery_io_error)?;
@@ -1374,7 +1378,7 @@ fn record_recovered_hash(
 fn acquire_generation_journals(
     dir: &Dir,
     project_root: &Path,
-) -> Result<Vec<(String, std::fs::File, GenerationJournal)>, crate::CoreError> {
+) -> Result<Vec<(String, TransactionLease, GenerationJournal)>, crate::CoreError> {
     let mut names = Vec::new();
     let mut building_names = Vec::new();
     for entry in dir.read_dir(".").map_err(recovery_io_error)? {
@@ -1395,7 +1399,7 @@ fn acquire_generation_journals(
                     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
                     Err(err) => return Err(recovery_io_error(err)),
                 }
-                fs2::FileExt::unlock(&file).map_err(recovery_io_error)?;
+                fs2::FileExt::unlock(&file.0).map_err(recovery_io_error)?;
                 drop(file);
                 sync_dir(dir).map_err(recovery_io_error)?;
             }
@@ -1408,7 +1412,7 @@ fn acquire_generation_journals(
     for name in names {
         let mut options = OpenOptions::new();
         options.read(true).write(true).follow(FollowSymlinks::No);
-        let mut file = match dir.open_with(&name, &options) {
+        let file = match dir.open_with(&name, &options) {
             Ok(file) => file.into_std(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => return Err(recovery_io_error(err)),
@@ -1418,8 +1422,9 @@ fn acquire_generation_journals(
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(err) => return Err(recovery_io_error(err)),
         }
+        let mut lease = TransactionLease(file);
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(recovery_io_error)?;
+        lease.0.read_to_end(&mut bytes).map_err(recovery_io_error)?;
         let journal: GenerationJournal =
             serde_json::from_slice(&bytes).map_err(|err| crate::CoreError::Manifest {
                 message: format!("invalid interrupted-generation journal {name:?}: {err}"),
@@ -1456,7 +1461,7 @@ fn acquire_generation_journals(
                 });
             }
         }
-        journals.push((name, file, journal));
+        journals.push((name, lease, journal));
     }
     Ok(journals)
 }
@@ -1661,7 +1666,7 @@ struct GenerationJournalFile {
 struct GenerationLease {
     dir: Dir,
     name: String,
-    file: std::fs::File,
+    file: TransactionLease,
     guard: GenerationGuard,
 }
 
@@ -1682,9 +1687,10 @@ fn lock_generation_guard(dir: &Dir) -> std::io::Result<GenerationGuard> {
         .follow(FollowSymlinks::No);
     let file = dir.open_with(".gnr8-generation.lock", &options)?.into_std();
     fs2::FileExt::lock_exclusive(&file)?;
-    file.sync_all()?;
+    let guard = GenerationGuard(file);
+    guard.0.sync_all()?;
     sync_dir(dir)?;
-    Ok(GenerationGuard(file))
+    Ok(guard)
 }
 
 impl GenerationLease {
@@ -1746,7 +1752,7 @@ impl GenerationLease {
             return Ok(Self {
                 dir: dir.try_clone()?,
                 name,
-                file,
+                file: TransactionLease(file),
                 guard,
             });
         }
@@ -1758,7 +1764,7 @@ impl GenerationLease {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        fs2::FileExt::unlock(&self.file)?;
+        fs2::FileExt::unlock(&self.file.0)?;
         drop(self.file);
         drop(self.guard);
         sync_dir(&self.dir)
@@ -1793,12 +1799,13 @@ fn create_named_transaction_lease(dir: &Dir, name: &str) -> std::io::Result<Tran
         .follow(FollowSymlinks::No);
     let lease = dir.open_with(name, &options)?.into_std();
     fs2::FileExt::try_lock_exclusive(&lease)?;
-    lease.sync_all()?;
-    Ok(TransactionLease(lease))
+    let lease = TransactionLease(lease);
+    lease.0.sync_all()?;
+    Ok(lease)
 }
 
 enum TransactionLeaseState {
-    Acquired(std::fs::File),
+    Acquired(TransactionLease),
     Held,
     Missing,
 }
@@ -1818,7 +1825,7 @@ fn open_named_transaction_lease(dir: &Dir, name: &str) -> std::io::Result<Transa
         Err(err) => return Err(err),
     };
     match fs2::FileExt::try_lock_exclusive(&lease) {
-        Ok(()) => Ok(TransactionLeaseState::Acquired(lease)),
+        Ok(()) => Ok(TransactionLeaseState::Acquired(TransactionLease(lease))),
         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(TransactionLeaseState::Held),
         Err(err) => Err(err),
     }
@@ -2080,7 +2087,7 @@ fn cleanup_unpublished_transaction(
     parent: &Dir,
     dir: Dir,
     dir_name: &str,
-    lease: Option<std::fs::File>,
+    lease: Option<TransactionLease>,
     external_lease_name: Option<&str>,
 ) -> std::io::Result<()> {
     for entry in dir.read_dir(".")? {
@@ -2109,7 +2116,7 @@ fn cleanup_unpublished_transaction(
         Err(err) => return Err(err),
     }
     if let Some(lease) = lease {
-        fs2::FileExt::unlock(&lease)?;
+        fs2::FileExt::unlock(&lease.0)?;
         drop(lease);
     }
     drop(dir);
@@ -2162,7 +2169,7 @@ fn cleanup_orphaned_construction_leases(parent: &Dir) -> std::io::Result<()> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        fs2::FileExt::unlock(&lease)?;
+        fs2::FileExt::unlock(&lease.0)?;
         drop(lease);
         sync_dir(parent)?;
     }
@@ -2300,7 +2307,7 @@ fn recover_published_transaction(
     parent: &Dir,
     dir: Dir,
     dir_name: &str,
-    lease: std::fs::File,
+    lease: TransactionLease,
     journal: OutputTransactionJournal,
 ) -> std::io::Result<Option<(String, String)>> {
     let leaf = journal.destination;
@@ -2379,7 +2386,7 @@ fn cleanup_published_transaction_residue(
     parent: &Dir,
     dir: Dir,
     dir_name: &str,
-    lease: Option<std::fs::File>,
+    lease: Option<TransactionLease>,
 ) -> std::io::Result<()> {
     match dir.remove_file("lease") {
         Ok(()) => {}
@@ -2387,7 +2394,7 @@ fn cleanup_published_transaction_residue(
         Err(err) => return Err(err),
     }
     if let Some(lease) = lease {
-        fs2::FileExt::unlock(&lease)?;
+        fs2::FileExt::unlock(&lease.0)?;
         drop(lease);
     }
     drop(dir);
@@ -2403,7 +2410,7 @@ fn cleanup_recovered_transaction(
     parent: &Dir,
     dir: Dir,
     dir_name: &str,
-    lease: std::fs::File,
+    lease: TransactionLease,
 ) -> std::io::Result<()> {
     for name in ["previous", "next", "approved", "installed"] {
         match dir.remove_file(name) {
@@ -2417,7 +2424,7 @@ fn cleanup_recovered_transaction(
     sync_dir(&dir)?;
     dir.remove_file("lease")?;
     run_cleanup_lease_removed_hook();
-    fs2::FileExt::unlock(&lease)?;
+    fs2::FileExt::unlock(&lease.0)?;
     drop(lease);
     drop(dir);
     match parent.remove_dir(dir_name) {
@@ -2800,7 +2807,7 @@ pub fn plan_only(
     let mut manifest = manifest::load(&project_root.join(WORKSPACE_DIR))?;
     validate_manifest_paths(&manifest)?;
     let project_dir = open_project_dir(project_root)?;
-    reconcile_manifest_path_aliases(
+    let _ = reconcile_manifest_path_aliases(
         &project_dir,
         &mut manifest,
         artifacts.iter().map(|artifact| artifact.path.as_str()),
@@ -2855,16 +2862,32 @@ pub fn regenerate_with_anchors(
         })?;
     recover_abandoned_generations_locked(project_root, &operation)?;
     let gnr8_dir = project_root.join(WORKSPACE_DIR);
-    let mut manifest = manifest::load(&gnr8_dir)?;
+    let (mut manifest, manifest_canonical) = manifest::load_with_canonical_flag(&gnr8_dir)?;
     validate_manifest_paths(&manifest)?;
-    reconcile_manifest_path_aliases(
+    let aliases_changed = reconcile_manifest_path_aliases(
         &operation.project_dir,
         &mut manifest,
         artifacts.iter().map(|artifact| artifact.path.as_str()),
     )
     .map_err(recovery_io_error)?;
 
-    let plan = WritePlan::unclassified(artifacts);
+    let mut precomputed_hashes = None;
+    if manifest_canonical && !aliases_changed {
+        match try_noop_generate_locked(&operation.project_dir, artifacts, &manifest)? {
+            NoopCheck::Unchanged(outcome) => {
+                drop(operation);
+                return Ok(outcome);
+            }
+            NoopCheck::NeedsDurable { computed_hashes } => {
+                precomputed_hashes = computed_hashes;
+            }
+        }
+    }
+
+    let plan = match precomputed_hashes {
+        Some(hashes) => WritePlan::unclassified_with_hashes(artifacts, hashes),
+        None => WritePlan::unclassified(artifacts),
+    };
 
     let recovery_files = generation_recovery_files(
         &manifest,
@@ -2885,6 +2908,119 @@ pub fn regenerate_with_anchors(
     manifest.save(&gnr8_dir)?;
     generation_lease.finish().map_err(recovery_io_error)?;
     Ok(outcome)
+}
+
+enum NoopCheck {
+    Unchanged(GenerateOutcome),
+    NeedsDurable {
+        computed_hashes: Option<Vec<String>>,
+    },
+}
+
+/// Authoritative under-lock no-op check: when the canonical manifest already owns the exact same
+/// output set (same paths, hashes, and `SOURCE_GENERATED` provenance), every output directory has
+/// zero pending interrupted transactions, and every file on disk holds the exact generated bytes,
+/// skip durable lease and manifest publication.
+///
+/// Compares generated artifact hashes against the manifest BEFORE reading any files on disk so a
+/// changed run never pays double disk reads (and reuses the computed hashes in [`WritePlan`]).
+/// Any mismatch, missing directory, pending transaction, or read failure returns
+/// [`NoopCheck::NeedsDurable`] so the caller executes the full durable generation path.
+fn try_noop_generate_locked(
+    project_dir: &Dir,
+    artifacts: &[Artifact],
+    manifest: &Manifest,
+) -> Result<NoopCheck, crate::CoreError> {
+    if manifest.files.len() != artifacts.len() {
+        return Ok(NoopCheck::NeedsDurable {
+            computed_hashes: None,
+        });
+    }
+
+    // Because `validate_output_paths` already proved every artifact path is unique and
+    // `manifest.files` is sorted and unique, matching every artifact 1-to-1 proves zero stale
+    // entries, zero newly adopted files, and zero ownership-provenance repairs.
+    let mut matched_entries = Vec::with_capacity(artifacts.len());
+    for artifact in artifacts {
+        let Ok(idx) = manifest
+            .files
+            .binary_search_by(|entry| entry.path.as_str().cmp(artifact.path.as_str()))
+        else {
+            return Ok(NoopCheck::NeedsDurable {
+                computed_hashes: None,
+            });
+        };
+        let entry = &manifest.files[idx];
+        if entry.source != SOURCE_GENERATED {
+            return Ok(NoopCheck::NeedsDurable {
+                computed_hashes: None,
+            });
+        }
+        matched_entries.push(entry);
+    }
+
+    // Compare generated hashes against the manifest in memory before touching disk, avoiding
+    // duplicate disk reads on changed runs and carrying the computed hashes forward to `WritePlan`.
+    let hashes = artifact_hashes(artifacts);
+    if !hashes
+        .iter()
+        .zip(&matched_entries)
+        .all(|(hash, entry)| hash == &entry.hash)
+    {
+        return Ok(NoopCheck::NeedsDurable {
+            computed_hashes: Some(hashes),
+        });
+    }
+
+    let mut dirs = OutputDirs::new(project_dir);
+    let mut homes = Vec::with_capacity(artifacts.len());
+    for artifact in artifacts {
+        let Ok((parent_rel, leaf)) = split_output_path(&artifact.path) else {
+            return Ok(NoopCheck::NeedsDurable {
+                computed_hashes: Some(hashes),
+            });
+        };
+        let Ok(Some(home)) = dirs.reach(parent_rel, false) else {
+            return Ok(NoopCheck::NeedsDurable {
+                computed_hashes: Some(hashes),
+            });
+        };
+        if dirs
+            .at(home)
+            .is_none_or(|parent| !parent.pending.is_empty())
+        {
+            return Ok(NoopCheck::NeedsDurable {
+                computed_hashes: Some(hashes),
+            });
+        }
+        homes.push((home, leaf));
+    }
+
+    let work: Vec<(&Artifact, (usize, &str))> = artifacts.iter().zip(homes).collect();
+    let checks = crate::parallel::map_ordered(&work, |(artifact, (home, leaf))| {
+        let Some(parent) = dirs.at(*home) else {
+            return Ok(false);
+        };
+        let Ok(Some(disk_bytes)) = read_file_optional(&parent.dir, leaf) else {
+            return Ok(false);
+        };
+        Ok(disk_bytes == artifact.text.as_bytes())
+    })?;
+    if !checks.into_iter().all(|matched| matched) {
+        return Ok(NoopCheck::NeedsDurable {
+            computed_hashes: Some(hashes),
+        });
+    }
+
+    Ok(NoopCheck::Unchanged(GenerateOutcome {
+        written: Vec::new(),
+        unchanged: artifacts
+            .iter()
+            .map(|artifact| artifact.path.clone())
+            .collect(),
+        skipped: Vec::new(),
+        deleted: Vec::new(),
+    }))
 }
 
 /// Run a host-side state publication while holding the same project generation lock as output and
@@ -2976,11 +3112,15 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_root(name: &str) -> std::path::PathBuf {
+        let sequence = super::TEMP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("gnr8-{name}-{nanos}"));
+        let dir = std::env::temp_dir().join(format!(
+            "gnr8-{name}-{}-{nanos}-{sequence}",
+            std::process::id()
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -4321,5 +4461,86 @@ mod tests {
                 .and_then(serde_json::Value::as_str),
             Some("external.yaml#/components/schemas/Book")
         );
+    }
+
+    #[test]
+    fn noop_regenerate_under_lock_skips_lease_and_manifest_rewrite_but_still_handles_repairs() {
+        let root = temp_root("noop-fast-path");
+        std::fs::create_dir_all(root.join(super::WORKSPACE_DIR)).unwrap();
+        let artifacts = vec![
+            crate::sdk::Artifact::new("sdk/a.ts", "export const a = 1;\n"),
+            crate::sdk::Artifact::new("sdk/b.ts", "export const b = 2;\n"),
+        ];
+
+        // First generation writes outputs and canonical manifest.
+        let first = super::regenerate(&root, &artifacts, false).unwrap();
+        assert_eq!(first.written, vec!["sdk/a.ts", "sdk/b.ts"]);
+        let manifest_path = root.join(".gnr8/cache/manifest.json");
+        let meta_before = std::fs::metadata(&manifest_path).unwrap();
+
+        // Second identical generation takes the under-lock no-op fast path: zero writes/deletes,
+        // zero generation leases created (enforced via hook!), and manifest untouched.
+        let lease_created = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let lease_flag = std::sync::Arc::clone(&lease_created);
+        after_generation_marker_created(move || {
+            lease_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let second = super::regenerate(&root, &artifacts, false).unwrap();
+        // Clear any unconsumed hook so subsequent calls run cleanly.
+        super::GENERATION_MARKER_CREATED_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+        assert!(
+            !lease_created.load(std::sync::atomic::Ordering::SeqCst),
+            "no-op fast path must create ZERO generation lease markers"
+        );
+        assert!(second.written.is_empty(), "{:?}", second.written);
+        assert!(second.deleted.is_empty(), "{:?}", second.deleted);
+        assert!(second.skipped.is_empty(), "{:?}", second.skipped);
+        assert_eq!(second.unchanged, vec!["sdk/a.ts", "sdk/b.ts"]);
+        let meta_after = std::fs::metadata(&manifest_path).unwrap();
+        assert_eq!(
+            meta_before.modified().unwrap(),
+            meta_after.modified().unwrap(),
+            "no-op fast path must not rewrite manifest.json"
+        );
+        assert!(std::fs::read_dir(root.join(".gnr8/cache"))
+            .unwrap()
+            .all(|entry| !super::is_generation_lease_name(
+                &entry.unwrap().file_name().to_string_lossy()
+            )));
+
+        // A minified (non-canonical) current-version manifest.json must NOT take the no-op fast
+        // path: it must be normalized back to canonical pretty-printed JSON.
+        let canonical_bytes = std::fs::read(&manifest_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&canonical_bytes).unwrap();
+        let minified = serde_json::to_vec(&parsed).unwrap();
+        assert_ne!(minified, canonical_bytes);
+        std::fs::write(&manifest_path, &minified).unwrap();
+        let normalized_run = super::regenerate(&root, &artifacts, false).unwrap();
+        assert_eq!(normalized_run.unchanged, vec!["sdk/a.ts", "sdk/b.ts"]);
+        assert_eq!(
+            std::fs::read(&manifest_path).unwrap(),
+            canonical_bytes,
+            "minified current-version manifest must bypass no-op fast path and rewrite canonically"
+        );
+
+        // Removing manifest.json while files still match must NOT take the fast path — it must
+        // reconstruct manifest ownership cleanly.
+        std::fs::remove_file(&manifest_path).unwrap();
+        let adopted = super::regenerate(&root, &artifacts, false).unwrap();
+        assert_eq!(adopted.unchanged, vec!["sdk/a.ts", "sdk/b.ts"]);
+        assert!(
+            manifest_path.is_file(),
+            "missing manifest must be reconstructed via the durable path"
+        );
+
+        // Removing an artifact from the set must NOT take the fast path — it must prune the stale
+        // file and update manifest.json.
+        let shrunk = super::regenerate(&root, &artifacts[..1], false).unwrap();
+        assert_eq!(shrunk.deleted, vec!["sdk/b.ts"]);
+        assert!(!root.join("sdk/b.ts").exists());
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

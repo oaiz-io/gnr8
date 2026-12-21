@@ -24,7 +24,7 @@ use std::io::{BufReader, Read};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gnr8::protocol::{
     capability_digest, read_frame, sdk_version, write_frame, Frame, GraphPatch, HeldGraph,
@@ -668,12 +668,36 @@ pub fn run_pipeline(
     policy: WorkerPolicy,
     store: Option<&Store>,
 ) -> Result<PipelineRun, CoreError> {
+    run_pipeline_with_options(
+        project_root,
+        policy,
+        store,
+        crate::pipeline::RunOptions::all(),
+    )
+}
+
+/// Run a complete generation for `project_root` with caller-chosen post-emission planning options.
+///
+/// # Errors
+///
+/// Propagates workspace, build, protocol, and stage failures.
+pub fn run_pipeline_with_options(
+    project_root: &std::path::Path,
+    policy: WorkerPolicy,
+    store: Option<&Store>,
+    options: crate::pipeline::RunOptions,
+) -> Result<PipelineRun, CoreError> {
+    let worker_start = Instant::now();
     let mut session = WorkerSession::start(project_root, policy, store)?;
+    let worker_elapsed = worker_start.elapsed();
     let plan = session.plan().clone();
     let worker_origin = session.worker_origin();
     let cx = Cx::new(project_root.to_path_buf());
-    let outcome = crate::pipeline::run(&plan, &cx, &mut session, store)?;
+    let mut outcome = crate::pipeline::run_with_options(&plan, &cx, &mut session, store, options)?;
+    let shutdown_start = Instant::now();
     session.shutdown()?;
+    outcome.timings.worker = worker_elapsed;
+    outcome.timings.worker_shutdown = shutdown_start.elapsed();
     Ok(PipelineRun {
         outcome,
         worker_origin,

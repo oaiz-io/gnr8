@@ -281,21 +281,24 @@ redirected, and a config it cannot read, cannot parse, or that `include`s anothe
 
 The store is one user's state on one machine, at the trust level of `~/.cargo/registry`. gnr8 creates
 it private to you (`0700` on Unix), never shares it between users, machines, or over a network, and
-never fails a run over it: a missing, unwritable, full, or corrupt store is a miss. Deleting it is
-always safe, and nothing evicts entries — see
+never fails a run over it: a missing, unwritable, symlinked, full, or corrupt store is a miss. Deleting it is
+always safe — `emission/` entries use bounded size and retention (oldest entries evicted above the
+cap), while other namespaces grow until deleted — see
 [artifacts and CI](operations/artifacts-and-ci.md#the-machine-global-store) for the trust boundary a
 content hash cannot cross, and point `GNR8_CACHE_STORE` at local storage only you can write.
 
 | `GNR8_CACHE_STORE` | Effect |
 |---|---|
 | unset | share through the platform cache directory (the default) |
-| an absolute path | share through that directory |
+| an absolute path | share through that directory (must be a real non-symlinked directory with no `..` segments; a symlinked store root is treated as a miss) |
 | `off`, `disabled`, `none` | do not share — each checkout uses only its own `.gnr8/cache` |
 | anything else | not a location gnr8 can resolve, so sharing is off for that run |
 
-Only the two provably portable artifacts are shared: the built worker binary and the Go source
-analysis. The ownership manifest, the generation lock and the `gofmt` memo stay in `.gnr8/cache`,
-because they describe *this* checkout rather than an answer to a content-addressed question.
+Four provably portable, content-addressed artifacts are shared: the built worker binary, the Go
+source analysis, per-call `gofmt` answers, and built-in target emissions (sealed with BLAKE3
+integrity digests and bounded retention). The ownership manifest, the generation lock, and the
+project's working-set `.gnr8/cache/gofmt.memo` stay in `.gnr8/cache`, because they describe *this*
+checkout rather than an answer to a content-addressed question.
 
 ## Supported source frontends (the honest envelope)
 gnr8 supports four source frontends across three languages. Each row states what is actually recognized

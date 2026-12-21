@@ -19,11 +19,21 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::sdk::bundle::{safe_frame_name, SdkFile};
 use crate::store::{Namespace, Store};
 use crate::CoreError;
+
+/// Where a [`Formatter`] reads and writes its local `gofmt.memo`.
+enum MemoLocation {
+    /// Under `<project_root>/.gnr8/cache/gofmt.memo`, traversed component-by-component with
+    /// no-follow opens matching `emission.memo`.
+    ProjectRoot(PathBuf),
+    /// Directly inside an explicit cache directory (opened through its parent with
+    /// `open_dir_nofollow`).
+    CacheDir(PathBuf),
+}
 
 /// The canonical formatter, held open across every `gofmt` run one target performs.
 ///
@@ -43,30 +53,62 @@ use crate::CoreError;
 pub(crate) struct Formatter {
     identity: FormatterIdentity,
     /// Where the record lives, or `None` for a caller with no project to keep one in.
-    dir: Option<PathBuf>,
+    location: Option<MemoLocation>,
     /// The machine-global store, for the record a checkout that never had a `.gnr8/cache` needs.
     store: Option<Store>,
     /// The answers the record already held when this target started, plus any the store restored.
     known: BTreeMap<[u8; 32], String>,
     /// Every answer this target used, from the record or from `gofmt` — what gets written back.
     used: BTreeMap<[u8; 32], String>,
+    /// Cumulative wall-clock time spent opening, formatting, and saving for this formatter.
+    elapsed: Duration,
 }
 
 impl Formatter {
+    /// Resolve `gofmt` and read the project's `.gnr8/cache/gofmt.memo` via project-relative
+    /// no-follow directory traversal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::GoToolchainMissing`] when `gofmt` cannot be found or read.
+    pub(crate) fn open_for_project(
+        project_root: &Path,
+        store: Option<&Store>,
+    ) -> Result<Self, CoreError> {
+        Self::open_location(
+            Some(MemoLocation::ProjectRoot(project_root.to_path_buf())),
+            store,
+        )
+    }
+
     /// Resolve `gofmt` and read `dir`'s record.
     ///
     /// # Errors
     ///
     /// Returns [`CoreError::GoToolchainMissing`] when `gofmt` cannot be found or read.
     pub(crate) fn open(dir: Option<&Path>, store: Option<&Store>) -> Result<Self, CoreError> {
+        Self::open_location(
+            dir.map(|dir| MemoLocation::CacheDir(dir.to_path_buf())),
+            store,
+        )
+    }
+
+    fn open_location(
+        location: Option<MemoLocation>,
+        store: Option<&Store>,
+    ) -> Result<Self, CoreError> {
+        let start = Instant::now();
         let identity = FormatterIdentity::resolve("gofmt")?;
-        let known = dir.map(|dir| Memo::load(dir, &identity).entries);
+        let known = location
+            .as_ref()
+            .map(|loc| Memo::load_location(loc, &identity).entries);
         Ok(Self {
             identity,
-            dir: dir.map(Path::to_path_buf),
+            location,
             store: store.cloned(),
             known: known.unwrap_or_default(),
             used: BTreeMap::new(),
+            elapsed: start.elapsed(),
         })
     }
 
@@ -81,6 +123,13 @@ impl Formatter {
     ///
     /// Returns [`CoreError::GoFmt`] when `gofmt` rejects the emitted Go.
     pub(crate) fn format(&mut self, files: Vec<SdkFile>) -> Result<Vec<SdkFile>, CoreError> {
+        let start = Instant::now();
+        let result = self.format_inner(files);
+        self.elapsed += start.elapsed();
+        result
+    }
+
+    fn format_inner(&mut self, files: Vec<SdkFile>) -> Result<Vec<SdkFile>, CoreError> {
         let digests: Vec<[u8; 32]> = files
             .iter()
             .map(|file| *blake3::hash(file.contents.as_bytes()).as_bytes())
@@ -157,7 +206,7 @@ impl Formatter {
     fn restore(&self, digests: &[[u8; 32]]) -> Option<BTreeMap<[u8; 32], String>> {
         let store = self.store.as_ref()?;
         let key = record_key(&self.identity, digests.iter().copied());
-        let bytes = store.read(Namespace::GofmtMemo, &key)?;
+        let bytes = store.read_bounded(Namespace::GofmtMemo, &key, MAX_GOFMT_MEMO_BYTES)?;
         let refuse = || {
             store.discard(Namespace::GofmtMemo, &key);
             None
@@ -188,9 +237,17 @@ impl Formatter {
 
     /// Write back exactly the answers this target used.
     pub(crate) fn finish(self) {
-        if let Some(dir) = &self.dir {
-            Memo::save(dir, &self.identity, &self.used);
+        let _ = self.finish_timed();
+    }
+
+    /// Write back exactly the answers this target used and return cumulative `gofmt` wall time.
+    pub(crate) fn finish_timed(mut self) -> Duration {
+        let start = Instant::now();
+        if let Some(location) = &self.location {
+            Memo::save_location(location, &self.identity, &self.used);
         }
+        self.elapsed += start.elapsed();
+        self.elapsed
     }
 }
 
@@ -293,7 +350,15 @@ fn is_executable_file(path: &Path) -> bool {
 const MEMO_FILE: &str = "gofmt.memo";
 
 /// Magic + schema version. A record that does not start with this is not one of ours.
-const MEMO_MAGIC: &[u8; 8] = b"GN8FMT01";
+///
+/// `GN8FMT02` adds a leading 32-byte BLAKE3 integrity digest over the payload (formatter digest,
+/// entry count, and formatted contents) so corrupted local or shared records can never be trusted
+/// or sealed into shared emission memos.
+const MEMO_MAGIC: &[u8; 8] = b"GN8FMT02";
+/// Byte length of the leading BLAKE3 integrity digest covering the payload after the magic.
+const MEMO_DIGEST_LEN: usize = 32;
+/// Maximum single `gofmt` memo size accepted on read (256 MiB).
+const MAX_GOFMT_MEMO_BYTES: u64 = 256 * 1024 * 1024;
 
 /// A record of `gofmt` answers, keyed by the source that produced them.
 ///
@@ -311,11 +376,29 @@ pub(crate) struct Memo {
     entries: BTreeMap<[u8; 32], String>,
 }
 
+/// Relative directory segments of the project-local `gofmt` cache directory.
+const LOCAL_CACHE_SEGMENTS: [&str; 2] = [crate::lifecycle::WORKSPACE_DIR, "cache"];
+
 impl Memo {
+    #[cfg(test)]
     fn load(dir: &Path, formatter: &FormatterIdentity) -> Self {
+        Self::load_location(&MemoLocation::CacheDir(dir.to_path_buf()), formatter)
+    }
+
+    fn load_location(location: &MemoLocation, formatter: &FormatterIdentity) -> Self {
+        let bytes = match location {
+            MemoLocation::ProjectRoot(root) => crate::store::read_bounded_under(
+                root,
+                &LOCAL_CACHE_SEGMENTS,
+                MEMO_FILE,
+                MAX_GOFMT_MEMO_BYTES,
+            ),
+            MemoLocation::CacheDir(dir) => {
+                crate::store::read_bounded_in_path(dir, MEMO_FILE, MAX_GOFMT_MEMO_BYTES)
+            }
+        };
         Self {
-            entries: fs::read(dir.join(MEMO_FILE))
-                .ok()
+            entries: bytes
                 .and_then(|bytes| decode_memo(&bytes, formatter))
                 .unwrap_or_default(),
         }
@@ -323,21 +406,27 @@ impl Memo {
 
     /// Publish the answers this generation used. Failure is silent by design: a memo that cannot be
     /// written costs the next run some time and nothing else.
-    fn save(dir: &Path, formatter: &FormatterIdentity, entries: &BTreeMap<[u8; 32], String>) {
+    fn save_location(
+        location: &MemoLocation,
+        formatter: &FormatterIdentity,
+        entries: &BTreeMap<[u8; 32], String>,
+    ) {
         let Some(bytes) = encode_memo(formatter, entries) else {
             return;
         };
-        if fs::create_dir_all(dir).is_err() {
-            return;
-        }
-        let temp = dir.join(format!(".{MEMO_FILE}-{}.tmp", std::process::id()));
-        if fs::write(&temp, &bytes).is_err() || fs::rename(&temp, dir.join(MEMO_FILE)).is_err() {
-            let _ = fs::remove_file(&temp);
-        }
+        let _ = match location {
+            MemoLocation::ProjectRoot(root) => {
+                crate::store::write_atomically_under(root, &LOCAL_CACHE_SEGMENTS, MEMO_FILE, &bytes)
+            }
+            MemoLocation::CacheDir(dir) => {
+                crate::store::write_atomically_in_path(dir, MEMO_FILE, &bytes)
+            }
+        };
     }
 }
 
-/// Serialize a set of answers, naming the formatter that produced them.
+/// Serialize a set of answers, naming the formatter that produced them and sealing the payload
+/// with a BLAKE3 integrity digest.
 ///
 /// One encoding for both places a record is kept — the project's `.gnr8/cache` file and the machine
 /// store — so a record written in either can be read from the other.
@@ -345,8 +434,10 @@ fn encode_memo(
     formatter: &FormatterIdentity,
     entries: &BTreeMap<[u8; 32], String>,
 ) -> Option<Vec<u8>> {
+    let payload_offset = MEMO_MAGIC.len() + MEMO_DIGEST_LEN;
     let mut bytes = Vec::new();
     bytes.extend_from_slice(MEMO_MAGIC);
+    bytes.extend_from_slice(&[0u8; MEMO_DIGEST_LEN]);
     bytes.extend_from_slice(&formatter.digest);
     bytes.extend_from_slice(&u32::try_from(entries.len()).ok()?.to_be_bytes());
     for (digest, contents) in entries {
@@ -354,6 +445,8 @@ fn encode_memo(
         bytes.extend_from_slice(&u32::try_from(contents.len()).ok()?.to_be_bytes());
         bytes.extend_from_slice(contents.as_bytes());
     }
+    let digest = blake3::hash(&bytes[payload_offset..]);
+    bytes[MEMO_MAGIC.len()..payload_offset].copy_from_slice(digest.as_bytes());
     Some(bytes)
 }
 
@@ -377,7 +470,7 @@ fn record_key(
     sources.sort_unstable();
     sources.dedup();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"gnr8-gofmt-record-v1\n");
+    hasher.update(b"gnr8-gofmt-record-v2\n");
     hasher.update(&formatter.digest);
     for digest in &sources {
         hasher.update(digest);
@@ -385,14 +478,18 @@ fn record_key(
     hasher.finalize().to_hex().to_string()
 }
 
-/// Parse a memo written by [`Memo::save`], or `None` for anything this run must not trust.
+/// Parse a memo written by [`Memo::save`], verifying its BLAKE3 integrity digest, or `None` for
+/// anything this run must not trust.
 fn decode_memo(bytes: &[u8], formatter: &FormatterIdentity) -> Option<BTreeMap<[u8; 32], String>> {
-    let mut rest = bytes.strip_prefix(MEMO_MAGIC)?;
-    let (recorded, tail) = rest.split_at_checked(32)?;
-    if recorded != formatter.digest {
+    let rest = bytes.strip_prefix(MEMO_MAGIC)?;
+    let (recorded_digest, payload) = rest.split_at_checked(MEMO_DIGEST_LEN)?;
+    let (recorded_formatter, mut rest) = payload.split_at_checked(32)?;
+    if recorded_formatter != formatter.digest {
         return None;
     }
-    rest = tail;
+    if blake3::hash(payload).as_bytes() != recorded_digest {
+        return None;
+    }
     let (count, tail) = rest.split_at_checked(4)?;
     let count = u32::from_be_bytes(count.try_into().ok()?);
     rest = tail;
@@ -896,5 +993,119 @@ mod tests {
             matches!(err, CoreError::GoToolchainMissing { .. }),
             "expected GoToolchainMissing, got {err:?}"
         );
+    }
+
+    #[test]
+    fn same_length_corruption_and_unverified_v1_gofmt_memos_are_rejected() {
+        if !gofmt_available() {
+            eprintln!("skipping gofmt integrity test: gofmt unavailable");
+            return;
+        }
+        let dir = memo_dir("integrity");
+        let store_root = store_dir("integrity");
+        let store = Store::at(&store_root);
+
+        // First run populates both local gofmt.memo and the shared store.
+        let mut first = Formatter::open(Some(&dir), Some(&store)).unwrap();
+        let clean = first.format(messy_files()).unwrap();
+        first.finish();
+
+        // Flip a single bit inside the formatted package name without changing byte length.
+        let memo_path = dir.join("gofmt.memo");
+        let mut local_bytes = std::fs::read(&memo_path).unwrap();
+        let needle = b"package x";
+        let pos = local_bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("formatted package name present in gofmt.memo");
+        local_bytes[pos + needle.len() - 1] ^= 0x01;
+        std::fs::write(&memo_path, &local_bytes).unwrap();
+
+        let formatter_id = FormatterIdentity::resolve("gofmt").unwrap();
+        assert!(
+            decode_memo(&local_bytes, &formatter_id).is_none(),
+            "same-length payload flip in gofmt.memo must fail integrity check"
+        );
+
+        // Corrupt the shared store entry the same way; Formatter must reject both, discard the
+        // corrupt store entry, and recompute clean Go output via gofmt.
+        let asked: Vec<[u8; 32]> = messy_files()
+            .iter()
+            .map(|file| *blake3::hash(file.contents.as_bytes()).as_bytes())
+            .collect();
+        let key = record_key(&formatter_id, asked.iter().copied());
+        let mut store_bytes = store
+            .read(Namespace::GofmtMemo, &key)
+            .expect("store entry written");
+        let spos = store_bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("formatted package name present in store entry");
+        store_bytes[spos + needle.len() - 1] ^= 0x01;
+        store.publish(Namespace::GofmtMemo, &key, &store_bytes);
+
+        let mut second = Formatter::open(Some(&dir), Some(&store)).unwrap();
+        assert!(second.restore(&asked).is_none());
+        assert!(
+            store.read(Namespace::GofmtMemo, &key).is_none(),
+            "corrupt gofmt store entry must be discarded"
+        );
+        let recovered = second.format(messy_files()).unwrap();
+        second.finish();
+        assert_eq!(
+            recovered
+                .iter()
+                .map(|f| (&f.name, &f.contents))
+                .collect::<Vec<_>>(),
+            clean
+                .iter()
+                .map(|f| (&f.name, &f.contents))
+                .collect::<Vec<_>>(),
+            "formatter must recompute clean Go rather than trusting a corrupted memo"
+        );
+
+        // An unverified GN8FMT01 record (no integrity digest) is rejected as a miss.
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(b"GN8FMT01");
+        v1.extend_from_slice(&formatter_id.digest);
+        v1.extend_from_slice(&1u32.to_be_bytes());
+        v1.extend_from_slice(&asked[0]);
+        let body = b"package corrupted\n";
+        v1.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+        v1.extend_from_slice(body);
+        assert!(
+            decode_memo(&v1, &formatter_id).is_none(),
+            "unverified GN8FMT01 records must be rejected"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+        let _ = std::fs::remove_dir_all(store_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_relative_gofmt_memo_refuses_symlinked_cache_dir() {
+        use std::os::unix::fs::symlink;
+
+        if !gofmt_available() {
+            eprintln!("skipping gofmt symlink test: gofmt unavailable");
+            return;
+        }
+        let root = memo_dir("proj-symlink");
+        let external = root.join("external");
+        let project = root.join("project");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::create_dir_all(project.join(".gnr8")).unwrap();
+        symlink(&external, project.join(".gnr8/cache")).unwrap();
+
+        let mut formatter = Formatter::open_for_project(&project, None).unwrap();
+        let out = formatter.format(messy_files()).unwrap();
+        formatter.finish();
+        assert!(out[0].contents.contains("func a() {\n}"));
+        assert!(
+            !external.join("gofmt.memo").exists(),
+            "project-relative gofmt memo must never write through symlinked .gnr8/cache"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

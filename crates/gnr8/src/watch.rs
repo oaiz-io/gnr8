@@ -382,7 +382,12 @@ fn regenerate_once(
     policy: WorkerPolicy,
     store: Option<&Store>,
 ) -> Result<GenerateOutcome, gnr8_engine::CoreError> {
-    let run = gnr8_engine::worker::run_pipeline(project_root, policy, store)?;
+    let run = gnr8_engine::worker::run_pipeline_with_options(
+        project_root,
+        policy,
+        store,
+        gnr8_engine::pipeline::RunOptions::none(),
+    )?;
     gnr8_engine::lifecycle::regenerate_with_anchors(
         project_root,
         &run.outcome.artifacts,

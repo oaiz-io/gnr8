@@ -24,23 +24,36 @@
 //!
 //! One entry per built-in target, in plan order, plus the graph artifact — the whole product of the
 //! block this memo stands in for, so a hit reproduces that block's output exactly and the placement
-//! loop below it cannot tell the difference. The record lives in the project's own cache as a
-//! single file that each generation overwrites, so it stays the size of one generation rather than
-//! growing a copy per graph the project ever had.
+//! loop below it cannot tell the difference. Each record is sealed with a BLAKE3 integrity digest
+//! covering its header and payload. It is stored both in the project's own
+//! `.gnr8/cache/emission.memo` (overwritten per generation) and, when sharing is enabled, in the
+//! machine-global [`Store`](crate::store::Store) under `emission/` with bounded entry size and
+//! bounded retention so a fresh checkout emitting the same graph reuses it without re-emitting.
 //!
 //! Artifact text travels beside the JSON rather than inside it, for the reason
 //! [`gnr8::protocol`](gnr8::protocol) already gives: escaping and unescaping megabytes of generated
 //! source is most of the cost of moving it, and none of it is needed.
 
-use std::path::{Path, PathBuf};
-
 use gnr8::sdk::stage::PlanStage;
 
 use crate::graph::ApiGraph;
 use crate::sdk::{Artifact, BuiltinTarget, Cx};
+use crate::store::{Namespace, Store};
 
 /// The record's magic and schema version. A record that does not open with it is not read.
-const MAGIC: &[u8; 8] = b"GN8EMT01";
+const MAGIC: &[u8; 8] = b"GN8EMT02";
+/// Byte length of the leading BLAKE3 integrity digest covering the payload after the magic.
+const DIGEST_LEN: usize = 32;
+/// Maximum single emission memo size accepted on read or publication (256 MiB).
+const MAX_EMISSION_MEMO_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum number of emission memo entries retained in the shared [`Store`].
+const MAX_STORE_EMISSION_ENTRIES: usize = 16;
+/// Maximum cumulative bytes retained across shared [`Store`] emission memo entries (512 MiB).
+const MAX_STORE_EMISSION_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+/// Relative directory segments of the project-local emission cache directory.
+const LOCAL_CACHE_SEGMENTS: [&str; 2] = [crate::lifecycle::WORKSPACE_DIR, "cache"];
+/// File name of the project-local emission memo inside `.gnr8/cache/`.
+const LOCAL_MEMO_FILE: &str = "emission.memo";
 
 /// One generation's built-in emission, as it was recorded.
 pub(crate) struct Emission {
@@ -247,7 +260,7 @@ impl Recorder {
         self.described.push(described);
     }
 
-    /// The finished record for `key`.
+    /// The finished record for `key`, sealed with a BLAKE3 integrity digest over the payload.
     fn encode(self, key: &str, graph_artifact: &str) -> Option<Vec<u8>> {
         let header = serde_json::to_vec(&Header {
             key: key.to_string(),
@@ -255,14 +268,18 @@ impl Recorder {
             graph_artifact_len: graph_artifact.len(),
         })
         .ok()?;
+        let payload_offset = MAGIC.len() + DIGEST_LEN;
         let mut out = Vec::with_capacity(
-            MAGIC.len() + 8 + header.len() + self.texts.len() + graph_artifact.len(),
+            payload_offset + 8 + header.len() + self.texts.len() + graph_artifact.len(),
         );
         out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&[0u8; DIGEST_LEN]);
         out.extend_from_slice(&(header.len() as u64).to_be_bytes());
         out.extend_from_slice(&header);
         out.extend_from_slice(&self.texts);
         out.extend_from_slice(graph_artifact.as_bytes());
+        let digest = blake3::hash(&out[payload_offset..]);
+        out[MAGIC.len()..payload_offset].copy_from_slice(digest.as_bytes());
         Some(out)
     }
 }
@@ -275,61 +292,107 @@ struct Header {
     graph_artifact_len: usize,
 }
 
-/// The emission recorded for `key`, or `None` when this project has no record of it.
+/// The emission recorded for `key`, or `None` when neither this project nor `store` holds a valid
+/// record for it.
 ///
 /// `groups` is how many built-in targets the plan declares. A record holding a different number is
 /// not an answer this plan can be handed, whatever its key says — and a record this run cannot use
 /// is a MISS, which is the one thing every unreadable record here is. Raising instead would make a
 /// damaged cache file fail a generation that is perfectly able to emit.
-pub(crate) fn load(cx: &Cx, key: &str, groups: usize) -> Option<Emission> {
-    decode(&std::fs::read(record_path(cx)).ok()?, key, groups)
+pub(crate) fn load(cx: &Cx, key: &str, groups: usize, store: Option<&Store>) -> Option<Emission> {
+    load_with_max_bytes(cx, key, groups, store, MAX_EMISSION_MEMO_BYTES)
 }
 
-/// Record `recorder`'s groups as the answer to `key`, replacing whatever this project held before.
+fn load_with_max_bytes(
+    cx: &Cx,
+    key: &str,
+    groups: usize,
+    store: Option<&Store>,
+    max_bytes: u64,
+) -> Option<Emission> {
+    if let Some(bytes) = crate::store::read_bounded_under(
+        &cx.project_root,
+        &LOCAL_CACHE_SEGMENTS,
+        LOCAL_MEMO_FILE,
+        max_bytes,
+    ) {
+        if let Some(emission) = decode(&bytes, key, groups) {
+            return Some(emission);
+        }
+    }
+    let store = store?;
+    let bytes = store.read_bounded(Namespace::EmissionMemo, key, max_bytes)?;
+    let Some(emission) = decode(&bytes, key, groups) else {
+        store.discard(Namespace::EmissionMemo, key);
+        return None;
+    };
+    let _ = crate::store::write_atomically_under(
+        &cx.project_root,
+        &LOCAL_CACHE_SEGMENTS,
+        LOCAL_MEMO_FILE,
+        &bytes,
+    );
+    Some(emission)
+}
+
+/// Record `recorder`'s groups as the answer to `key`, replacing whatever this project held before
+/// and publishing into `store` when enabled.
 ///
-/// A record this generation cannot write is a miss for the next one, never a failure for this one.
-pub(crate) fn save(cx: &Cx, key: &str, recorder: Recorder, graph_artifact: &str) {
+/// A record this generation cannot write (or that exceeds [`MAX_EMISSION_MEMO_BYTES`]) is a miss
+/// for the next one, never a failure for this one.
+pub(crate) fn save(
+    cx: &Cx,
+    key: &str,
+    recorder: Recorder,
+    graph_artifact: &str,
+    store: Option<&Store>,
+) {
     let Some(bytes) = recorder.encode(key, graph_artifact) else {
         return;
     };
-    let path = record_path(cx);
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if std::fs::create_dir_all(parent).is_err() {
+    if !u64::try_from(bytes.len()).is_ok_and(|len| len <= MAX_EMISSION_MEMO_BYTES) {
         return;
     }
-    write_atomically(&path, &bytes);
+    let _ = crate::store::write_atomically_under(
+        &cx.project_root,
+        &LOCAL_CACHE_SEGMENTS,
+        LOCAL_MEMO_FILE,
+        &bytes,
+    );
+    if let Some(store) = store {
+        store.publish_bounded(
+            Namespace::EmissionMemo,
+            key,
+            &bytes,
+            MAX_EMISSION_MEMO_BYTES,
+            MAX_STORE_EMISSION_ENTRIES,
+            MAX_STORE_EMISSION_TOTAL_BYTES,
+        );
+    }
 }
 
-fn record_path(cx: &Cx) -> PathBuf {
+#[cfg(test)]
+fn record_path(cx: &Cx) -> std::path::PathBuf {
     cx.project_root
         .join(crate::lifecycle::WORKSPACE_DIR)
         .join("cache")
-        .join("emission.memo")
+        .join(LOCAL_MEMO_FILE)
 }
 
-/// Replace `path` in one step, so a reader sees a whole record or the one before it.
-fn write_atomically(path: &Path, bytes: &[u8]) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let name = path
-        .file_name()
-        .map_or_else(|| "entry".to_string(), |name| name.to_string_lossy().into());
-    let temporary = parent.join(format!(".{name}.{}.tmp", std::process::id()));
-    if std::fs::write(&temporary, bytes).is_err() || std::fs::rename(&temporary, path).is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-}
-
-/// The emission a record holds, if it proves it answers `key` under a schema this gnr8 reads.
+/// The emission a record holds, if it proves it answers `key` under a schema this gnr8 reads and
+/// its BLAKE3 integrity digest passes.
 fn decode(bytes: &[u8], key: &str, groups: usize) -> Option<Emission> {
     let rest = bytes.strip_prefix(MAGIC)?;
-    let (len, rest) = split_len(rest)?;
+    let (recorded_digest, payload) = rest.split_at_checked(DIGEST_LEN)?;
+    let (len, rest) = split_len(payload)?;
     let (header, mut rest) = rest.split_at_checked(len)?;
     let header: Header = serde_json::from_slice(header).ok()?;
+    // Reject mismatched keys or target counts before hashing megabytes of stale payload bytes on
+    // changed runs; every accepted record still verifies the full payload digest below.
     if header.key != key || header.groups.len() != groups {
+        return None;
+    }
+    if blake3::hash(payload).as_bytes() != recorded_digest {
         return None;
     }
     let mut groups = header.groups;
@@ -355,6 +418,15 @@ fn split_len(rest: &[u8]) -> Option<(usize, &[u8])> {
     let (prefix, tail) = rest.split_at_checked(8)?;
     let len = u64::from_be_bytes(prefix.try_into().ok()?);
     Some((usize::try_from(len).ok()?, tail))
+}
+
+#[cfg(test)]
+pub(crate) fn reseal_for_test(bytes: &mut [u8]) {
+    let payload_offset = MAGIC.len() + DIGEST_LEN;
+    if bytes.len() >= payload_offset {
+        let digest = blake3::hash(&bytes[payload_offset..]);
+        bytes[MAGIC.len()..payload_offset].copy_from_slice(digest.as_bytes());
+    }
 }
 
 #[cfg(test)]
@@ -401,6 +473,90 @@ mod tests {
         assert!(decode(&bytes[..bytes.len() - 4], "k", 2).is_none());
         assert!(decode(b"not a gnr8 record", "k", 2).is_none());
         assert!(decode(&[], "k", 2).is_none());
+    }
+
+    #[test]
+    fn same_length_corruption_in_payload_or_digest_is_rejected() {
+        let original = recorded("k");
+        // Flip one byte inside an artifact's text without changing length.
+        let mut flipped_text = original.clone();
+        let needle = b"package one";
+        let pos = flipped_text
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .expect("artifact text must appear in payload");
+        flipped_text[pos] ^= 0x01;
+        assert!(
+            decode(&flipped_text, "k", 2).is_none(),
+            "same-length single-bit flip in artifact text must fail integrity check"
+        );
+
+        // Flip one byte inside the rendered graph artifact without changing length.
+        let mut flipped_graph = original.clone();
+        let last = flipped_graph.len() - 1;
+        flipped_graph[last] ^= 0x01;
+        assert!(
+            decode(&flipped_graph, "k", 2).is_none(),
+            "same-length single-bit flip in graph artifact must fail integrity check"
+        );
+
+        // Flip one byte inside the digest itself.
+        let mut flipped_digest = original;
+        flipped_digest[super::MAGIC.len()] ^= 0x01;
+        assert!(
+            decode(&flipped_digest, "k", 2).is_none(),
+            "flipped integrity digest must be rejected"
+        );
+    }
+
+    #[test]
+    fn shared_store_serves_valid_emission_memo_and_discards_corrupt_entries() {
+        let base = std::env::temp_dir().join(format!("gnr8-emission-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let prod = base.join("produced");
+        let cons = base.join("consumed");
+        let store_dir = base.join("store");
+        std::fs::create_dir_all(&prod).unwrap();
+        std::fs::create_dir_all(&cons).unwrap();
+        let store = super::Store::at(store_dir);
+        let key = "a".repeat(64);
+        let cx_prod = super::Cx::new(prod);
+        let cx_cons = super::Cx::new(cons);
+
+        let mut recorder = Recorder::default();
+        recorder.add_group(&[Artifact::new("a/one.go", "package one\n")]);
+        super::save(&cx_prod, &key, recorder, "{\"version\":1}", Some(&store));
+
+        // Consumer checkout with no local cache hits the shared store and populates local cache.
+        let hit = super::load(&cx_cons, &key, 1, Some(&store)).expect("store hit");
+        assert_eq!(hit.groups[0][0].text, "package one\n");
+        assert!(
+            super::record_path(&cx_cons).is_file(),
+            "store hit must populate local emission.memo"
+        );
+
+        // Corrupt the store entry in-place with a same-length bit flip; a clean checkout rejects
+        // and discards it rather than adopting corrupt bytes.
+        let mut raw = store
+            .read(super::Namespace::EmissionMemo, &key)
+            .expect("entry in store");
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        store.publish(super::Namespace::EmissionMemo, &key, &raw);
+        let clean = base.join("clean");
+        std::fs::create_dir_all(&clean).unwrap();
+        let cx_clean = super::Cx::new(clean);
+        assert!(super::load(&cx_clean, &key, 1, Some(&store)).is_none());
+        assert!(
+            store.read(super::Namespace::EmissionMemo, &key).is_none(),
+            "corrupt store entry must be discarded"
+        );
+        assert!(
+            !super::record_path(&cx_clean).exists(),
+            "corrupt store entry must not be written into local cache"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A record holds one group per built-in target the plan declared, so one that holds a
@@ -524,5 +680,32 @@ mod tests {
             base,
             key(&mut graph, &[(0, &openapi_target()), (1, &docs)]).unwrap()
         );
+    }
+
+    #[test]
+    fn oversized_emission_memo_is_rejected_before_decoding() {
+        let base =
+            std::env::temp_dir().join(format!("gnr8-emission-bounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj = base.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let store = super::Store::at(base.join("store"));
+        let cx = super::Cx::new(proj);
+        let key = "f".repeat(64);
+        let mut rec = Recorder::default();
+        rec.add_group(&[Artifact::new("a.go", "package a\n")]);
+        super::save(&cx, &key, rec, "{}", Some(&store));
+
+        // Reading with a limit smaller than the file size returns None (both locally & from store).
+        assert!(
+            super::load_with_max_bytes(&cx, &key, 1, Some(&store), 16).is_none(),
+            "record exceeding max_bytes must be rejected before reading"
+        );
+        // Reading with a sufficient limit still succeeds.
+        assert!(
+            super::load_with_max_bytes(&cx, &key, 1, Some(&store), 1024 * 1024).is_some(),
+            "record within max_bytes must still load"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -44,19 +44,73 @@ pub(crate) enum Models<'a> {
 ///
 /// Returns [`CoreError::Config`] when a selector matches no operation, or when a declared model
 /// root names no schema or more than one.
+#[cfg(test)]
 pub(crate) fn target_view<'a>(
     graph: &'a ApiGraph,
     selectors: &[OperationSelector],
     models: Models<'_>,
     target: &str,
 ) -> Result<Cow<'a, ApiGraph>, CoreError> {
+    target_view_with_adjacency(graph, selectors, models, target, None)
+}
+
+/// Validate `selectors` and any declared model roots in `models` against `graph` without
+/// building [`SchemaAdjacency`], computing dropped schemas, or cloning `graph`.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Config`] when a selector matches no operation, or when a declared model
+/// root names no schema or more than one.
+pub(crate) fn validate_target_view(
+    graph: &ApiGraph,
+    selectors: &[OperationSelector],
+    models: Models<'_>,
+    target: &str,
+) -> Result<(), CoreError> {
+    if !selectors.is_empty() {
+        let _ = excluded_operation_indices(graph, selectors, target)?;
+    }
+    if let Models::Reached { roots, .. } = models {
+        if !roots.is_empty() {
+            let index = ModelRootIndex::build(graph);
+            for root in roots {
+                let _ = index.resolve(root, target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `graph` without the operations any of `selectors` matches, keeping the schemas `models`
+/// selects, reusing a precomputed [`SchemaAdjacency`] for `graph` when available.
+///
+/// The view borrows `graph` when it leaves nothing out. `target` names the declaration in a
+/// configuration error.
+///
+/// # Errors
+///
+/// Returns [`CoreError::Config`] when a selector matches no operation, or when a declared model
+/// root names no schema or more than one.
+pub(crate) fn target_view_with_adjacency<'a>(
+    graph: &'a ApiGraph,
+    selectors: &[OperationSelector],
+    models: Models<'_>,
+    target: &str,
+    shared_adj: Option<&SchemaAdjacency<'a>>,
+) -> Result<Cow<'a, ApiGraph>, CoreError> {
     if selectors.is_empty() && matches!(models, Models::All) {
         return Ok(Cow::Borrowed(graph));
     }
     let excluded = excluded_operation_indices(graph, selectors, target)?;
 
-    let adj = SchemaAdjacency::build(graph);
-    let dropped = dropped_schemas(graph, &adj, &excluded, models, target)?;
+    let owned_adj;
+    let adj = if let Some(adj) = shared_adj {
+        adj
+    } else {
+        owned_adj = SchemaAdjacency::build(graph);
+        &owned_adj
+    };
+    let dropped = dropped_schemas(graph, adj, &excluded, models, target)?;
     if excluded.is_empty() && dropped.is_empty() {
         return Ok(Cow::Borrowed(graph));
     }
@@ -156,23 +210,31 @@ fn excluded_operation_indices(
         .collect())
 }
 
-/// The schema ids left out by `models` compared against `Models::All`, without cloning `graph`.
-pub(crate) fn unreached_schema_ids(
-    graph: &ApiGraph,
+/// The schema ids left out by `models` compared against `Models::All`, without cloning `graph`,
+/// reusing a precomputed [`SchemaAdjacency`] for `graph` when available.
+pub(crate) fn unreached_schema_ids<'a>(
+    graph: &'a ApiGraph,
     selectors: &[OperationSelector],
     models: Models<'_>,
     target: &str,
+    shared_adj: Option<&SchemaAdjacency<'a>>,
 ) -> Result<Vec<String>, CoreError> {
     let excluded = excluded_operation_indices(graph, selectors, target)?;
     if matches!(models, Models::All) {
         return Ok(Vec::new());
     }
-    let adj = SchemaAdjacency::build(graph);
-    let dropped_reached = dropped_schemas(graph, &adj, &excluded, models, target)?;
+    let owned_adj;
+    let adj = if let Some(adj) = shared_adj {
+        adj
+    } else {
+        owned_adj = SchemaAdjacency::build(graph);
+        &owned_adj
+    };
+    let dropped_reached = dropped_schemas(graph, adj, &excluded, models, target)?;
     if dropped_reached.is_empty() {
         return Ok(Vec::new());
     }
-    let dropped_all = dropped_schemas(graph, &adj, &excluded, Models::All, target)?;
+    let dropped_all = dropped_schemas(graph, adj, &excluded, Models::All, target)?;
     Ok(graph
         .schemas
         .iter()

@@ -92,7 +92,12 @@ fn run_changes(
     let base = gnr8_engine::changes::load_base_graph(&root, base_reference)?;
 
     output.verbose("changes: running current pipeline");
-    let run = gnr8_engine::worker::run_pipeline(&root, policy, cache_store().as_ref())?;
+    let run = gnr8_engine::worker::run_pipeline_with_options(
+        &root,
+        policy,
+        cache_store().as_ref(),
+        gnr8_engine::pipeline::RunOptions::none(),
+    )?;
     let exempt_tags: std::collections::BTreeSet<String> = exempt_tags.iter().cloned().collect();
     let report = gnr8_engine::changes::diff_base_graph(
         &base,
@@ -108,6 +113,7 @@ fn run_changes(
             print!("{}", changes::render_human(&report));
             output.verbose(format!("base resolved: {}", base.commit));
             output.verbose(format!("worker: {}", run.worker_origin.label()));
+            print_phase_timings(output, &run.outcome.timings, None);
             output.verbose(format!("total: {}", fmt_duration(total_start.elapsed())));
         }
     }
@@ -116,6 +122,40 @@ fn run_changes(
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn print_phase_timings(
+    output: Output,
+    timings: &gnr8_engine::pipeline::PipelineTimings,
+    write_plan: Option<Duration>,
+) {
+    if output.json || output.verbose < 2 {
+        return;
+    }
+    let memo = match timings.emission_memo_hit {
+        Some(true) => "hit",
+        Some(false) => "miss",
+        None => "off",
+    };
+    let mut line = format!(
+        "phases: worker={}ms extract={}ms transforms={}ms projection={}ms emit={}ms (memo={memo}, gofmt={}ms) posts={}ms verify_plan={}ms shutdown={}ms",
+        duration_ms(timings.worker),
+        duration_ms(timings.extract),
+        duration_ms(timings.transforms),
+        duration_ms(timings.projection),
+        duration_ms(timings.emit),
+        duration_ms(timings.gofmt),
+        duration_ms(timings.posts),
+        duration_ms(timings.verify_plan),
+        duration_ms(timings.worker_shutdown),
+    );
+    if let Some(write_plan) = write_plan {
+        let _ = std::fmt::Write::write_fmt(
+            &mut line,
+            format_args!(" write_plan={}ms", duration_ms(write_plan)),
+        );
+    }
+    output.verbose(line);
 }
 
 /// The machine's shared cache for this invocation, or `None` when sharing is off.
@@ -489,7 +529,12 @@ fn run_generate(force: bool, policy: WorkerPolicy, output: Output) -> Result<()>
 
     output.progress("generate: running pipeline");
     let pipeline_start = Instant::now();
-    let run = gnr8_engine::worker::run_pipeline(&root, policy, cache_store().as_ref())?;
+    let run = gnr8_engine::worker::run_pipeline_with_options(
+        &root,
+        policy,
+        cache_store().as_ref(),
+        gnr8_engine::pipeline::RunOptions::none(),
+    )?;
     let pipeline_elapsed = pipeline_start.elapsed();
 
     output.progress("generate: writing outputs");
@@ -502,10 +547,16 @@ fn run_generate(force: bool, policy: WorkerPolicy, output: Output) -> Result<()>
     )?;
     let write_elapsed = write_start.elapsed();
 
+    let unreached_models = if !outcome.written.is_empty() || !outcome.deleted.is_empty() {
+        gnr8_engine::pipeline::unreached_models(&run.plan, &run.outcome.graph)?
+    } else {
+        Vec::new()
+    };
+
     let diagnostics = run.outcome.diagnostics;
     print_diagnostics(output, &diagnostics);
     for note in unreached_model_notes(
-        &run.outcome.unreached_models,
+        &unreached_models,
         &outcome.written,
         &outcome.deleted,
         output.verbose > 0,
@@ -551,6 +602,7 @@ fn run_generate(force: bool, policy: WorkerPolicy, output: Output) -> Result<()>
         output.verbose(format!("parsed/input files: {}", run.outcome.source_files));
         output.verbose(format!("artifacts: {}", run.outcome.artifacts.len()));
         output.verbose(format!("pipeline: {}", fmt_duration(pipeline_elapsed)));
+        print_phase_timings(output, &run.outcome.timings, Some(write_elapsed));
         output.verbose(format!("write plan: {}", fmt_duration(write_elapsed)));
         output.verbose(format!("total: {}", fmt_duration(total_start.elapsed())));
         output.verbose_paths("written", &outcome.written);
@@ -578,7 +630,12 @@ fn run_check(policy: WorkerPolicy, output: Output) -> Result<()> {
 
     output.progress("check: running pipeline");
     let pipeline_start = Instant::now();
-    let run = gnr8_engine::worker::run_pipeline(&root, policy, cache_store().as_ref())?;
+    let run = gnr8_engine::worker::run_pipeline_with_options(
+        &root,
+        policy,
+        cache_store().as_ref(),
+        gnr8_engine::pipeline::RunOptions::none(),
+    )?;
     let pipeline_elapsed = pipeline_start.elapsed();
 
     output.progress("check: planning writes");
@@ -660,6 +717,7 @@ fn run_check(policy: WorkerPolicy, output: Output) -> Result<()> {
     output.verbose(format!("parsed/input files: {}", run.outcome.source_files));
     output.verbose(format!("outputs checked: {}", plan.files.len()));
     output.verbose(format!("pipeline: {}", fmt_duration(pipeline_elapsed)));
+    print_phase_timings(output, &run.outcome.timings, Some(plan_elapsed));
     output.verbose(format!("write plan: {}", fmt_duration(plan_elapsed)));
     output.verbose(format!("total: {}", fmt_duration(total_start.elapsed())));
     // The failure message promises these paths at `-v`, so print them at `-v`.
@@ -688,7 +746,15 @@ fn run_verify(policy: WorkerPolicy, output: Output) -> Result<()> {
     // `verify`'s output IS the report, like `changes`: progress lines would bury the verdict.
     output.verbose("verify: running pipeline");
     let pipeline_start = Instant::now();
-    let run = gnr8_engine::worker::run_pipeline(&root, policy, cache_store().as_ref())?;
+    let run = gnr8_engine::worker::run_pipeline_with_options(
+        &root,
+        policy,
+        cache_store().as_ref(),
+        gnr8_engine::pipeline::RunOptions {
+            verification_suites: true,
+            unreached_models: false,
+        },
+    )?;
     // Docs suites are built here, their only consumer, not on every pipeline run.
     let docs = gnr8_engine::pipeline::docs_suites_of_run(&run.plan, &run.outcome.artifacts)?;
     let pipeline_elapsed = pipeline_start.elapsed();
@@ -736,6 +802,7 @@ fn run_verify(policy: WorkerPolicy, output: Output) -> Result<()> {
         print!("{}", report.render_human());
         output.verbose(format!("worker: {}", run.worker_origin.label()));
         output.verbose(format!("pipeline: {}", fmt_duration(pipeline_elapsed)));
+        print_phase_timings(output, &run.outcome.timings, None);
         output.verbose(format!(
             "verification checks: {}",
             fmt_duration(run_elapsed)
