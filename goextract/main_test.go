@@ -2854,3 +2854,123 @@ func TestR38ImportCandidateSymlinkObstructionAndModuleBlock(t *testing.T) {
 		t.Fatalf("block-form module parsed as %q / %q", parsed.modulePath, parsed.goVersion)
 	}
 }
+
+func TestR39GoFlagsSplitModExplicitnessAndVendorVersion(t *testing.T) {
+	// `cmd/internal/quoted.Split`: a quote only opens a field at its start.
+	toks, ok := splitGoFlagsTokens(`-ldflags=-X=main.Version=O'Brien -mod=readonly '-tags=a b' "x"`)
+	want := []string{"-ldflags=-X=main.Version=O'Brien", "-mod=readonly", "-tags=a b", "x"}
+	if !ok || strings.Join(toks, "|") != strings.Join(want, "|") {
+		t.Fatalf("split = %q (ok=%v), want %q", toks, ok, want)
+	}
+	if _, ok := splitGoFlagsTokens(`'-mod=vendor`); ok {
+		t.Fatal("an unterminated leading quote must not split")
+	}
+
+	for _, tc := range []struct {
+		goflags  string
+		value    string
+		explicit bool
+	}{
+		{"", "", false},
+		{"-mod=", "", false},
+		{"-mod=vendor", "vendor", true},
+		{"--mod=vendor", "vendor", true},
+		{"-mod=vendor -mod=readonly", "readonly", true},
+		{"-mod=vendor -mod=", "", true},
+		{"-mod vendor", "", false},
+		{`-ldflags=-X=main.Version=O'Brien -mod=readonly`, "readonly", true},
+	} {
+		value, explicit := explicitGoModFlag(tc.goflags)
+		if value != tc.value || explicit != tc.explicit {
+			t.Errorf("explicitGoModFlag(%q) = %q, %v; want %q, %v", tc.goflags, value, explicit, tc.value, tc.explicit)
+		}
+	}
+
+	for v, want := range map[string]bool{
+		"":        false,
+		"1":       false,
+		"1.13":    false,
+		"1.13.15": false,
+		"1.14rc1": false,
+		"1.14":    true,
+		"1.14.0":  true,
+		"1.22rc1": true,
+		"1.22":    true,
+		"1.27.5":  true,
+		"2":       true,
+		"1.014":   false,
+		"1.22.1x": false,
+		"1.22RC1": false,
+	} {
+		if got := goVersionAtLeast114(v); got != want {
+			t.Errorf("goVersionAtLeast114(%q) = %v, want %v", v, got, want)
+		}
+	}
+
+	// Automatic vendor selection: an empty `-mod=` and a prerelease `go` line both keep it.
+	app := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(app, "vendor"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "vendor", "modules.txt"), []byte("## explicit; go 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		goLine  string
+		goflags string
+		vendor  bool
+	}{
+		{"1.22", "", true},
+		{"1.22", "-mod=", true},
+		{"1.22rc1", "", true},
+		{"1.22", "-mod=mod", false},
+		{"1.22", `-ldflags=-X=v=O'Brien -mod=readonly`, false},
+		{"1.13", "", false},
+	} {
+		if err := os.WriteFile(filepath.Join(app, "go.mod"), []byte("module example.org/app\n\ngo "+tc.goLine+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pre := collectPreLoadModuleGraph(app, packageScopes{gowork: "off", hasGoWork: true, goflags: tc.goflags, hasGoFlags: true})
+		if pre.vendorMode != tc.vendor {
+			t.Errorf("go %s, GOFLAGS=%q: vendorMode = %v, want %v", tc.goLine, tc.goflags, pre.vendorMode, tc.vendor)
+		}
+	}
+}
+
+func TestR39LoadContradictingPredictedVendorModeDeclines(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	dep := filepath.Join(root, "dep")
+	for path, content := range map[string]string{
+		filepath.Join(app, "go.mod"): "module example.org/app\n\ngo 1.22\n\nrequire example.org/dep v0.0.0\n\nreplace example.org/dep => ../dep\n",
+		filepath.Join(app, "a.go"):   "package app\n\nimport \"example.org/dep\"\n\ntype A struct{ dep.D }\n",
+		filepath.Join(dep, "go.mod"): "module example.org/dep\n\ngo 1.22\n",
+		filepath.Join(dep, "d.go"):   "package dep\n\ntype D struct{}\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scopes := packageScopes{gowork: "off", hasGoWork: true, goflags: "", hasGoFlags: true}
+	res, err := load.LoadWithEnv(app, buildEffectiveGoEnv(scopes), true, ".")
+	if err != nil || len(res.Errors) != 0 {
+		t.Fatalf("clean module-mode load expected: %v %v", err, res.Errors)
+	}
+	pre := collectPreLoadModuleGraph(app, scopes)
+	if pre.vendorMode {
+		t.Fatal("no vendor directory: module mode expected")
+	}
+	if _, _, ok := collectImportCandidateDirs(loadedPackagePathsOf(res), []*load.Result{res}, pre); !ok {
+		t.Fatal("a load matching the predicted mode must verify")
+	}
+	// A dependency loaded outside `vendor/` contradicts a vendor-mode prediction, whose pre-load
+	// graph skipped remote requirements and replacement manifests.
+	pre.vendorMode = true
+	pre.vendorDirPath = filepath.Join(app, "vendor")
+	if _, _, ok := collectImportCandidateDirs(loadedPackagePathsOf(res), []*load.Result{res}, pre); ok {
+		t.Fatal("a load contradicting the predicted vendor mode must decline")
+	}
+}

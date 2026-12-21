@@ -2953,8 +2953,10 @@ const GO_ARCH_FEATURE_SETTINGS: [&str; 9] = [
 /// The `go env -json` settings that decide a Go extraction and host helper build.
 ///
 /// Read as JSON so embedded newlines and Unicode whitespace inside values (such as `GOFLAGS`) are
-/// preserved verbatim instead of being split or trimmed as lines.
-const GO_ENV_SETTINGS: [&str; 20] = [
+/// preserved verbatim instead of being split or trimmed as lines. `GODEBUG` reconfigures `cmd/go`
+/// itself (`gocacheverify=1` makes every load fail), so it keys source analysis; it stays out of
+/// the helper build identity, which leaves it untouched.
+const GO_ENV_SETTINGS: [&str; 21] = [
     "GOVERSION",
     "GOOS",
     "GOARCH",
@@ -2975,6 +2977,7 @@ const GO_ENV_SETTINGS: [&str; 20] = [
     "GOPPC64",
     "GORISCV64",
     "GOWASM",
+    "GODEBUG",
 ];
 
 /// Download, VCS, and cache settings forwarded into the `GOENV=off` helper build so users who
@@ -5845,13 +5848,14 @@ mod tests {
             "GOMIPS64": "",
             "GOPPC64": "",
             "GORISCV64": "",
-            "GOWASM": ""
+            "GOWASM": "",
+            "GODEBUG": ""
         }"#;
 
         #[test]
         fn an_unset_gotoolchain_is_the_default_policy_not_the_next_setting() {
             let toolchain =
-                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("20 settings in JSON");
+                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("21 settings in JSON");
             assert_eq!(toolchain.version, "go1.26.5");
             assert_eq!(
                 toolchain.selection, "auto",
@@ -5863,7 +5867,7 @@ mod tests {
         #[test]
         fn an_unset_gotoolchain_pins_the_build_to_the_default_policy() {
             let toolchain =
-                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("20 settings in JSON");
+                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("21 settings in JSON");
             assert_eq!(
                 super::super::goextract_build_toolchain(&toolchain.version, &toolchain.selection),
                 "go1.26.5+auto"
@@ -5877,7 +5881,7 @@ mod tests {
                 &UNSET_GOTOOLCHAIN_READING
                     .replace(r#""GOTOOLCHAIN": """#, r#""GOTOOLCHAIN": "local""#),
             )
-            .expect("20 settings in JSON");
+            .expect("21 settings in JSON");
             assert_eq!(toolchain.version, "go1.26.5");
             assert_eq!(toolchain.selection, "local");
             assert_eq!(
@@ -5892,7 +5896,7 @@ mod tests {
         #[test]
         fn the_identity_names_every_setting() {
             let toolchain =
-                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("20 settings in JSON");
+                go_toolchain_from_env(UNSET_GOTOOLCHAIN_READING).expect("21 settings in JSON");
             assert_eq!(
                 toolchain.identity,
                 concat!(
@@ -5913,7 +5917,8 @@ mod tests {
                     "GOMIPS64=\"\"\n",
                     "GOPPC64=\"\"\n",
                     "GORISCV64=\"\"\n",
-                    "GOWASM=\"\""
+                    "GOWASM=\"\"\n",
+                    "GODEBUG=\"\""
                 )
             );
             assert_eq!(
@@ -5936,12 +5941,12 @@ mod tests {
                 "GOAUTH": secret_auth,
             })
             .to_string();
-            let err = go_toolchain_from_env(&json).expect_err("three settings cannot describe 20");
+            let err = go_toolchain_from_env(&json).expect_err("three settings cannot describe 21");
             assert!(
                 matches!(
                     err,
                     CoreError::GoEnvUnreadable {
-                        expected: 20,
+                        expected: 21,
                         found: 3,
                         ..
                     }
@@ -5979,7 +5984,7 @@ mod tests {
         #[test]
         fn values_pair_with_the_settings_in_order() {
             let reading = go_env_reading(UNSET_GOTOOLCHAIN_READING, &GO_ENV_SETTINGS)
-                .expect("20 settings in JSON");
+                .expect("21 settings in JSON");
             assert_eq!(reading.len(), GO_ENV_SETTINGS.len());
             assert_eq!(reading[0], ("GOVERSION", "go1.26.5".to_string()));
             assert_eq!(reading[3], ("GOHOSTOS", "linux".to_string()));
@@ -6770,6 +6775,23 @@ mod tests {
             assert_ne!(tc_plain.identity, tc_exp.identity);
             assert_eq!(tc_plain.helper_identity, tc_exp.helper_identity);
 
+            // `GODEBUG` reconfigures `cmd/go` itself (`gocacheverify=1` fails every load), so it
+            // keys source analysis too, again without touching the helper build identity.
+            let mut cmd = std::process::Command::new("go");
+            cmd.arg("env")
+                .arg("-json")
+                .args(GO_ENV_SETTINGS)
+                .env("GOENV", "off")
+                .env("GOWORK", "off")
+                .env("GOFLAGS", "")
+                .env("GOEXPERIMENT", "")
+                .env("GODEBUG", "gocacheverify=1")
+                .current_dir(&dir);
+            let tc_godebug = go_toolchain_with_command(cmd).expect("read go env with GODEBUG");
+            assert_ne!(tc_plain.identity, tc_godebug.identity);
+            assert!(tc_godebug.identity.contains(r#"GODEBUG="gocacheverify=1""#));
+            assert_eq!(tc_plain.helper_identity, tc_godebug.helper_identity);
+
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -6796,7 +6818,8 @@ mod tests {
                     "GOMIPS64": "",
                     "GOPPC64": "",
                     "GORISCV64": "",
-                    "GOWASM": ""
+                    "GOWASM": "",
+                    "GODEBUG": ""
                 })
                 .to_string()
             };
@@ -7796,6 +7819,7 @@ mod tests {
                 "GOPPC64": "power8",
                 "GORISCV64": "rva20u64",
                 "GOWASM": "",
+                "GODEBUG": "",
                 "GOROOT": "/usr/local/go",
                 "GOMODCACHE": "/home/user/go/pkg/mod",
                 "GOWORK": ""
@@ -7985,6 +8009,7 @@ mod tests {
                 "GOPPC64": "power8",
                 "GORISCV64": "rva20u64",
                 "GOWASM": "",
+                "GODEBUG": "",
                 "CC": "gcc",
                 "CXX": "g++",
                 "AR": "ar",

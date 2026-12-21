@@ -736,81 +736,156 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 	return out
 }
 
+// splitGoFlagsTokens splits GOFLAGS exactly as `cmd/go` does (`cmd/internal/quoted.Split`): a
+// field that starts with a quote runs to the matching quote with no unescaping, and a quote
+// anywhere else in a field is an ordinary byte. An unterminated quote makes `cmd/go` reject
+// GOFLAGS outright.
 func splitGoFlagsTokens(raw string) ([]string, bool) {
+	isSpace := func(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' }
 	var out []string
-	i := 0
-	for i < len(raw) {
-		for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r') {
-			i++
+	for len(raw) > 0 {
+		for len(raw) > 0 && isSpace(raw[0]) {
+			raw = raw[1:]
 		}
-		if i >= len(raw) {
+		if len(raw) == 0 {
 			break
 		}
-		var b strings.Builder
-		for i < len(raw) && raw[i] != ' ' && raw[i] != '\t' && raw[i] != '\n' && raw[i] != '\r' {
-			if raw[i] == '\'' || raw[i] == '"' {
-				q := raw[i]
-				i++
-				start := i
-				for i < len(raw) && raw[i] != q {
-					i++
-				}
-				if i >= len(raw) {
-					return nil, false
-				}
-				b.WriteString(raw[start:i])
-				i++
-			} else {
-				b.WriteByte(raw[i])
-				i++
+		if raw[0] == '"' || raw[0] == '\'' {
+			quote := raw[0]
+			raw = raw[1:]
+			i := strings.IndexByte(raw, quote)
+			if i < 0 {
+				return nil, false
 			}
+			out = append(out, raw[:i])
+			raw = raw[i+1:]
+			continue
 		}
-		out = append(out, b.String())
+		i := 0
+		for i < len(raw) && !isSpace(raw[i]) {
+			i++
+		}
+		out = append(out, raw[:i])
+		raw = raw[i:]
 	}
 	return out, true
 }
 
-func extractGoFlagValue(goflags, flagName string) (string, bool) {
+// goFlagValues returns, in order, every value GOFLAGS assigns to the string flag `flagName`,
+// applying `cmd/go`'s `SetFromGOFLAGS`: each field is one flag, `--name` reads as `-name`, and a
+// value comes only from `-name=value` (a following field is never a value). ok is false when
+// GOFLAGS does not split.
+func goFlagValues(goflags, flagName string) ([]string, bool) {
 	toks, ok := splitGoFlagsTokens(goflags)
+	if !ok {
+		return nil, false
+	}
+	var vals []string
+	for _, t := range toks {
+		name, value, hasValue := strings.Cut(t, "=")
+		if !hasValue || name == "" {
+			continue
+		}
+		if strings.HasPrefix(name, "--") {
+			name = name[1:]
+		}
+		if name == "-"+flagName {
+			vals = append(vals, value)
+		}
+	}
+	return vals, true
+}
+
+// extractGoFlagValue returns the value the last GOFLAGS assignment gives `flagName`.
+func extractGoFlagValue(goflags, flagName string) (string, bool) {
+	vals, ok := goFlagValues(goflags, flagName)
+	if !ok || len(vals) == 0 {
+		return "", false
+	}
+	return vals[len(vals)-1], true
+}
+
+// explicitGoModFlag reports the `-mod` GOFLAGS leaves in force and whether it counts as
+// explicit. `cmd/go` marks `-mod` explicit only once it is set to a non-empty value (an empty
+// `-mod=` keeps automatic vendor selection), and the last assignment wins.
+func explicitGoModFlag(goflags string) (string, bool) {
+	vals, ok := goFlagValues(goflags, "mod")
 	if !ok {
 		return "", false
 	}
-	found := false
-	val := ""
-	for i := 0; i < len(toks); i++ {
-		t := toks[i]
-		if !strings.HasPrefix(t, "-") {
-			continue
-		}
-		trimmed := strings.TrimPrefix(strings.TrimPrefix(t, "-"), "-")
-		if trimmed == flagName {
-			if i+1 < len(toks) {
-				val = toks[i+1]
-				found = true
-				i++
-			}
-		} else if rest, ok := strings.CutPrefix(trimmed, flagName+"="); ok {
-			val = rest
-			found = true
+	explicit := false
+	for _, v := range vals {
+		if v != "" {
+			explicit = true
 		}
 	}
-	return val, found
+	if !explicit {
+		return "", false
+	}
+	return vals[len(vals)-1], true
 }
 
+// goVersionAtLeast114 reports whether `gover.Compare(v, "1.14") >= 0`, as `cmd/go` decides
+// automatic vendoring. A malformed version compares lowest; "1.14" equals "1.14.0"; a prerelease
+// precedes its release ("1.14rc1" < "1.14") but follows every earlier one ("1.22rc1" > "1.14").
 func goVersionAtLeast114(v string) bool {
-	if v == "" {
+	cutInt := func(x string) (int, string, bool) {
+		i := 0
+		for i < len(x) && '0' <= x[i] && x[i] <= '9' {
+			i++
+		}
+		if i == 0 || (x[0] == '0' && i != 1) {
+			return 0, "", false
+		}
+		n, err := strconv.Atoi(x[:i])
+		if err != nil {
+			n = int(^uint(0) >> 1)
+		}
+		return n, x[i:], true
+	}
+	major, rest, ok := cutInt(v)
+	if !ok {
 		return false
 	}
-	parts := strings.Split(v, ".")
-	if len(parts) < 2 {
+	if rest == "" {
+		return major > 1
+	}
+	if rest[0] != '.' {
 		return false
 	}
-	maj, err1 := strconv.Atoi(parts[0])
-	min, err2 := strconv.Atoi(parts[1])
-	if err1 != nil || err2 != nil {
+	minor, rest, ok := cutInt(rest[1:])
+	if !ok {
 		return false
 	}
-	return maj > 1 || (maj == 1 && min >= 14)
+	prerelease := false
+	switch {
+	case rest == "":
+	case rest[0] == '.':
+		if _, after, ok := cutInt(rest[1:]); !ok || after != "" {
+			return false
+		}
+	default:
+		i := 0
+		for i < len(rest) && (rest[i] < '0' || rest[i] > '9') {
+			if rest[i] < 'a' || rest[i] > 'z' {
+				return false
+			}
+			i++
+		}
+		if i == 0 {
+			return false
+		}
+		if rest[i:] != "" {
+			if _, after, ok := cutInt(rest[i:]); !ok || after != "" {
+				return false
+			}
+		}
+		prerelease = true
+	}
+	if major != 1 {
+		return major > 1
+	}
+	return minor > 14 || (minor == 14 && !prerelease)
 }
 
 func inspectMetaFile(path string, preLoadTime time.Time) metaFileState {
@@ -1115,7 +1190,7 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 		vendorBase = modRootDir
 		vendorGoVersion = rootGoVersion
 	}
-	if modFlag, ok := extractGoFlagValue(goflags, "mod"); ok {
+	if modFlag, explicit := explicitGoModFlag(goflags); explicit {
 		out.vendorMode = modFlag == "vendor"
 	} else if vendorBase != "" && goVersionAtLeast114(vendorGoVersion) {
 		vendorDir := filepath.Join(vendorBase, "vendor")
@@ -3151,6 +3226,7 @@ func collectImportCandidateDirs(
 	modulePathOf := make(map[string]string)
 	fromVendor := make(map[string]bool)
 	loadedFromVendor := false
+	loadedOutsideVendor := false
 	visited := make(map[*packages.Package]bool)
 	var visit func(*packages.Package)
 	visit = func(pkg *packages.Package) {
@@ -3162,9 +3238,12 @@ func collectImportCandidateDirs(
 			if pkg.Module != nil {
 				modulePathOf[pkg.PkgPath] = pkg.Module.Path
 			}
-			if pkg.Dir != "" && preGraph.vendorDirPath != "" && isPathUnderDir(filepath.Clean(pkg.Dir), preGraph.vendorDirPath) {
+			inVendor := pkg.Dir != "" && preGraph.vendorDirPath != "" && isPathUnderDir(filepath.Clean(pkg.Dir), preGraph.vendorDirPath)
+			if inVendor {
 				fromVendor[pkg.PkgPath] = true
 				loadedFromVendor = true
+			} else if pkg.Dir != "" && pkg.Module != nil && !pkg.Module.Main {
+				loadedOutsideVendor = true
 			}
 		}
 		for _, imp := range pkg.Imports {
@@ -3180,6 +3259,12 @@ func collectImportCandidateDirs(
 		}
 	}
 
+	// The pre-load module graph (remote requirements, replacement manifests) was collected for the
+	// predicted mode. A load that contradicts it was never fully covered.
+	if (preGraph.vendorMode && loadedOutsideVendor) || (!preGraph.vendorMode && loadedFromVendor) {
+		return nil, nil, false
+	}
+
 	type candidateRoot struct {
 		modPath string
 		dir     string
@@ -3190,14 +3275,16 @@ func collectImportCandidateDirs(
 	for _, mr := range preGraph.mainModuleRoots {
 		roots = append(roots, candidateRoot{modPath: mr.modPath, dir: mr.dir, local: true})
 	}
-	// A package loaded from `vendor/` proves vendor mode, where replacements are never
-	// consulted. Otherwise keep them, even when vendor mode was predicted.
-	if !(preGraph.vendorMode && loadedFromVendor) {
+	// Where dependencies were loaded from proves the mode `cmd/go` ran in, whatever was
+	// predicted: only vendor mode loads from `vendor/` (and never consults replacements), and only
+	// module mode loads a dependency from anywhere else (and never consults `vendor/`). Unproven,
+	// both kinds of root are kept.
+	if !loadedFromVendor {
 		for _, rr := range preGraph.localReplaceRoots {
 			roots = append(roots, candidateRoot{modPath: rr.modPath, dir: rr.dir, local: true})
 		}
 	}
-	if preGraph.vendorMode && preGraph.vendorDirPath != "" {
+	if !loadedOutsideVendor && preGraph.vendorDirPath != "" && preGraph.vendorDirState == vendorDirDir {
 		roots = append(roots, candidateRoot{modPath: "", dir: preGraph.vendorDirPath, local: false})
 	}
 
