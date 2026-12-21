@@ -373,6 +373,53 @@ func LoadImplicitMainDeps(targetDir string, env []string, mainPatterns []string)
 	}, nil
 }
 
+// LoadResolvedPackages queries `go list -e -test=false -json=ImportPath,Dir,Module,Error` under
+// `env` for the given non-main package import paths so post-load verification confirms every
+// loaded package's resolved directory, module version, and local/remote replacement target still
+// match `cmd/go`'s resolution of the verified on-disk `go.mod`.
+func LoadResolvedPackages(targetDir string, env []string, pkgPaths []string) (map[string]*packages.Package, error) {
+	if len(pkgPaths) == 0 {
+		return map[string]*packages.Package{}, nil
+	}
+	args := make([]string, 0, 5+len(pkgPaths))
+	args = append(args, "list", "-e", "-test=false", "-json=ImportPath,Dir,Module,Error", "--")
+	args = append(args, pkgPaths...)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = targetDir
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	resolved := make(map[string]*packages.Package, len(pkgPaths))
+	dec := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var raw struct {
+			ImportPath string            `json:"ImportPath"`
+			Dir        string            `json:"Dir"`
+			Module     *goListModuleJSON `json:"Module"`
+			Error      *goListErrorJSON  `json:"Error"`
+		}
+		if err := dec.Decode(&raw); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, err
+		}
+		if raw.Error != nil || raw.ImportPath == "" {
+			return nil, errors.New("package resolution failed during post-load verification")
+		}
+		resolved[raw.ImportPath] = &packages.Package{
+			PkgPath: raw.ImportPath,
+			Dir:     raw.Dir,
+			Module:  raw.Module.toPackagesModule(),
+		}
+	}
+	return resolved, nil
+}
+
 func loadInternal(targetDir string, env []string, mode packages.LoadMode, recordHashes bool, patterns ...string) (*Result, error) {
 	fset := token.NewFileSet()
 	var (

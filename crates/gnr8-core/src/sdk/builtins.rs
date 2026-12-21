@@ -1246,6 +1246,10 @@ fn is_go_module_input(name: &str) -> bool {
         return true;
     }
     // The compiled-source extensions `go/build` accepts, including assembly, cgo, Fortran, and SWIG.
+    is_go_package_build_input_name(name)
+}
+
+fn is_go_package_build_input_name(name: &str) -> bool {
     matches!(
         name.rsplit_once('.').map(|(_, extension)| extension),
         Some(
@@ -1271,6 +1275,14 @@ fn is_go_module_input(name: &str) -> bool {
                 | "swigcxx"
         )
     )
+}
+
+fn is_go_package_build_input_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            !name.starts_with('.') && !name.starts_with('_') && is_go_package_build_input_name(name)
+        })
 }
 
 /// The files, relative directories, visited directories, vendor-directory presence, unwalked
@@ -2218,12 +2230,7 @@ fn hash_go_scope_walk(
                     full_go_file_sha256.insert(canon.clone(), sha.clone());
                 }
             }
-            if (is_go_source_file(path) || is_go_test_file(path))
-                && path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| !n.starts_with('.') && !n.starts_with('_'))
-            {
+            if is_go_package_build_input_file(path) {
                 if let Some(parent) = norm.parent() {
                     local_go_files.push((parent.to_path_buf(), norm.clone()));
                 }
@@ -3052,6 +3059,11 @@ fn match_go_wildcard_pattern(pattern: &str, candidate: &str) -> bool {
     true
 }
 
+fn wildcard_fixed_dir_prefix(rest: &str) -> &str {
+    let before_dots = rest.split("...").next().unwrap_or("");
+    before_dots.rsplit_once('/').map_or("", |(dir, _)| dir)
+}
+
 #[allow(clippy::too_many_lines)]
 fn collect_go_pattern_covered_dirs(
     resolved_input: &Path,
@@ -3118,13 +3130,34 @@ fn collect_go_pattern_covered_dirs(
     };
 
     let clean_target = normalize_lexical_go_path(resolved_input);
-    let mut mod_roots: Vec<(String, PathBuf)> = Vec::new();
-    if let Some(main_mod) = surface.main_module_path.as_ref() {
-        mod_roots.push((main_mod.clone(), normalize_lexical_go_path(&surface.scope)));
+    let main_mod_root = surface
+        .main_module_path
+        .as_ref()
+        .map(|m| (m.clone(), normalize_lexical_go_path(&surface.scope)));
+    let mut mod_roots: Vec<(String, PathBuf, bool)> = Vec::new();
+    if let Some((main_mod, main_dir)) = main_mod_root.as_ref() {
+        mod_roots.push((main_mod.clone(), main_dir.clone(), true));
     }
     for rep in &surface.all_local_replacements {
-        mod_roots.push((rep.module_path.clone(), normalize_lexical_go_path(&rep.dir)));
+        mod_roots.push((
+            rep.module_path.clone(),
+            normalize_lexical_go_path(&rep.dir),
+            false,
+        ));
     }
+    let rep_shadowed_by_main = |mod_path: &str, is_main: bool| -> bool {
+        if is_main {
+            return false;
+        }
+        let Some((main_mod, main_dir)) = main_mod_root.as_ref() else {
+            return false;
+        };
+        let prefix = format!("{main_mod}/");
+        let Some(sub) = mod_path.strip_prefix(&prefix) else {
+            return false;
+        };
+        !sub.is_empty() && main_dir.join(sub).is_dir()
+    };
 
     let default_patterns = ["./..."];
     let patterns = if route_package_patterns.is_empty() {
@@ -3150,11 +3183,11 @@ fn collect_go_pattern_covered_dirs(
         }
         if let Some(rest) = pat.strip_prefix("./") {
             if rest.contains("...") {
-                let head = rest.split("...").next().unwrap_or("").trim_end_matches('/');
-                let sub = if head.is_empty() {
+                let dir_prefix = wildcard_fixed_dir_prefix(rest);
+                let sub = if dir_prefix.is_empty() {
                     clean_target.clone()
                 } else {
-                    normalize_lexical_go_path(&clean_target.join(head))
+                    normalize_lexical_go_path(&clean_target.join(dir_prefix))
                 };
                 walk_matching(&mut covered, &clean_target, &sub, &|dir| {
                     let Ok(rel) = dir.strip_prefix(&clean_target) else {
@@ -3176,7 +3209,7 @@ fn collect_go_pattern_covered_dirs(
             }
             continue;
         }
-        for (mod_path, mod_dir) in &mod_roots {
+        for (mod_path, mod_dir, is_main) in &mod_roots {
             if pat == mod_path {
                 if mod_dir.is_dir() {
                     insert_dir(&mut covered, mod_dir);
@@ -3186,11 +3219,11 @@ fn collect_go_pattern_covered_dirs(
             let prefix = format!("{mod_path}/");
             if let Some(rest) = pat.strip_prefix(&prefix) {
                 if rest.contains("...") {
-                    let head = rest.split("...").next().unwrap_or("").trim_end_matches('/');
-                    let sub = if head.is_empty() {
+                    let dir_prefix = wildcard_fixed_dir_prefix(rest);
+                    let sub = if dir_prefix.is_empty() {
                         mod_dir.clone()
                     } else {
-                        normalize_lexical_go_path(&mod_dir.join(head))
+                        normalize_lexical_go_path(&mod_dir.join(dir_prefix))
                     };
                     walk_matching(&mut covered, mod_dir, &sub, &|dir| {
                         let Ok(rel) = dir.strip_prefix(mod_dir) else {
@@ -3210,6 +3243,24 @@ fn collect_go_pattern_covered_dirs(
                         insert_dir(&mut covered, &sub);
                     }
                 }
+                continue;
+            }
+            if pat.contains("...")
+                && pattern_may_match_module(pat, mod_path)
+                && !rep_shadowed_by_main(mod_path, *is_main)
+            {
+                walk_matching(&mut covered, mod_dir, mod_dir, &|dir| {
+                    let Ok(rel) = dir.strip_prefix(mod_dir) else {
+                        return false;
+                    };
+                    let rel_key = relative_path_key(rel);
+                    let cand = if rel_key.is_empty() {
+                        mod_path.clone()
+                    } else {
+                        format!("{mod_path}/{rel_key}")
+                    };
+                    match_go_wildcard_pattern(pat, &cand)
+                });
             }
         }
     }
@@ -3447,6 +3498,71 @@ fn verify_go_gin_cache_bracket(
             let root_go_mod = after.scope.join("go.mod");
             if root_go_mod.is_file() && !path_reported(&root_go_mod) {
                 return None;
+            }
+            // Reject any loaded package directory that resides inside an undeclared nested
+            // `go.mod` submodule beneath `after.scope` (preventing a temporary in-scope `replace`
+            // switch during `packages.Load` from sneaking past file SHA-256 matching), and require
+            // every actually-loaded local replacement's `go.mod` to be verified in `reported_paths`.
+            let norm_scope = normalize_lexical_go_path(&after.scope);
+            let canon_scope = std::fs::canonicalize(&norm_scope)
+                .ok()
+                .map(|c| normalize_lexical_go_path(&c));
+            let mut declared_rep_roots: std::collections::HashSet<PathBuf> =
+                std::collections::HashSet::new();
+            for rep in &after.all_local_replacements {
+                let nr = normalize_lexical_go_path(&rep.dir);
+                if let Ok(cr) = std::fs::canonicalize(&nr) {
+                    declared_rep_roots.insert(normalize_lexical_go_path(&cr));
+                }
+                declared_rep_roots.insert(nr);
+            }
+            for pkg_dir in loaded_package_dirs {
+                let norm = normalize_lexical_go_path(Path::new(pkg_dir));
+                let canon = std::fs::canonicalize(&norm)
+                    .ok()
+                    .map(|c| normalize_lexical_go_path(&c));
+                let under_main = norm.starts_with(&norm_scope)
+                    || canon
+                        .as_ref()
+                        .zip(canon_scope.as_ref())
+                        .is_some_and(|(c, cs)| c.starts_with(cs));
+                if under_main {
+                    let base = if norm.starts_with(&norm_scope) {
+                        &norm_scope
+                    } else {
+                        canon_scope.as_deref().unwrap_or(&norm_scope)
+                    };
+                    let mut cur = if norm.starts_with(base) {
+                        norm.clone()
+                    } else {
+                        canon.clone().unwrap_or_else(|| norm.clone())
+                    };
+                    while cur != *base && cur.starts_with(base) {
+                        if cur.join("go.mod").is_file() && !declared_rep_roots.contains(&cur) {
+                            return None;
+                        }
+                        if !cur.pop() {
+                            break;
+                        }
+                    }
+                }
+                for rep in &after.all_local_replacements {
+                    let rep_norm = normalize_lexical_go_path(&rep.dir);
+                    let rep_canon = std::fs::canonicalize(&rep_norm)
+                        .ok()
+                        .map(|c| normalize_lexical_go_path(&c));
+                    let in_rep = norm.starts_with(&rep_norm)
+                        || canon
+                            .as_ref()
+                            .zip(rep_canon.as_ref())
+                            .is_some_and(|(c, rc)| c.starts_with(rc));
+                    if in_rep {
+                        let rep_mod = rep.dir.join("go.mod");
+                        if rep_mod.is_file() && !path_reported(&rep_mod) {
+                            return None;
+                        }
+                    }
+                }
             }
             // Cover BOTH loaded package directories AND every directory matched by the configured
             // route/schema patterns so temporary deletion of an independent package's sole `.go`
@@ -22787,9 +22903,11 @@ func (s Server) create(c *gin.Context) {
         let loaded_dirs = vec![core_pkg_dir.clone(), pkg2_dir, used_pkg_dir.clone()];
 
         let core_mod = core.join("go.mod");
+        let used_mod = used.join("go.mod");
         let app_go = core.join("pkg/app.go");
         let used_go = used.join("used.go");
         let core_mod_sha = super::sha256_hex(&std::fs::read(&core_mod).expect("read go.mod"));
+        let used_mod_sha = super::sha256_hex(&std::fs::read(&used_mod).expect("read used go.mod"));
         let app_sha = super::sha256_hex(&std::fs::read(&app_go).expect("read app.go"));
         let pkg2_sha = super::sha256_hex(&std::fs::read(&pkg2_go).expect("read extra.go"));
         let pkg_test_sha =
@@ -22804,6 +22922,7 @@ func (s Server) create(c *gin.Context) {
             };
         let exact_parsed = vec![
             mk(&core_mod, &core_mod_sha),
+            mk(&used_mod, &used_mod_sha),
             mk(&app_go, &app_sha),
             mk(&pkg_test_go, &pkg_test_sha),
             mk(&pkg2_go, &pkg2_sha),
@@ -22914,9 +23033,10 @@ func (s Server) create(c *gin.Context) {
 
         // 5. Temporary deletion of the SOLE file in an independent package (`pkg2/extra.go`) so
         //    `pkg2` was NOT even in `loaded_package_dirs`, restored before commit -> must decline.
-        let loaded_without_pkg2 = vec![core_pkg_dir, used_pkg_dir];
+        let loaded_without_pkg2 = vec![core_pkg_dir.clone(), used_pkg_dir.clone()];
         let parsed_without_pkg2 = vec![
             mk(&core_mod, &core_mod_sha),
+            mk(&used_mod, &used_mod_sha),
             mk(&app_go, &app_sha),
             mk(&pkg_test_go, &pkg_test_sha),
             mk(&used_go, &used_sha),
@@ -22940,6 +23060,141 @@ func (s Server) create(c *gin.Context) {
             )
             .is_none(),
             "temporarily deleted sole file in independent package must decline caching"
+        );
+
+        // 5b. Partial wildcard pattern (`./pkg...`) must ALSO cover `pkg2` and decline caching
+        //     when `pkg2/extra.go` was temporarily deleted during extraction.
+        let partial_wild = vec!["./pkg...".to_string()];
+        let partial_pat_dirs =
+            super::relative_pattern_dir_presence_digest(&core, &partial_wild, &partial_wild)
+                .expect("partial pat dirs");
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &before,
+                &partial_pat_dirs,
+                Some(&pre_reps),
+                "example.com/core",
+                &loaded_modules,
+                &loaded_without_pkg2,
+                &[],
+                &parsed_without_pkg2,
+                &[],
+                false,
+                &partial_wild,
+                &partial_wild,
+            )
+            .is_none(),
+            "partial wildcard ./pkg... must decline caching when pkg2/extra.go is missing from reported_paths"
+        );
+
+        // 5c. Restored non-`.go` build input (`.c` file in a pure-Go package) missing from
+        //     `loaded_parsed_local_files` must decline caching.
+        let restored_c = core.join("pkg/extra.c");
+        std::fs::write(&restored_c, "int f(void) { return 0; }\n").expect("write extra.c");
+        let before_with_c = go_gin_scope_surface(&core, &cx).expect("before with .c");
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &before_with_c,
+                &pat_dirs,
+                Some(&pre_reps),
+                "example.com/core",
+                &loaded_modules,
+                &loaded_dirs,
+                &[],
+                &exact_parsed,
+                &[],
+                false,
+                &[],
+                &[],
+            )
+            .is_none(),
+            "restored .c build input absent from loaded_parsed_local_files must decline caching"
+        );
+        std::fs::remove_file(&restored_c).expect("rm extra.c");
+
+        // 5d. Undeclared nested `go.mod` submodule inside `core` (`core/alt_sub`) loaded via a
+        //     temporary `go.mod` replace switch must decline caching even if its file hashes match.
+        let alt_sub = core.join("alt_sub");
+        std::fs::create_dir_all(&alt_sub).expect("mkdir alt_sub");
+        let alt_mod = alt_sub.join("go.mod");
+        let alt_go = alt_sub.join("alt.go");
+        std::fs::write(&alt_mod, "module example.com/used\n\ngo 1.22\n").expect("write alt mod");
+        std::fs::write(
+            &alt_go,
+            "package used\n\ntype UsedModel struct{ Alpha bool }\n",
+        )
+        .expect("write alt go");
+        let before_alt = go_gin_scope_surface(&core, &cx).expect("before alt");
+        let pre_reps_alt =
+            snapshot_external_replacement_digests(&before_alt, &root).expect("pre reps alt");
+        let alt_mod_sha = super::sha256_hex(&std::fs::read(&alt_mod).expect("read alt mod"));
+        let alt_go_sha = super::sha256_hex(&std::fs::read(&alt_go).expect("read alt go"));
+        let loaded_with_alt = vec![
+            core_pkg_dir,
+            core.join("pkg2").to_string_lossy().into_owned(),
+            alt_sub.to_string_lossy().into_owned(),
+        ];
+        let parsed_with_alt = vec![
+            mk(&core_mod, &core_mod_sha),
+            mk(&app_go, &app_sha),
+            mk(&pkg_test_go, &pkg_test_sha),
+            mk(&pkg2_go, &pkg2_sha),
+            mk(&alt_mod, &alt_mod_sha),
+            mk(&alt_go, &alt_go_sha),
+        ];
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &before_alt,
+                &pat_dirs,
+                Some(&pre_reps_alt),
+                "example.com/core",
+                &loaded_modules,
+                &loaded_with_alt,
+                &[],
+                &parsed_with_alt,
+                &[],
+                false,
+                &[],
+                &[],
+            )
+            .is_none(),
+            "undeclared nested go.mod submodule loaded via temporary replace switch must decline caching"
+        );
+        std::fs::remove_dir_all(&alt_sub).expect("rm alt_sub");
+
+        // 5e. Used replacement `go.mod` missing from `reported_paths` must decline caching.
+        let parsed_without_used_mod = vec![
+            mk(&core_mod, &core_mod_sha),
+            mk(&app_go, &app_sha),
+            mk(&pkg_test_go, &pkg_test_sha),
+            mk(&pkg2_go, &pkg2_sha),
+            mk(&used_go, &used_sha),
+        ];
+        assert!(
+            verify_go_gin_cache_bracket(
+                &core,
+                &cx,
+                &before,
+                &pat_dirs,
+                Some(&pre_reps),
+                "example.com/core",
+                &loaded_modules,
+                &loaded_dirs,
+                &[],
+                &parsed_without_used_mod,
+                &[],
+                false,
+                &[],
+                &[],
+            )
+            .is_none(),
+            "missing used replacement go.mod digest must decline caching"
         );
 
         // 6. Temporary deletion (or header edit) of a conflicting `*_test.go` file restored before

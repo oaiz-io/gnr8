@@ -1732,6 +1732,162 @@ func TestZeroImportPackageMainTracksArmMathAndExternalLinkRuntimeCgo(t *testing.
 	}
 }
 
+func TestCollectPatternDirsPartialWildcardAndSeparateScopeVerification(t *testing.T) {
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	for _, sub := range []string{"pkg1", "pkg2", "other"} {
+		if err := os.MkdirAll(filepath.Join(app, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(app, "go.mod"), []byte("module example.org/app\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "pkg1", "a.go"), []byte("package pkg1\n\ntype A struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "pkg2", "b.go"), []byte("package pkg2\n\ntype B struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(app, "other", "c.go"), []byte("package other\n\ntype C struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	preGraph := collectPreLoadModuleGraph(app, packageScopes{gowork: "off", hasGoWork: true})
+	relDirs := collectPatternDirs(app, []string{"./pkg..."}, preGraph)
+	wantRel := []string{filepath.Join(app, "pkg1"), filepath.Join(app, "pkg2")}
+	if !reflect.DeepEqual(relDirs, wantRel) {
+		t.Fatalf("collectPatternDirs(./pkg...) = %v, want %v", relDirs, wantRel)
+	}
+	modDirs := collectPatternDirs(app, []string{"example.org/app/pkg..."}, preGraph)
+	if !reflect.DeepEqual(modDirs, wantRel) {
+		t.Fatalf("collectPatternDirs(example.org/app/pkg...) = %v, want %v", modDirs, wantRel)
+	}
+
+	// Verify overlapping separate route and schema scopes reject when schemaRes missed pkg2
+	// even though routeRes loaded pkg2.
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+	scopes := packageScopes{
+		includeLoadedModules: true,
+		goroot:               goroot,
+		hasGoRoot:            true,
+		gowork:               "off",
+		hasGoWork:            true,
+		routePatterns:        []string{"./pkg..."},
+		schemaPatterns:       []string{"./pkg1", "./pkg2"},
+	}
+	effEnv := buildEffectiveGoEnv(scopes)
+	buildCtx, err := load.QueryBuildContext(app, effEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routeRes, err := load.LoadWithEnv(app, effEnv, true, "./pkg...")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate schemaRes having missed pkg2 while pkg2/b.go was temporarily deleted.
+	schemaResMissingPkg2, err := load.LoadWithEnv(app, effEnv, true, "./pkg1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rawHashes, okMerge := mergeParsedFileHashes(routeRes, schemaResMissingPkg2)
+	if !okMerge {
+		t.Fatal("expected parsed hash merge ok")
+	}
+	if _, ok := collectVerifiedLocalFiles(
+		app,
+		goroot,
+		"",
+		effEnv,
+		buildCtx,
+		rawHashes,
+		scopes,
+		preGraph,
+		routeRes,
+		schemaResMissingPkg2,
+		[]*load.Result{routeRes, schemaResMissingPkg2},
+	); ok {
+		t.Fatal("expected collectVerifiedLocalFiles to reject when schemaRes missed pattern-covered pkg2")
+	}
+
+	// Verify a valid non-cgo `.h` file is included in loaded_parsed_local_files and a freshly
+	// added `.c` file after load causes verifyLocalPackageDir to reject.
+	hPath := filepath.Join(app, "pkg1", "notes.h")
+	if err := os.WriteFile(hPath, []byte("#define NOTE 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fullRes, err := load.LoadWithEnv(app, effEnv, true, "./pkg...")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rawFull, _ := mergeParsedFileHashes(fullRes)
+	files, ok := collectVerifiedLocalFiles(
+		app,
+		goroot,
+		"",
+		effEnv,
+		buildCtx,
+		rawFull,
+		packageScopes{
+			includeLoadedModules: true,
+			goroot:               goroot,
+			hasGoRoot:            true,
+			gowork:               "off",
+			hasGoWork:            true,
+			routePatterns:        []string{"./pkg..."},
+			schemaPatterns:       []string{"./pkg..."},
+		},
+		preGraph,
+		fullRes,
+		fullRes,
+		[]*load.Result{fullRes},
+	)
+	if !ok {
+		t.Fatal("expected valid package with notes.h to pass collectVerifiedLocalFiles")
+	}
+	sawH := false
+	for _, entry := range files {
+		if filepath.Clean(entry.Path) == filepath.Clean(hPath) {
+			sawH = true
+			break
+		}
+	}
+	if !sawH {
+		t.Fatalf("expected %s in loaded_parsed_local_files, got %v", hPath, files)
+	}
+	cPath := filepath.Join(app, "pkg1", "restored.c")
+	if err := os.WriteFile(cPath, []byte("int x(void) { return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := collectVerifiedLocalFiles(
+		app,
+		goroot,
+		"",
+		effEnv,
+		buildCtx,
+		rawFull,
+		packageScopes{
+			includeLoadedModules: true,
+			goroot:               goroot,
+			hasGoRoot:            true,
+			gowork:               "off",
+			hasGoWork:            true,
+			routePatterns:        []string{"./pkg..."},
+			schemaPatterns:       []string{"./pkg..."},
+		},
+		preGraph,
+		fullRes,
+		fullRes,
+		[]*load.Result{fullRes},
+	); ok {
+		t.Fatal("restored .c file after load must fail collectVerifiedLocalFiles")
+	}
+}
+
 func TestExplicitEmptyGoWorkAndGoFlagsIgnoreAmbientEnv(t *testing.T) {
 	root := t.TempDir()
 	wsDir := filepath.Join(root, "ws")

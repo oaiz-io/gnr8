@@ -1345,12 +1345,14 @@ func run(targetDir string, scopes packageScopes, w *os.File) error {
 				targetDir,
 				scopes.goroot,
 				scopes.gomodcache,
+				effectiveEnv,
 				effectiveBuildCtx,
-				parsedHashes,
 				parsedRawHashes,
 				scopes,
 				preGraph,
-				closureResults...,
+				routeRes,
+				schemaRes,
+				closureResults,
 			)
 		}
 		if parsedHashesOK && implicitDepsOK && buildCtxOK && localFilesOK && !loadedHasEmbed && !hasUncacheableRemoteWildcard(scopes, preGraph) {
@@ -1506,6 +1508,38 @@ func matchGoWildcardPattern(pattern, candidate string) bool {
 	return true
 }
 
+func wildcardFixedDirPrefix(rest string) string {
+	beforeDots := strings.Split(rest, "...")[0]
+	idx := strings.LastIndexByte(beforeDots, '/')
+	if idx < 0 {
+		return ""
+	}
+	return beforeDots[:idx]
+}
+
+func patternMayMatchLocalModule(pattern, modPath string) bool {
+	if pattern == "" || pattern == "." || strings.HasPrefix(pattern, "./") {
+		return false
+	}
+	if matchGoWildcardPattern(pattern, modPath) {
+		return true
+	}
+	if head, _, ok := strings.Cut(pattern, "..."); ok {
+		if head == "" {
+			return true
+		}
+		trimmed := strings.TrimSuffix(head, "/")
+		if trimmed == "" {
+			return true
+		}
+		if strings.HasPrefix(modPath, head) || strings.HasPrefix(trimmed, modPath+"/") || modPath == trimmed {
+			return true
+		}
+		return strings.HasPrefix(modPath, trimmed+"/")
+	}
+	return strings.HasPrefix(pattern, modPath+"/")
+}
+
 func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadModuleGraph) []string {
 	absTarget, err := filepath.Abs(targetDir)
 	if err != nil {
@@ -1556,21 +1590,36 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 	type modRoot struct {
 		modPath string
 		dir     string
+		isMain  bool
 	}
 	var modRoots []modRoot
+	var mainModPath, mainModDir string
 	if preGraph.rootGoModPath != "" {
 		if raw, ok := readRegularFileBytes(preGraph.rootGoModPath); ok {
 			rootDir := filepath.Clean(filepath.Dir(preGraph.rootGoModPath))
 			parsed := parseGoModFullFromBytes(raw, rootDir)
 			if parsed.modulePath != "" {
-				modRoots = append(modRoots, modRoot{modPath: parsed.modulePath, dir: rootDir})
+				mainModPath = parsed.modulePath
+				mainModDir = rootDir
+				modRoots = append(modRoots, modRoot{modPath: parsed.modulePath, dir: rootDir, isMain: true})
 			}
 			for _, rep := range parsed.replaces {
 				if rep.isLocal && rep.oldMod != "" && rep.dir != "" {
-					modRoots = append(modRoots, modRoot{modPath: rep.oldMod, dir: filepath.Clean(rep.dir)})
+					modRoots = append(modRoots, modRoot{modPath: rep.oldMod, dir: filepath.Clean(rep.dir), isMain: false})
 				}
 			}
 		}
+	}
+	repShadowedByMainDir := func(mr modRoot) bool {
+		if mr.isMain || mainModPath == "" || mainModDir == "" {
+			return false
+		}
+		sub, ok := strings.CutPrefix(mr.modPath, mainModPath+"/")
+		if !ok || sub == "" {
+			return false
+		}
+		info, err := os.Stat(filepath.Join(mainModDir, filepath.FromSlash(sub)))
+		return err == nil && info.IsDir()
 	}
 
 	for _, pat := range patterns {
@@ -1584,10 +1633,10 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 		}
 		if rest, ok := strings.CutPrefix(pat, "./"); ok {
 			if strings.Contains(rest, "...") {
-				head := strings.TrimSuffix(strings.Split(rest, "...")[0], "/")
+				dirPrefix := wildcardFixedDirPrefix(rest)
 				sub := cleanTarget
-				if head != "" {
-					sub = filepath.Clean(filepath.Join(cleanTarget, filepath.FromSlash(head)))
+				if dirPrefix != "" {
+					sub = filepath.Clean(filepath.Join(cleanTarget, filepath.FromSlash(dirPrefix)))
 				}
 				walkMatching(cleanTarget, sub, func(dir string) bool {
 					rel, rerr := filepath.Rel(cleanTarget, dir)
@@ -1617,10 +1666,10 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 			}
 			if rest, ok := strings.CutPrefix(pat, mr.modPath+"/"); ok {
 				if strings.Contains(rest, "...") {
-					head := strings.TrimSuffix(strings.Split(rest, "...")[0], "/")
+					dirPrefix := wildcardFixedDirPrefix(rest)
 					sub := mr.dir
-					if head != "" {
-						sub = filepath.Clean(filepath.Join(mr.dir, filepath.FromSlash(head)))
+					if dirPrefix != "" {
+						sub = filepath.Clean(filepath.Join(mr.dir, filepath.FromSlash(dirPrefix)))
 					}
 					walkMatching(mr.dir, sub, func(dir string) bool {
 						rel, rerr := filepath.Rel(mr.dir, dir)
@@ -1639,6 +1688,20 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 						seen[sub] = true
 					}
 				}
+				continue
+			}
+			if strings.Contains(pat, "...") && patternMayMatchLocalModule(pat, mr.modPath) && !repShadowedByMainDir(mr) {
+				walkMatching(mr.dir, mr.dir, func(dir string) bool {
+					rel, rerr := filepath.Rel(mr.dir, dir)
+					if rerr != nil {
+						return false
+					}
+					cand := mr.modPath
+					if rel != "." {
+						cand = mr.modPath + "/" + filepath.ToSlash(rel)
+					}
+					return matchGoWildcardPattern(pat, cand)
+				})
 			}
 		}
 	}
@@ -1650,21 +1713,84 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 	return out
 }
 
+func isGoPackageBuildInputFile(name string) bool {
+	switch name {
+	case "go.mod", "go.sum", "go.work", "go.work.sum", "modules.txt":
+		return false
+	}
+	return isGoModuleInputFile(name)
+}
+
+func sameCleanOrEvalPath(a, b string) bool {
+	if a == "" || b == "" {
+		return a == b
+	}
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	ea, errA := filepath.EvalSymlinks(ca)
+	eb, errB := filepath.EvalSymlinks(cb)
+	return errA == nil && errB == nil && filepath.Clean(ea) == filepath.Clean(eb)
+}
+
+func sameResolvedModule(a, b *packages.Module) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.Path != b.Path || a.Version != b.Version || a.Main != b.Main {
+		return false
+	}
+	if !sameCleanOrEvalPath(a.Dir, b.Dir) || !sameCleanOrEvalPath(a.GoMod, b.GoMod) {
+		return false
+	}
+	if (a.Replace == nil) != (b.Replace == nil) {
+		return false
+	}
+	if a.Replace != nil {
+		if a.Replace.Path != b.Replace.Path || a.Replace.Version != b.Replace.Version {
+			return false
+		}
+		if !sameCleanOrEvalPath(a.Replace.Dir, b.Replace.Dir) || !sameCleanOrEvalPath(a.Replace.GoMod, b.Replace.GoMod) {
+			return false
+		}
+	}
+	return true
+}
+
+func collectGoBuildOtherFiles(bpkg *build.Package) []string {
+	out := make([]string, 0, len(bpkg.CFiles)+len(bpkg.CXXFiles)+len(bpkg.MFiles)+len(bpkg.HFiles)+len(bpkg.FFiles)+len(bpkg.SFiles)+len(bpkg.SwigFiles)+len(bpkg.SwigCXXFiles)+len(bpkg.SysoFiles))
+	out = append(out, bpkg.CFiles...)
+	out = append(out, bpkg.CXXFiles...)
+	out = append(out, bpkg.MFiles...)
+	out = append(out, bpkg.HFiles...)
+	out = append(out, bpkg.FFiles...)
+	out = append(out, bpkg.SFiles...)
+	out = append(out, bpkg.SwigFiles...)
+	out = append(out, bpkg.SwigCXXFiles...)
+	out = append(out, bpkg.SysoFiles...)
+	sort.Strings(out)
+	return out
+}
+
 // collectVerifiedLocalFiles collects the exact clean file path and SHA-256 hex digest of every
-// parsed local Go file, every local `*_test.go` and build-ignored `.go` file in loaded or
-// pattern-covered directories (verified via `go/build.Context.ImportDir`), and every local module
-// manifest (`go.mod` / `vendor/modules.txt`). Returns `(nil, false)` if any file lacks a verified
-// digest, conflicts across parses/pre-load snapshots, or diverges from `go/build` classification.
+// parsed local Go file, every local `*_test.go`, build-ignored `.go`, and non-Go build input
+// (`.c`, `.h`, `.s`, `.cc`, `.syso`, `.swig`, ...) in loaded or pattern-covered directories
+// (verified independently per load result via `go/build.Context.ImportDir`), and every local
+// module manifest (`go.mod` / `vendor/modules.txt`), and re-verifies non-main module bindings
+// against `cmd/go`. Returns `(nil, false)` on any mismatch or inconsistency.
 func collectVerifiedLocalFiles(
 	targetDir string,
 	goroot string,
 	gomodcache string,
+	effectiveEnv []string,
 	baseCtx build.Context,
-	parsedHashes map[string][32]byte,
 	parsedRawHashes map[string][32]byte,
 	scopes packageScopes,
 	preGraph preLoadModuleGraph,
-	results ...*load.Result,
+	routeRes *load.Result,
+	schemaRes *load.Result,
+	allResults []*load.Result,
 ) ([]facts.ParsedFileDigest, bool) {
 	cleanAndEval := func(dir string) (string, string) {
 		if dir == "" {
@@ -1724,7 +1850,7 @@ func collectVerifiedLocalFiles(
 		return true
 	}
 
-	readGoFilesInDir := func(cleanDir string) (map[string][]byte, bool) {
+	readPkgBuildFilesInDir := func(cleanDir string) (map[string][]byte, bool) {
 		entries, err := os.ReadDir(cleanDir)
 		if err != nil {
 			return nil, false
@@ -1732,7 +1858,7 @@ func collectVerifiedLocalFiles(
 		dirBytes := make(map[string][]byte)
 		for _, entry := range entries {
 			name := entry.Name()
-			if !strings.HasSuffix(name, ".go") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			if !isGoPackageBuildInputFile(name) || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 				continue
 			}
 			full := filepath.Join(cleanDir, name)
@@ -1803,7 +1929,7 @@ func collectVerifiedLocalFiles(
 			return false
 		}
 		cleanDir := filepath.Clean(pkg.Dir)
-		dirBytes, ok := readGoFilesInDir(cleanDir)
+		dirBytes, ok := readPkgBuildFilesInDir(cleanDir)
 		if !ok {
 			return false
 		}
@@ -1823,26 +1949,51 @@ func collectVerifiedLocalFiles(
 		if !sameStrings(gotActive, wantActive) {
 			return false
 		}
-		gotIgnored := make([]string, 0, len(bpkg.IgnoredGoFiles))
-		for _, name := range bpkg.IgnoredGoFiles {
-			if !strings.HasSuffix(name, "_test.go") {
-				gotIgnored = append(gotIgnored, name)
+		gotOther := collectGoBuildOtherFiles(bpkg)
+		wantOther := make([]string, 0, len(pkg.OtherFiles))
+		for _, f := range pkg.OtherFiles {
+			base := filepath.Base(f)
+			if isGoPackageBuildInputFile(base) && !strings.HasSuffix(base, ".go") {
+				wantOther = append(wantOther, base)
 			}
 		}
-		sort.Strings(gotIgnored)
-		wantIgnored := make([]string, 0, len(pkg.IgnoredFiles))
+		sort.Strings(wantOther)
+		if !sameStrings(gotOther, wantOther) {
+			return false
+		}
+		gotIgnoredGo := make([]string, 0, len(bpkg.IgnoredGoFiles))
+		for _, name := range bpkg.IgnoredGoFiles {
+			if !strings.HasSuffix(name, "_test.go") {
+				gotIgnoredGo = append(gotIgnoredGo, name)
+			}
+		}
+		sort.Strings(gotIgnoredGo)
+		wantIgnoredGo := make([]string, 0, len(pkg.IgnoredFiles))
 		for _, f := range pkg.IgnoredFiles {
 			base := filepath.Base(f)
 			if strings.HasSuffix(base, ".go") && !strings.HasSuffix(base, "_test.go") {
-				wantIgnored = append(wantIgnored, base)
+				wantIgnoredGo = append(wantIgnoredGo, base)
 			}
 		}
-		sort.Strings(wantIgnored)
-		if !sameStrings(gotIgnored, wantIgnored) {
+		sort.Strings(wantIgnoredGo)
+		if !sameStrings(gotIgnoredGo, wantIgnoredGo) {
 			return false
 		}
-		// Record every `.go` file in the loaded directory (active, ignored, and `*_test.go`),
-		// verifying active files match `parsedHashes` and tests do not conflict with `pkg.Name`.
+		gotIgnoredOther := append([]string(nil), bpkg.IgnoredOtherFiles...)
+		sort.Strings(gotIgnoredOther)
+		wantIgnoredOther := make([]string, 0, len(pkg.IgnoredFiles))
+		for _, f := range pkg.IgnoredFiles {
+			base := filepath.Base(f)
+			if isGoPackageBuildInputFile(base) && !strings.HasSuffix(base, ".go") {
+				wantIgnoredOther = append(wantIgnoredOther, base)
+			}
+		}
+		sort.Strings(wantIgnoredOther)
+		if !sameStrings(gotIgnoredOther, wantIgnoredOther) {
+			return false
+		}
+		// Record every package build-input file (`.go`, `*_test.go`, ignored `.go`, and `.c`/`.h`/
+		// `.s`/etc.) so temporary deletion or ABA edits of any build input cannot cache cleanly.
 		for name, data := range dirBytes {
 			if !recordDigest(filepath.Join(cleanDir, name), sha256.Sum256(data)) {
 				return false
@@ -1851,168 +2002,244 @@ func collectVerifiedLocalFiles(
 		return true
 	}
 
-	verifyManifest := func(goModPath string, expectedMainPath string, expectedGoVersion string, isMain bool) bool {
+	verifyManifest := func(goModPath string, expectedMainPath string, expectedGoVersion string, isMain bool) ([]byte, bool) {
 		if goModPath == "" {
-			return false
+			return nil, false
 		}
 		cleanMod := filepath.Clean(goModPath)
 		raw, ok := readRegularFileBytes(cleanMod)
 		if !ok {
-			return false
+			return nil, false
 		}
 		sum := sha256.Sum256(raw)
 		if preSum, hadPre := preGraph.preLoadManifestHashes[cleanMod]; hadPre && preSum != sum {
-			return false
+			return nil, false
 		}
 		if isMain {
 			parsed := parseGoModFullFromBytes(raw, filepath.Dir(cleanMod))
 			if expectedMainPath != "" && parsed.modulePath != expectedMainPath {
-				return false
+				return nil, false
 			}
 			if expectedGoVersion != "" && parsed.goVersion != "" && parsed.goVersion != expectedGoVersion {
-				return false
+				return nil, false
 			}
 		} else if expectedGoVersion != "" {
 			parsed := parseGoModFullFromBytes(raw, filepath.Dir(cleanMod))
 			if parsed.goVersion != "" && parsed.goVersion != expectedGoVersion {
-				return false
+				return nil, false
 			}
 		}
-		return recordDigest(cleanMod, sum)
+		if !recordDigest(cleanMod, sum) {
+			return nil, false
+		}
+		return raw, true
 	}
 
-	visited := map[*packages.Package]bool{}
 	externalParsedFiles := make(map[string]bool)
-	loadedLocalDirs := make(map[string]bool)
 	verifiedManifests := make(map[string]bool)
-	okAll := true
-	var visit func(*packages.Package)
-	visit = func(pkg *packages.Package) {
-		if !okAll || pkg == nil || visited[pkg] {
-			return
+	loadedNonMainMods := make(map[string]*packages.Module)
+	loadedNonMainPkgs := make(map[string]*packages.Package)
+
+	verifyResult := func(res *load.Result, checkParsedHashes bool, patterns []string, checkPatternDirs bool) bool {
+		if res == nil {
+			return true
 		}
-		visited[pkg] = true
-		if isExternalPkg(pkg) || pkg.PkgPath == "unsafe" {
-			// External GOROOT/GOMODCACHE packages (e.g. stdlib `net` / `runtime/cgo` under
-			// `CGO_ENABLED=1`) can produce preprocessed CompiledGoFiles in `GOCACHE`; record
-			// them so they are not mistaken for unwalked local source files below.
-			for _, f := range pkg.CompiledGoFiles {
-				if f != "" {
-					externalParsedFiles[filepath.Clean(f)] = true
-				}
+		resParsed := res.ParsedFileHashes
+		visited := map[*packages.Package]bool{}
+		resLoadedDirs := make(map[string]bool)
+		okAll := true
+		var visit func(*packages.Package)
+		visit = func(pkg *packages.Package) {
+			if !okAll || pkg == nil || visited[pkg] {
+				return
 			}
-			for _, f := range pkg.GoFiles {
-				if f != "" {
-					externalParsedFiles[filepath.Clean(f)] = true
+			visited[pkg] = true
+			if pkg.Module != nil && !pkg.Module.Main && pkg.Module.Path != "" {
+				if prev, exists := loadedNonMainMods[pkg.Module.Path]; exists {
+					if !sameResolvedModule(prev, pkg.Module) {
+						okAll = false
+						return
+					}
+				} else {
+					loadedNonMainMods[pkg.Module.Path] = pkg.Module
 				}
-			}
-		} else {
-			if pkg.Dir != "" {
-				cDir := filepath.Clean(pkg.Dir)
-				loadedLocalDirs[cDir] = true
-				if eDir, err := filepath.EvalSymlinks(cDir); err == nil && eDir != "" {
-					loadedLocalDirs[filepath.Clean(eDir)] = true
-				}
-			}
-			seenPkgFile := make(map[string]bool)
-			checkParsed := func(f string) {
-				if !okAll || f == "" {
-					return
-				}
-				clean := filepath.Clean(f)
-				if strings.HasSuffix(filepath.Base(clean), "_test.go") {
-					okAll = false
-					return
-				}
-				if seenPkgFile[clean] {
-					return
-				}
-				seenPkgFile[clean] = true
-				if isUnder(clean, cleanGoroot, evalGoroot) {
-					return
-				}
-				if isRemoteCachedModule(pkg) && isUnder(clean, cleanGomodcache, evalGomodcache) {
-					return
-				}
-				sum, found := parsedHashes[clean]
-				if !found {
-					if eval, err := filepath.EvalSymlinks(clean); err == nil && eval != "" {
-						sum, found = parsedHashes[filepath.Clean(eval)]
+				if pkg.PkgPath != "" && pkg.Dir != "" && !isUnder(filepath.Clean(pkg.Dir), cleanGoroot, evalGoroot) {
+					if prevPkg, exists := loadedNonMainPkgs[pkg.PkgPath]; exists {
+						if !sameCleanOrEvalPath(prevPkg.Dir, pkg.Dir) || !sameResolvedModule(prevPkg.Module, pkg.Module) {
+							okAll = false
+							return
+						}
+					} else {
+						loadedNonMainPkgs[pkg.PkgPath] = pkg
 					}
 				}
-				if !found {
-					okAll = false
-					return
-				}
-				if !recordDigest(clean, sum) {
-					okAll = false
-				}
 			}
-			for _, f := range pkg.CompiledGoFiles {
-				checkParsed(f)
-			}
-			for _, f := range pkg.GoFiles {
-				checkParsed(f)
-			}
-			if okAll && !verifyLocalPackageDir(pkg) {
-				okAll = false
-			}
-			if okAll && pkg.Module != nil {
-				if pkg.Module.Main {
-					gm := pkg.Module.GoMod
-					if gm == "" && pkg.Module.Dir != "" {
-						gm = filepath.Join(pkg.Module.Dir, "go.mod")
+			if isExternalPkg(pkg) || pkg.PkgPath == "unsafe" {
+				for _, f := range pkg.CompiledGoFiles {
+					if f != "" {
+						externalParsedFiles[filepath.Clean(f)] = true
 					}
-					if gm != "" {
+				}
+				for _, f := range pkg.GoFiles {
+					if f != "" {
+						externalParsedFiles[filepath.Clean(f)] = true
+					}
+				}
+			} else {
+				if pkg.Dir != "" {
+					cDir := filepath.Clean(pkg.Dir)
+					resLoadedDirs[cDir] = true
+					if eDir, err := filepath.EvalSymlinks(cDir); err == nil && eDir != "" {
+						resLoadedDirs[filepath.Clean(eDir)] = true
+					}
+				}
+				if checkParsedHashes {
+					seenPkgFile := make(map[string]bool)
+					checkParsed := func(f string) {
+						if !okAll || f == "" {
+							return
+						}
+						clean := filepath.Clean(f)
+						if strings.HasSuffix(filepath.Base(clean), "_test.go") {
+							okAll = false
+							return
+						}
+						if seenPkgFile[clean] {
+							return
+						}
+						seenPkgFile[clean] = true
+						if isUnder(clean, cleanGoroot, evalGoroot) {
+							return
+						}
+						if isRemoteCachedModule(pkg) && isUnder(clean, cleanGomodcache, evalGomodcache) {
+							return
+						}
+						sum, found := resParsed[clean]
+						if !found {
+							if eval, err := filepath.EvalSymlinks(clean); err == nil && eval != "" {
+								sum, found = resParsed[filepath.Clean(eval)]
+							}
+						}
+						if !found {
+							okAll = false
+							return
+						}
+						if !recordDigest(clean, sum) {
+							okAll = false
+						}
+					}
+					for _, f := range pkg.CompiledGoFiles {
+						checkParsed(f)
+					}
+					for _, f := range pkg.GoFiles {
+						checkParsed(f)
+					}
+				}
+				if okAll && !verifyLocalPackageDir(pkg) {
+					okAll = false
+				}
+				if okAll && pkg.Module != nil {
+					if pkg.Module.Main {
+						gm := pkg.Module.GoMod
+						if gm == "" && pkg.Module.Dir != "" {
+							gm = filepath.Join(pkg.Module.Dir, "go.mod")
+						}
+						if gm != "" {
+							cleanGM := filepath.Clean(gm)
+							if !verifiedManifests[cleanGM] {
+								verifiedManifests[cleanGM] = true
+								if _, ok := verifyManifest(cleanGM, pkg.Module.Path, pkg.Module.GoVersion, true); !ok {
+									okAll = false
+								}
+							}
+						}
+					} else if pkg.Module.Replace != nil && pkg.Module.Replace.Version == "" && pkg.Module.Replace.Dir != "" {
+						gm := pkg.Module.Replace.GoMod
+						if gm == "" {
+							gm = filepath.Join(pkg.Module.Replace.Dir, "go.mod")
+						}
 						cleanGM := filepath.Clean(gm)
 						if !verifiedManifests[cleanGM] {
 							verifiedManifests[cleanGM] = true
-							if !verifyManifest(cleanGM, pkg.Module.Path, pkg.Module.GoVersion, true) {
+							if _, ok := verifyManifest(cleanGM, "", pkg.Module.Replace.GoVersion, false); !ok {
 								okAll = false
 							}
 						}
 					}
-				} else if pkg.Module.Replace != nil && pkg.Module.Replace.Version == "" && pkg.Module.Replace.Dir != "" {
-					gm := pkg.Module.Replace.GoMod
-					if gm == "" {
-						gm = filepath.Join(pkg.Module.Replace.Dir, "go.mod")
-					}
-					cleanGM := filepath.Clean(gm)
-					if !verifiedManifests[cleanGM] {
-						verifiedManifests[cleanGM] = true
-						if !verifyManifest(cleanGM, "", pkg.Module.Replace.GoVersion, false) {
-							okAll = false
-						}
-					}
 				}
 			}
-		}
-		for _, imp := range pkg.Imports {
-			visit(imp)
-		}
-	}
-	for _, res := range results {
-		if res == nil {
-			continue
+			for _, imp := range pkg.Imports {
+				visit(imp)
+			}
 		}
 		for _, pkg := range res.Packages {
 			visit(pkg)
 		}
+		if !okAll {
+			return false
+		}
+		if checkPatternDirs {
+			effPats := patterns
+			if len(effPats) == 0 {
+				effPats = []string{"./..."}
+			}
+			for _, dir := range collectPatternDirs(targetDir, effPats, preGraph) {
+				if resLoadedDirs[dir] {
+					continue
+				}
+				if eDir, err := filepath.EvalSymlinks(dir); err == nil && resLoadedDirs[filepath.Clean(eDir)] {
+					continue
+				}
+				dirBytes, ok := readPkgBuildFilesInDir(dir)
+				if !ok {
+					return false
+				}
+				if len(dirBytes) == 0 {
+					continue
+				}
+				_, err := importDirInMem(dir, dirBytes)
+				var noGoErr *build.NoGoError
+				if !errors.As(err, &noGoErr) {
+					return false
+				}
+				for name, data := range dirBytes {
+					if !recordDigest(filepath.Join(dir, name), sha256.Sum256(data)) {
+						return false
+					}
+				}
+			}
+		}
+		return true
 	}
-	if !okAll {
+
+	if !verifyResult(routeRes, true, scopes.routePatterns, true) {
 		return nil, false
+	}
+	if schemaRes != routeRes {
+		if !verifyResult(schemaRes, true, scopes.schemaPatterns, true) {
+			return nil, false
+		}
+	}
+	for _, res := range allResults {
+		if res == nil || res == routeRes || res == schemaRes {
+			continue
+		}
+		if !verifyResult(res, false, nil, false) {
+			return nil, false
+		}
 	}
 
 	// Always verify the root `go.mod` manifest (even when explicit patterns only loaded a replaced
 	// module) so concurrent `go.mod` module-rename or manifest ABA edits cannot persist stale graphs.
+	var rootGoModBytes []byte
 	if preGraph.rootGoModPath != "" {
 		cleanRootGM := filepath.Clean(preGraph.rootGoModPath)
-		if !verifiedManifests[cleanRootGM] {
-			verifiedManifests[cleanRootGM] = true
-			if !verifyManifest(cleanRootGM, "", "", false) {
-				return nil, false
-			}
+		raw, ok := verifyManifest(cleanRootGM, "", "", false)
+		if !ok {
+			return nil, false
 		}
+		verifiedManifests[cleanRootGM] = true
+		rootGoModBytes = raw
 	}
 
 	// Verify `vendor/modules.txt` when automatic or explicit vendor mode is active.
@@ -2030,41 +2257,66 @@ func collectVerifiedLocalFiles(
 		}
 	}
 
-	// Verify every pattern-covered local directory that was NOT loaded as a Go package genuinely
-	// has no active Go files (either zero `.go` files or `*build.NoGoError` on its current bytes),
-	// preventing temporary deletion of an independent package's sole file from caching cleanly.
-	var effectivePatterns []string
-	if len(scopes.routePatterns) == 0 {
-		effectivePatterns = append(effectivePatterns, "./...")
-	} else {
-		effectivePatterns = append(effectivePatterns, scopes.routePatterns...)
-	}
-	if len(scopes.schemaPatterns) == 0 {
-		effectivePatterns = append(effectivePatterns, "./...")
-	} else {
-		effectivePatterns = append(effectivePatterns, scopes.schemaPatterns...)
-	}
-	for _, dir := range collectPatternDirs(targetDir, effectivePatterns, preGraph) {
-		if loadedLocalDirs[dir] {
-			continue
+	// Re-verify non-main module resolution against `cmd/go` on the verified on-disk `go.mod` so a
+	// temporary `replace` or `require` edit during `packages.Load` (restored before post-load checks)
+	// cannot persist a graph loaded from a different replacement directory or module version.
+	if len(loadedNonMainMods) > 0 && preGraph.rootGoModPath != "" {
+		parsedRoot := parseGoModFullFromBytes(rootGoModBytes, filepath.Dir(preGraph.rootGoModPath))
+		for _, loadedMod := range loadedNonMainMods {
+			// Direct replace-directive check against the verified on-disk root `go.mod`.
+			var exactRep, wildRep *goReplaceDirective
+			for i := range parsedRoot.replaces {
+				r := &parsedRoot.replaces[i]
+				if r.oldMod != loadedMod.Path {
+					continue
+				}
+				if r.oldVer != "" && r.oldVer == loadedMod.Version {
+					exactRep = r
+				} else if r.oldVer == "" {
+					wildRep = r
+				}
+			}
+			activeRep := exactRep
+			if activeRep == nil {
+				activeRep = wildRep
+			}
+			if activeRep != nil {
+				if activeRep.isLocal {
+					if loadedMod.Replace == nil || loadedMod.Replace.Version != "" || !sameCleanOrEvalPath(loadedMod.Replace.Dir, activeRep.dir) {
+						return nil, false
+					}
+				} else {
+					if loadedMod.Replace == nil || loadedMod.Replace.Path != activeRep.newMod || loadedMod.Replace.Version != activeRep.newVer {
+						return nil, false
+					}
+				}
+			} else if loadedMod.Replace != nil {
+				return nil, false
+			}
 		}
-		if eDir, err := filepath.EvalSymlinks(dir); err == nil && loadedLocalDirs[filepath.Clean(eDir)] {
-			continue
+		pkgPaths := make([]string, 0, len(loadedNonMainPkgs))
+		for pp := range loadedNonMainPkgs {
+			pkgPaths = append(pkgPaths, pp)
 		}
-		dirBytes, ok := readGoFilesInDir(dir)
-		if !ok {
-			return nil, false
+		sort.Strings(pkgPaths)
+		if len(pkgPaths) > 0 {
+			resolvedPkgs, err := load.LoadResolvedPackages(targetDir, effectiveEnv, pkgPaths)
+			if err != nil {
+				return nil, false
+			}
+			for _, pp := range pkgPaths {
+				want := loadedNonMainPkgs[pp]
+				got, ok := resolvedPkgs[pp]
+				if !ok || !sameCleanOrEvalPath(want.Dir, got.Dir) || !sameResolvedModule(want.Module, got.Module) {
+					return nil, false
+				}
+			}
 		}
-		if len(dirBytes) == 0 {
-			continue
-		}
-		_, err := importDirInMem(dir, dirBytes)
-		var noGoErr *build.NoGoError
-		if !errors.As(err, &noGoErr) {
-			return nil, false
-		}
-		for name, data := range dirBytes {
-			if !recordDigest(filepath.Join(dir, name), sha256.Sum256(data)) {
+		// Bracket the post-load `go list` query against `verifiedManifests` to confirm no
+		// manifest changed during package/module re-verification.
+		for cleanGM := range verifiedManifests {
+			raw, ok := readRegularFileBytes(cleanGM)
+			if !ok || !recordDigest(cleanGM, sha256.Sum256(raw)) {
 				return nil, false
 			}
 		}
@@ -2573,6 +2825,31 @@ func verifyExternalPackagesWithGoBuild(
 			}
 			sort.Strings(wantIgnored)
 			if !sameStrings(gotIgnored, wantIgnored) {
+				return false
+			}
+			gotOther := collectGoBuildOtherFiles(bpkg)
+			wantOther := make([]string, 0, len(pkg.OtherFiles))
+			for _, f := range pkg.OtherFiles {
+				base := filepath.Base(f)
+				if isGoPackageBuildInputFile(base) && !strings.HasSuffix(base, ".go") {
+					wantOther = append(wantOther, base)
+				}
+			}
+			sort.Strings(wantOther)
+			if !sameStrings(gotOther, wantOther) {
+				return false
+			}
+			gotIgnoredOther := append([]string(nil), bpkg.IgnoredOtherFiles...)
+			sort.Strings(gotIgnoredOther)
+			wantIgnoredOther := make([]string, 0, len(pkg.IgnoredFiles))
+			for _, f := range pkg.IgnoredFiles {
+				base := filepath.Base(f)
+				if isGoPackageBuildInputFile(base) && !strings.HasSuffix(base, ".go") {
+					wantIgnoredOther = append(wantIgnoredOther, base)
+				}
+			}
+			sort.Strings(wantIgnoredOther)
+			if !sameStrings(gotIgnoredOther, wantIgnoredOther) {
 				return false
 			}
 		}

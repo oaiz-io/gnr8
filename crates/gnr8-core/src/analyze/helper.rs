@@ -1008,14 +1008,51 @@ impl LinuxFifoIndicator {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_fdinfo_flags(path: &str) -> Option<u32> {
-    let text = std::fs::read_to_string(path).ok()?;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LinuxFdInfo {
+    flags: u32,
+    mnt_id: Option<u64>,
+    ino: Option<u64>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinuxPipeIdentity {
+    link_target: std::ffi::OsString,
+    mnt_id: u64,
+    ino: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_fdinfo(text: &str) -> Option<LinuxFdInfo> {
+    let mut flags: Option<u32> = None;
+    let mut mnt_id: Option<u64> = None;
+    let mut ino: Option<u64> = None;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("flags:") {
-            return u32::from_str_radix(rest.trim(), 8).ok();
+            flags = u32::from_str_radix(rest.trim(), 8).ok();
+        } else if let Some(rest) = line.strip_prefix("mnt_id:") {
+            mnt_id = rest.trim().parse::<u64>().ok();
+        } else if let Some(rest) = line.strip_prefix("ino:") {
+            ino = rest.trim().parse::<u64>().ok();
         }
     }
-    None
+    Some(LinuxFdInfo {
+        flags: flags?,
+        mnt_id,
+        ino,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fdinfo(path: &str) -> Option<LinuxFdInfo> {
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_linux_fdinfo(&text)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_fdinfo_flags(path: &str) -> Option<u32> {
+    linux_fdinfo(path).map(|info| info.flags)
 }
 
 #[cfg(target_os = "linux")]
@@ -1066,8 +1103,8 @@ fn collect_linux_self_inherited_fifos() -> std::collections::BTreeSet<(u32, u64,
 }
 
 #[cfg(target_os = "linux")]
-fn linux_proc_holds_pipe_write_end(pid: u32, pipe_ids: &[std::ffi::OsString]) -> bool {
-    if pipe_ids.is_empty() {
+fn linux_proc_holds_pipe_write_end(pid: u32, pipes: &[LinuxPipeIdentity]) -> bool {
+    if pipes.is_empty() {
         return false;
     }
     let accmode = rustix::fs::OFlags::ACCMODE.bits();
@@ -1079,22 +1116,26 @@ fn linux_proc_holds_pipe_write_end(pid: u32, pipe_ids: &[std::ffi::OsString]) ->
         let Ok(target) = std::fs::read_link(entry.path()) else {
             continue;
         };
-        if !pipe_ids
+        if !pipes
             .iter()
-            .any(|id| target.as_os_str() == id.as_os_str())
+            .any(|pipe| target.as_os_str() == pipe.link_target.as_os_str())
         {
             continue;
         }
         let Some(fd_name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
-        // Only the child process and its descendants hold the WRITE end (`O_WRONLY`/`O_RDWR`) of
-        // our stdout/stderr pipes; a sibling thread's transient `fork()`->`exec()` window can only
-        // inherit our parent's READ end (`O_RDONLY`) and must never be matched or signaled.
-        if linux_fdinfo_flags(&format!("/proc/{pid}/fdinfo/{fd_name}"))
-            .is_some_and(|flags| (flags & accmode) != rdonly)
-        {
-            return true;
+        // Read `/proc/<pid>/fdinfo/<fd>` once: Linux's `seq_show` pins a single `struct file *`
+        // while formatting `flags:`, `mnt_id:`, and `ino:`, eliminating any TOCTOU window where a
+        // sibling closes our `O_RDONLY` read end and reuses that fd number for an unrelated write.
+        if let Some(info) = linux_fdinfo(&format!("/proc/{pid}/fdinfo/{fd_name}")) {
+            if (info.flags & accmode) != rdonly
+                && pipes
+                    .iter()
+                    .any(|pipe| info.mnt_id == Some(pipe.mnt_id) && info.ino == Some(pipe.ino))
+            {
+                return true;
+            }
         }
     }
     false
@@ -1102,14 +1143,14 @@ fn linux_proc_holds_pipe_write_end(pid: u32, pipe_ids: &[std::ffi::OsString]) ->
 
 #[cfg(target_os = "linux")]
 fn collect_linux_pipe_holder_pids(
-    pipe_ids: &[std::ffi::OsString],
+    pipes: &[LinuxPipeIdentity],
     self_pid: u32,
     owner_uid: u32,
     skip_pids: &std::collections::BTreeSet<u32>,
 ) -> Vec<u32> {
     use std::os::unix::fs::MetadataExt as _;
 
-    if pipe_ids.is_empty() {
+    if pipes.is_empty() {
         return Vec::new();
     }
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -1133,7 +1174,7 @@ fn collect_linux_pipe_holder_pids(
         if meta.uid() != owner_uid {
             continue;
         }
-        if linux_proc_holds_pipe_write_end(pid, pipe_ids) {
+        if linux_proc_holds_pipe_write_end(pid, pipes) {
             holders.push(pid);
         }
     }
@@ -1358,14 +1399,14 @@ fn find_linux_fifo_indicators(
 fn linux_pid_is_owned(
     pid: u32,
     root_pid: Option<u32>,
-    pipe_ids: &[std::ffi::OsString],
+    pipes: &[LinuxPipeIdentity],
     owned_set: &std::collections::BTreeSet<u32>,
     self_pid: u32,
 ) -> bool {
     if pid == self_pid {
         return false;
     }
-    if root_pid == Some(pid) || linux_proc_holds_pipe_write_end(pid, pipe_ids) {
+    if root_pid == Some(pid) || linux_proc_holds_pipe_write_end(pid, pipes) {
         return true;
     }
     linux_proc_state_and_ppid(pid).is_some_and(|(_, ppid)| owned_set.contains(&ppid))
@@ -1375,7 +1416,7 @@ fn linux_pid_is_owned(
 fn terminate_linux_process_trees(
     child: &mut std::process::Child,
     child_reaped: bool,
-    pipe_ids: &[std::ffi::OsString],
+    pipes: &[LinuxPipeIdentity],
     self_pid: u32,
     owner_uid: u32,
 ) {
@@ -1387,7 +1428,7 @@ fn terminate_linux_process_trees(
             roots.push(rp);
         }
         roots.extend(collect_linux_pipe_holder_pids(
-            pipe_ids,
+            pipes,
             self_pid,
             owner_uid,
             &empty_skip,
@@ -1407,7 +1448,7 @@ fn terminate_linux_process_trees(
         for &pid in &owned {
             if visited_stop.insert(pid) {
                 added = true;
-                if linux_pid_is_owned(pid, root_pid, pipe_ids, &owned_set, self_pid) {
+                if linux_pid_is_owned(pid, root_pid, pipes, &owned_set, self_pid) {
                     signal_unix_pid(pid, rustix::process::Signal::STOP);
                     actually_stopped.insert(pid);
                 }
@@ -1424,7 +1465,7 @@ fn terminate_linux_process_trees(
         if root_pid == Some(pid) {
             continue;
         }
-        if linux_pid_is_owned(pid, root_pid, pipe_ids, &owned_set, self_pid) {
+        if linux_pid_is_owned(pid, root_pid, pipes, &owned_set, self_pid) {
             signal_unix_pid(pid, rustix::process::Signal::KILL);
             killed.insert(pid);
         }
@@ -1445,7 +1486,7 @@ fn terminate_linux_process_trees(
 fn finish_linux_drains_after_kill(
     stdout_drain: &mut PipeDrain,
     stderr_drain: &mut PipeDrain,
-    pipe_ids: &[std::ffi::OsString],
+    pipes: &[LinuxPipeIdentity],
     self_pid: u32,
     owner_uid: u32,
 ) {
@@ -1456,7 +1497,7 @@ fn finish_linux_drains_after_kill(
         if out_done && err_done {
             return;
         }
-        let stragglers = collect_linux_pipe_holder_pids(pipe_ids, self_pid, owner_uid, &empty_skip);
+        let stragglers = collect_linux_pipe_holder_pids(pipes, self_pid, owner_uid, &empty_skip);
         if stragglers.is_empty() {
             continue;
         }
@@ -1464,14 +1505,14 @@ fn finish_linux_drains_after_kill(
         let all_set: std::collections::BTreeSet<u32> = all.iter().copied().collect();
         let mut actually_stopped = std::collections::BTreeSet::new();
         for &pid in &all {
-            if linux_pid_is_owned(pid, None, pipe_ids, &all_set, self_pid) {
+            if linux_pid_is_owned(pid, None, pipes, &all_set, self_pid) {
                 signal_unix_pid(pid, rustix::process::Signal::STOP);
                 actually_stopped.insert(pid);
             }
         }
         let mut killed = std::collections::BTreeSet::new();
         for &pid in all.iter().rev() {
-            if linux_pid_is_owned(pid, None, pipe_ids, &all_set, self_pid) {
+            if linux_pid_is_owned(pid, None, pipes, &all_set, self_pid) {
                 signal_unix_pid(pid, rustix::process::Signal::KILL);
                 killed.insert(pid);
             }
@@ -1511,8 +1552,17 @@ fn run_command_with_linux_fifo_guard_inner(
     .into_iter()
     .flatten()
     {
-        if let Ok(target) = std::fs::read_link(format!("/proc/self/fd/{raw_fd}")) {
-            pipe_ids.push(target.into_os_string());
+        if let (Ok(target), Some(info)) = (
+            std::fs::read_link(format!("/proc/self/fd/{raw_fd}")),
+            linux_fdinfo(&format!("/proc/self/fdinfo/{raw_fd}")),
+        ) {
+            if let (Some(mnt_id), Some(ino)) = (info.mnt_id, info.ino) {
+                pipe_ids.push(LinuxPipeIdentity {
+                    link_target: target.into_os_string(),
+                    mnt_id,
+                    ino,
+                });
+            }
         }
     }
 
@@ -8872,14 +8922,25 @@ mod tests {
                 .expect("mkfifo");
             assert!(st.success());
 
-            // 1. Write-end pipe ownership: a sibling process holding ONLY the READ end (`O_RDONLY`)
-            //    of a pipe must NEVER match `linux_proc_holds_pipe_write_end`, while a process
-            //    holding the WRITE end (`O_WRONLY`) MUST match.
+            // 1. Write-end pipe ownership (kernel-atomic `fdinfo` check):
+            //    - A sibling holding ONLY the READ end (`O_RDONLY`) must NEVER match.
+            //    - A sibling that rapidly closes the read end and reuses that exact fd number for
+            //      unrelated `O_WRONLY` opens must NEVER match (zero TOCTOU between link & flags).
+            //    - A child holding the WRITE end (`O_WRONLY`) of the exact `(mnt_id, ino)` pipe
+            //      MUST match.
             let (read_end, write_end) =
                 rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("pipe2");
-            let pipe_link = std::fs::read_link(format!("/proc/self/fd/{}", read_end.as_raw_fd()))
+            let read_raw = read_end.as_raw_fd();
+            let pipe_link = std::fs::read_link(format!("/proc/self/fd/{read_raw}"))
                 .expect("read pipe link")
                 .into_os_string();
+            let pipe_info = super::super::linux_fdinfo(&format!("/proc/self/fdinfo/{read_raw}"))
+                .expect("read pipe fdinfo");
+            let pipe_ident = super::super::LinuxPipeIdentity {
+                link_target: pipe_link,
+                mnt_id: pipe_info.mnt_id.expect("pipe mnt_id"),
+                ino: pipe_info.ino.expect("pipe ino"),
+            };
             let mut reader_sibling = std::process::Command::new("/bin/sleep")
                 .arg("30")
                 .stdin(std::process::Stdio::from(read_end))
@@ -8897,14 +8958,14 @@ mod tests {
             assert!(
                 !super::super::linux_proc_holds_pipe_write_end(
                     reader_sibling.id(),
-                    std::slice::from_ref(&pipe_link),
+                    std::slice::from_ref(&pipe_ident),
                 ),
                 "sibling holding ONLY the O_RDONLY pipe end must never be treated as a write-end holder"
             );
             assert!(
                 super::super::linux_proc_holds_pipe_write_end(
                     writer_child.id(),
-                    std::slice::from_ref(&pipe_link),
+                    std::slice::from_ref(&pipe_ident),
                 ),
                 "child holding the O_WRONLY pipe end must be recognized as a write-end holder"
             );
@@ -8912,6 +8973,51 @@ mod tests {
             let _ = reader_sibling.wait();
             let _ = writer_child.kill();
             let _ = writer_child.wait();
+
+            // Stress-test fd-number reuse: a sibling receives ONLY the monitored pipe's read end
+            // on stdin, repeatedly duplicates it onto fd 4 and swaps fd 4 with an `O_WRONLY` open
+            // of `/dev/null` in a tight loop while we probe `linux_proc_holds_pipe_write_end`.
+            let (reuse_r, reuse_w) =
+                rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).expect("reuse pipe2");
+            let reuse_raw = reuse_r.as_raw_fd();
+            let reuse_ident = super::super::LinuxPipeIdentity {
+                link_target: std::fs::read_link(format!("/proc/self/fd/{reuse_raw}"))
+                    .expect("reuse link")
+                    .into_os_string(),
+                mnt_id: super::super::linux_fdinfo(&format!("/proc/self/fdinfo/{reuse_raw}"))
+                    .and_then(|i| i.mnt_id)
+                    .expect("reuse mnt_id"),
+                ino: super::super::linux_fdinfo(&format!("/proc/self/fdinfo/{reuse_raw}"))
+                    .and_then(|i| i.ino)
+                    .expect("reuse ino"),
+            };
+            let mut reuse_sibling = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "i=0; while [ $i -lt 400 ]; do exec 4<&0; exec 4>/dev/null; i=$((i+1)); done",
+                ])
+                .stdin(std::process::Stdio::from(reuse_r))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn fd-reuse sibling");
+            let reuse_pid = reuse_sibling.id();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < deadline {
+                assert!(
+                    !super::super::linux_proc_holds_pipe_write_end(
+                        reuse_pid,
+                        std::slice::from_ref(&reuse_ident),
+                    ),
+                    "sibling reusing monitored read-end fd numbers for unrelated O_WRONLY writes must never match"
+                );
+                if reuse_sibling.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+            }
+            drop(reuse_w);
+            let _ = reuse_sibling.kill();
+            let _ = reuse_sibling.wait();
 
             // 2. Reparented FIFO reader when `wchan` is unreadable (`allow_wchan = false`, where
             //    `/proc/<orphan>/task/<tid>/syscall` returns `EPERM` under `ptrace_scope=1`): must
