@@ -17,6 +17,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -598,9 +599,14 @@ func ListSelectedModules(targetDir string, env []string, paths []string) (map[st
 	args := append([]string{"list", "-m", "-mod=readonly", "-e", "-json=Path,Version,Replace", "--"}, paths...)
 	cmd := exec.Command("go", args...)
 	cmd.Dir = targetDir
-	if len(env) > 0 {
-		cmd.Env = env
+	// Selection reads `go.mod` files already in the module cache; `GOPROXY=off` keeps a module
+	// whose metadata is missing from triggering a network or VCS lookup that the load itself never
+	// made (its version is still reported).
+	base := env
+	if len(base) == 0 {
+		base = os.Environ()
 	}
+	cmd.Env = append(append([]string(nil), base...), "GOPROXY=off")
 	raw, err := cmd.Output()
 	if err != nil {
 		return nil, err

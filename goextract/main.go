@@ -18,8 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"go/build"
-	"go/parser"
-	"go/token"
 	"io"
 	"io/fs"
 	"os"
@@ -2699,7 +2697,7 @@ func collectVerifiedLocalFiles(
 		}
 		// Embedding declines caching. `cmd/go` may report a package's embed patterns from a
 		// stale cached scan, so the bytes on disk decide.
-		if len(bpkg.EmbedPatterns) > 0 || !packageInputsAcceptable(dirBytes, bpkg) {
+		if len(bpkg.EmbedPatterns) > 0 || !packageInputsAcceptable(baseCtx, cleanDir, dirBytes, bpkg) {
 			return false
 		}
 		gotActive := make([]string, 0, len(bpkg.GoFiles)+len(bpkg.CgoFiles))
@@ -4083,13 +4081,19 @@ func validRelSegments(rel string) ([]string, bool) {
 }
 
 // packageInputsAcceptable reports whether every build input of a package directory, whether
-// build constraints select it or not and test files included, passes the checks `cmd/go` applies
-// to all of a package's files: a safe file name (`load.SafeArg`: the first byte is an ASCII letter
-// or digit, `.`, `_`, `/`, or non-ASCII), a `.go` header that parses (package clause and imports),
-// and no `import "C"` in a test file. Go's module index, or a scan it cached, can describe the
-// package without such a file while a fresh load rejects it, so the bytes on disk decide. Names
-// starting with `.` or `_` are never read by `cmd/go`.
-func packageInputsAcceptable(files map[string][]byte, bpkg *build.Package) bool {
+// build constraints select it or not and test files included, passes the checks `cmd/go`'s module
+// index applies to each file before it evaluates any build constraint: a safe file name
+// (`load.SafeArg`: the first byte is an ASCII letter or digit, `.`, `_`, `/`, or non-ASCII), a
+// header that reads and parses (package clause, imports, valid import paths), and well-formed
+// build constraints (one `//go:build` line at most). No test file may import "C" either. Go's
+// index, or a scan it cached, can describe the package without such a file while a fresh load
+// rejects it, so the bytes on disk decide.
+//
+// Each `.go` file is imported on its own with `UseAllFiles`, which runs exactly those per-file
+// checks while no file can conflict with another, so a valid generator under `//go:build ignore`
+// with its own `package main` stays acceptable. Names starting with `.` or `_` are never read by
+// `cmd/go`.
+func packageInputsAcceptable(base build.Context, dir string, files map[string][]byte, bpkg *build.Package) bool {
 	for name, data := range files {
 		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
 			continue
@@ -4098,10 +4102,8 @@ func packageInputsAcceptable(files map[string][]byte, bpkg *build.Package) bool 
 		if !('0' <= c && c <= '9' || 'A' <= c && c <= 'Z' || 'a' <= c && c <= 'z' || c >= utf8.RuneSelf) {
 			return false
 		}
-		if strings.HasSuffix(name, ".go") {
-			if _, err := parser.ParseFile(token.NewFileSet(), name, data, parser.ImportsOnly); err != nil {
-				return false
-			}
+		if strings.HasSuffix(name, ".go") && !goFileAcceptableAlone(base, dir, name, data) {
+			return false
 		}
 	}
 	for _, imp := range append(append([]string(nil), bpkg.TestImports...), bpkg.XTestImports...) {
@@ -4110,6 +4112,30 @@ func packageInputsAcceptable(files map[string][]byte, bpkg *build.Package) bool 
 		}
 	}
 	return true
+}
+
+// goFileAcceptableAlone imports one `.go` file as the only file of `dir`, with build constraints
+// ignored, and reports whether `go/build` accepts its header and constraints.
+func goFileAcceptableAlone(base build.Context, dir, name string, data []byte) bool {
+	ctx := base
+	ctx.UseAllFiles = true
+	ctx.IsDir = func(p string) bool { return filepath.Clean(p) == dir }
+	ctx.HasSubdir = func(root, d string) (string, bool) { return "", false }
+	ctx.ReadDir = func(p string) ([]fs.FileInfo, error) {
+		if filepath.Clean(p) != dir {
+			return nil, os.ErrNotExist
+		}
+		return []fs.FileInfo{memGoFileInfo{name: name, size: int64(len(data))}}, nil
+	}
+	ctx.OpenFile = func(p string) (io.ReadCloser, error) {
+		if filepath.Clean(filepath.Dir(p)) != dir || filepath.Base(p) != name {
+			return nil, os.ErrNotExist
+		}
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+	_, err := ctx.ImportDir(dir, 0)
+	var noGo *build.NoGoError
+	return err == nil || errors.As(err, &noGo)
 }
 
 // moduleCachePackageWithinItsModule reports whether no `go.mod` sits between a module-cache
@@ -4227,7 +4253,7 @@ func verifyExternalPackagesWithGoBuild(
 			}
 			// Embedding declines caching. A module-cache package's embed patterns can come from a
 			// stale module index, so the bytes on disk decide.
-			if len(bpkg.EmbedPatterns) > 0 || !packageInputsAcceptable(files, bpkg) {
+			if len(bpkg.EmbedPatterns) > 0 || !packageInputsAcceptable(baseCtx, cleanDir, files, bpkg) {
 				return false
 			}
 			if !moduleCachePackageWithinItsModule(pkg) {

@@ -3115,25 +3115,32 @@ func TestR43CanonicalVersionsRootsOnlyEmbedAndModuleBoundary(t *testing.T) {
 }
 
 func TestR44PackageInputsReadOnlySelectionAndPrunedRoots(t *testing.T) {
-	// 1. Every input is checked as `cmd/go` checks all of a package's files.
+	// 1. Every input is checked as `cmd/go`'s module index checks each file, before any
+	//    build constraint applies.
+	ctx := build.Default
+	ctx.GOOS, ctx.GOARCH = "linux", "amd64"
+	dir := filepath.Clean("/r44")
 	valid := map[string][]byte{
 		"a.go":      []byte("package x\n"),
 		"a_test.go": []byte("package x\n"),
+		"gen.go":    []byte("//go:build ignore\n\npackage main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println() }\n"),
 		"_skip.go":  []byte("not go at all"),
 		"go.mod":    []byte("module example.org/x\n"),
 	}
-	if !packageInputsAcceptable(valid, &build.Package{}) {
-		t.Fatal("valid inputs must be acceptable")
+	if !packageInputsAcceptable(ctx, dir, valid, &build.Package{}) {
+		t.Fatal("valid inputs, including an ignored generator, must be acceptable")
 	}
 	for name, files := range map[string]map[string][]byte{
-		"excluded file with a broken header": {"a.go": []byte("package x\n"), "no_windows.go": []byte("//go:build windows\n\ninvalid child\n")},
-		"unsafe test file name":              {"a.go": []byte("package x\n"), "-bad_test.go": []byte("package x\n")},
+		"excluded file with a broken header":      {"a.go": []byte("package x\n"), "no_windows.go": []byte("//go:build windows\n\ninvalid child\n")},
+		"excluded file with an invalid import":    {"a.go": []byte("package x\n"), "no_windows.go": []byte("//go:build windows\n\npackage x\n\nimport \"a b\"\n")},
+		"excluded file with two //go:build lines": {"a.go": []byte("package x\n"), "no_windows.go": []byte("//go:build windows\n//go:build windows\n\npackage x\n")},
+		"unsafe test file name":                   {"a.go": []byte("package x\n"), "-bad_test.go": []byte("package x\n")},
 	} {
-		if packageInputsAcceptable(files, &build.Package{}) {
+		if packageInputsAcceptable(ctx, dir, files, &build.Package{}) {
 			t.Errorf("%s must be rejected", name)
 		}
 	}
-	if packageInputsAcceptable(valid, &build.Package{TestImports: []string{"C"}}) {
+	if packageInputsAcceptable(ctx, dir, valid, &build.Package{TestImports: []string{"C"}}) {
 		t.Error("cgo in a test file must be rejected")
 	}
 
