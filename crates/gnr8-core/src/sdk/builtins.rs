@@ -26212,4 +26212,191 @@ func (s Server) create(c *gin.Context) {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// R41 finding 1: Go reads module-cache directories through its GOCACHE module index, which
+    /// assumes the module cache never changes. A competing `.go` file written into a remote parent
+    /// module after the index was primed is invisible to that load, while a fresh GOCACHE reports
+    /// `ambiguous import`; such a graph must never be published.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn r42_stale_module_index_hiding_a_competing_remote_package_declines_publication() {
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        let (root, app, modcache, parent_dir, _dl_parent, store_dir) =
+            make_overlapping_remote_parent_fixture();
+        let store = crate::store::Store::at(store_dir);
+        let cx = Cx::new(app.clone());
+        let src = GoGin::new().inputs(["."]);
+        let _ = crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&store))
+            .expect("prebuild helper");
+        let base_vars = |gocache: &str| {
+            vec![
+                ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+                ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+                ("GOWORK".to_string(), std::ffi::OsString::from("off")),
+                ("GOMODCACHE".to_string(), modcache.clone().into_os_string()),
+                ("GOCACHE".to_string(), root.join(gocache).into_os_string()),
+                ("GOPROXY".to_string(), std::ffi::OsString::from("off")),
+                ("GOSUMDB".to_string(), std::ffi::OsString::from("off")),
+            ]
+        };
+        let is_err = |res: Result<ApiGraph, crate::CoreError>| match res {
+            Err(_) => true,
+            Ok(g) => g.diagnostics.iter().any(|d| d.code == "source.load.failed"),
+        };
+
+        // Control: the clean fixture caches.
+        {
+            let _env = crate::analyze::helper::test_override_go_env(base_vars("gc-control"));
+            let warm = src.load(&cx, Some(&store)).expect("control load");
+            assert!(warm.diagnostics.is_empty(), "{:?}", warm.diagnostics);
+            assert_eq!(go_gin_cache_entries(&cx).len(), 1, "control must cache");
+        }
+        let _ = std::fs::remove_dir_all(app.join(".gnr8"));
+
+        // Prime Go's module index, then write the competing package behind its back.
+        let mut prime = std::process::Command::new("go");
+        prime.args(["list", "-deps", "."]).current_dir(&app);
+        for (name, value) in base_vars("gc-primed") {
+            prime.env(name, value);
+        }
+        assert!(prime.status().expect("prime index").success());
+        let competing = parent_dir.join("child");
+        std::fs::create_dir_all(&competing).expect("mkdir competing");
+        std::fs::write(competing.join("c.go"), "package child\n").expect("competing c.go");
+
+        // The primed index still loads cleanly, but nothing may be published.
+        let fresh_store_dir = root.join("store-primed");
+        std::fs::create_dir_all(&fresh_store_dir).expect("mkdir store");
+        let primed_store = crate::store::Store::at(fresh_store_dir);
+        let _ =
+            crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&primed_store))
+                .expect("prebuild helper in fresh store");
+        {
+            let _env = crate::analyze::helper::test_override_go_env(base_vars("gc-primed"));
+            let stale = src.load(&cx, Some(&primed_store)).expect("primed load");
+            assert!(
+                stale.diagnostics.is_empty(),
+                "the primed index hides the conflict: {:?}",
+                stale.diagnostics
+            );
+            assert!(
+                go_gin_cache_entries(&cx).is_empty(),
+                "a hidden competing remote package must never populate the local cache"
+            );
+        }
+        // Store: a fresh GOCACHE now fails, so any hit would be a stale graph.
+        {
+            let _env = crate::analyze::helper::test_override_go_env(base_vars("gc-fresh"));
+            assert!(
+                is_err(src.load(&cx, Some(&primed_store))),
+                "a hidden competing remote package must never populate Store"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// R41 finding 2: a `GOARCH` set only in the `GOENV` file reaches `go env` but not the tool
+    /// tags `cmd/go` derives from the process environment. `goextract` must select files exactly as
+    /// native Go does, so its build context matches the keyed one and the graph caches.
+    #[test]
+    fn r42_goarch_only_in_the_goenv_file_extracts_like_native_go_and_caches() {
+        let root = r37_root("goenv-goarch");
+        let app = root.join("app");
+        std::fs::write(app.join("go.mod"), "module example.org/app\n\ngo 1.22\n").expect("go.mod");
+        std::fs::write(app.join("a.go"), "package app\n\ntype A struct{ N int }\n").expect("a.go");
+        let goenv = root.join("goenv");
+        std::fs::write(&goenv, "GOARCH=arm64\n").expect("goenv");
+        let helper_store = crate::store::Store::at(root.join("helper-store"));
+        let _ =
+            crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&helper_store))
+                .expect("prewarm goextract");
+        let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();
+        // An empty process `GOARCH` reads as unset, so only the `GOENV` file sets it.
+        let _env = crate::analyze::helper::test_override_go_env(vec![
+            ("GOENV".to_string(), goenv.clone().into_os_string()),
+            ("GOARCH".to_string(), std::ffi::OsString::new()),
+            ("GOWORK".to_string(), std::ffi::OsString::from("off")),
+            ("GOFLAGS".to_string(), std::ffi::OsString::new()),
+            ("CGO_ENABLED".to_string(), std::ffi::OsString::from("0")),
+            (
+                "GOMODCACHE".to_string(),
+                root.join("gomodcache").into_os_string(),
+            ),
+            ("GOPROXY".to_string(), std::ffi::OsString::from("off")),
+            ("GOSUMDB".to_string(), std::ffi::OsString::from("off")),
+        ]);
+        let extractor =
+            crate::analyze::helper::goextract_identity(&app.to_string_lossy(), Some(&helper_store))
+                .expect("extractor");
+        assert!(!extractor.has_uncacheable_cgo_env());
+        assert!(extractor.build_context().contains(r#"GOARCH "arm64""#));
+        let cx = Cx::new(app.clone());
+        let pats = vec![".".to_string()];
+        let store = r37_store(&root, "control");
+        let (loaded, local, resolvable, ..) =
+            r37_commit_across(&app, &cx, &store, &extractor, &pats, || {}, || {});
+        assert!(
+            !r37_has_load_error(&loaded.graph),
+            "{:?}",
+            loaded.graph.diagnostics
+        );
+        assert_eq!(
+            loaded.loaded_build_context,
+            extractor.build_context(),
+            "goextract must see the same build context as native Go"
+        );
+        assert!(
+            local && resolvable,
+            "a GOENV-only GOARCH must stay cacheable"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A standard-library package's `golang.org/x/...` import resolves to GOROOT's own `vendor/`
+    /// copy, never through modules, so a local replacement of that module (here holding the very
+    /// package `net/http` imports) is no competitor and must not decline caching.
+    #[test]
+    fn r42_std_vendored_import_spelling_is_not_a_competing_candidate() {
+        let root = r37_root("std-vendored");
+        let app = root.join("app");
+        let xnet = root.join("xnet");
+        std::fs::create_dir_all(xnet.join("http/httpproxy")).expect("mkdir httpproxy");
+        std::fs::write(xnet.join("go.mod"), "module golang.org/x/net\n\ngo 1.22\n")
+            .expect("xnet mod");
+        std::fs::write(xnet.join("http/httpproxy/p.go"), "package httpproxy\n").expect("p.go");
+        std::fs::write(
+            app.join("go.mod"),
+            "module example.org/app\n\ngo 1.22\n\nrequire golang.org/x/net v0.0.0\n\nreplace golang.org/x/net => ../xnet\n",
+        )
+        .expect("go.mod");
+        std::fs::write(
+            app.join("a.go"),
+            "package app\n\nimport \"net/http\"\n\nvar _ = http.MethodGet\n\ntype A struct{}\n",
+        )
+        .expect("a.go");
+        let (_iso, _env, extractor) = r37_go_env(&root, &app, "");
+        let cx = Cx::new(app.clone());
+        let pats = vec![".".to_string()];
+        let store = r37_store(&root, "control");
+        let (loaded, local, resolvable, ..) =
+            r37_commit_across(&app, &cx, &store, &extractor, &pats, || {}, || {});
+        assert!(
+            !r37_has_load_error(&loaded.graph),
+            "{:?}",
+            loaded.graph.diagnostics
+        );
+        assert!(
+            !loaded
+                .loaded_import_candidate_dirs
+                .iter()
+                .any(|d| d.contains("httpproxy")),
+            "{:?}",
+            loaded.loaded_import_candidate_dirs
+        );
+        assert!(
+            local && resolvable,
+            "std-vendored import spellings must not decline caching"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

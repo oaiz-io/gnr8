@@ -3133,8 +3133,11 @@ func collectVerifiedLocalFiles(
 			}
 		}
 	}
-	candidateDirs, shieldGoMods, ok := collectImportCandidateDirs(loadedPackagePaths, allResults, preGraph)
+	candidateDirs, shieldGoMods, ok := collectImportCandidateDirs(allResults, preGraph)
 	if !ok {
+		return nil, nil, false
+	}
+	if !verifyRemoteImportCandidates(targetDir, gomodcache, effectiveEnv, allResults, preGraph) {
 		return nil, nil, false
 	}
 	for _, gm := range shieldGoMods {
@@ -3192,6 +3195,154 @@ func collectVerifiedLocalFiles(
 	return out, candidateDirs, true
 }
 
+// verifyRemoteImportCandidates checks, on disk, every module-cache module that competes for a
+// loaded import path: a module whose path prefixes the import but which is not the module the
+// package was loaded from.
+//
+// `cmd/go` reads module-cache directories through its module index, which it keeps in GOCACHE
+// on the assumption that the module cache never changes. A `.go` file written into a competing
+// module's directory after the index was built is invisible to that load, yet a load with a fresh
+// GOCACHE reports `ambiguous import`. The external dependency digest already records these
+// directories, so a later edit changes the key; this check refuses to publish when the conflict
+// was already on disk. Only the version `cmd/go` selected is checked (older versions of a parent
+// module routinely still contain a since-split subpackage), at the module-cache directory it
+// reads that version (or its remote replacement) from; a directory that was never extracted was
+// never consulted. Repositories without overlapping module paths pay no extra `go` call.
+func verifyRemoteImportCandidates(targetDir, gomodcache string, env []string, allResults []*load.Result, preGraph preLoadModuleGraph) bool {
+	if preGraph.vendorMode || len(preGraph.remoteModules) == 0 {
+		return true
+	}
+	modulePathOf := make(map[string]string)
+	resolved := map[string]bool{"unsafe": true}
+	visited := make(map[*packages.Package]bool)
+	var visit func(*packages.Package)
+	visit = func(pkg *packages.Package) {
+		if pkg == nil || visited[pkg] {
+			return
+		}
+		visited[pkg] = true
+		if pkg.PkgPath != "" {
+			resolved[pkg.PkgPath] = true
+			if pkg.Module != nil {
+				modulePathOf[pkg.PkgPath] = pkg.Module.Path
+			}
+		}
+		for _, imp := range pkg.Imports {
+			visit(imp)
+		}
+	}
+	for _, res := range allResults {
+		if res == nil {
+			continue
+		}
+		for _, pkg := range res.Packages {
+			visit(pkg)
+		}
+	}
+	competing := make(map[string]map[string]bool)
+	for pkgPath := range resolved {
+		if pkgPath == "" || pkgPath == "command-line-arguments" || pkgPath == "C" {
+			continue
+		}
+		for _, rm := range preGraph.remoteModules {
+			modPath := rm.declaredPath
+			if modPath == "" || modPath == modulePathOf[pkgPath] {
+				continue
+			}
+			rel := ""
+			if pkgPath != modPath {
+				rest, ok := strings.CutPrefix(pkgPath, modPath+"/")
+				if !ok {
+					continue
+				}
+				rel = rest
+			}
+			if competing[modPath] == nil {
+				competing[modPath] = make(map[string]bool)
+			}
+			competing[modPath][rel] = true
+		}
+	}
+	if len(competing) == 0 {
+		return true
+	}
+	paths := make([]string, 0, len(competing))
+	for modPath := range competing {
+		paths = append(paths, modPath)
+	}
+	sort.Strings(paths)
+	selected, err := load.ListSelectedModules(targetDir, env, paths)
+	if err != nil {
+		return false
+	}
+	for _, modPath := range paths {
+		sm, ok := selected[modPath]
+		if !ok || sm.Version == "" {
+			continue
+		}
+		effPath, effVer := sm.Path, sm.Version
+		if sm.ReplacePath != "" {
+			if sm.ReplaceVersion == "" {
+				// A local directory replacement is a local candidate root.
+				continue
+			}
+			effPath, effVer = sm.ReplacePath, sm.ReplaceVersion
+		}
+		if gomodcache == "" {
+			return false
+		}
+		segs, ok := validRelSegments(escapeGoModCacheString(effPath) + "@" + escapeGoModCacheString(effVer))
+		if !ok {
+			return false
+		}
+		modDir := filepath.Join(append([]string{gomodcache}, segs...)...)
+		for rel := range competing[modPath] {
+			cur := filepath.Clean(modDir)
+			exists := true
+			shielded := false
+			for _, seg := range strings.Split(rel, "/") {
+				if seg == "" {
+					continue
+				}
+				if seg == "." || seg == ".." {
+					return false
+				}
+				cur = filepath.Join(cur, seg)
+				fi, err := os.Lstat(cur)
+				if err != nil {
+					if os.IsNotExist(err) {
+						exists = false
+						break
+					}
+					return false
+				}
+				if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+					return false
+				}
+				// A directory holding its own `go.mod` is a separate module that the module
+				// index leaves out of this one, so it is no candidate of this module.
+				switch inspectGoModManifest(filepath.Join(cur, "go.mod")).kind {
+				case metaFileInvalid:
+					return false
+				case metaFileRegular:
+					shielded = true
+				}
+				if shielded {
+					break
+				}
+			}
+			if !exists || shielded {
+				continue
+			}
+			hasGo, ok := dirHasAnyGoEntry(cur)
+			if !ok || hasGo {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 type shieldGoMod struct {
 	path string
 	sum  [32]byte
@@ -3200,6 +3351,11 @@ type shieldGoMod struct {
 // collectImportCandidateDirs returns every competing local import candidate directory of the
 // loaded packages, after proving each one holds no `.go` file, plus the digest of every nested
 // `go.mod` that removed a would-be candidate from its module.
+//
+// The paths checked are the ones `cmd/go` resolved (each loaded package's own path, plus
+// `unsafe`), not every spelling that appears in an import. A standard-library package's
+// `golang.org/x/...` import is satisfied from GOROOT's own `vendor/` tree under a `vendor/...`
+// path; `cmd/go` never resolves that spelling through modules, so no module competes for it.
 //
 // `cmd/go` resolves an import path by collecting every candidate directory: the GOROOT package
 // for a standard-library path, then each module whose path prefixes the import (vendor mode: the
@@ -3222,11 +3378,11 @@ type shieldGoMod struct {
 // are a superset of the modules `cmd/go` actually consults (a declared but unrequired
 // replacement is included), so this can only decline more often, never less.
 func collectImportCandidateDirs(
-	loadedPackagePaths []string,
 	allResults []*load.Result,
 	preGraph preLoadModuleGraph,
 ) ([]string, []shieldGoMod, bool) {
 	modulePathOf := make(map[string]string)
+	resolved := map[string]bool{"unsafe": true}
 	fromVendor := make(map[string]bool)
 	loadedFromVendor := false
 	loadedFromModuleDir := false
@@ -3238,6 +3394,7 @@ func collectImportCandidateDirs(
 		}
 		visited[pkg] = true
 		if pkg.PkgPath != "" {
+			resolved[pkg.PkgPath] = true
 			if pkg.Module != nil {
 				modulePathOf[pkg.PkgPath] = pkg.Module.Path
 			}
@@ -3295,11 +3452,15 @@ func collectImportCandidateDirs(
 		roots = append(roots, candidateRoot{modPath: "", dir: preGraph.vendorDirPath, local: false})
 	}
 
-	// Standard-library packages compete with modules too, including the `unsafe` that
-	// `loadedPackagePathsOf` always lists because `go/packages` resolves it for every load.
+	// Standard-library packages compete with modules too, and `unsafe` is resolved for every load.
+	paths := make([]string, 0, len(resolved))
+	for pkgPath := range resolved {
+		paths = append(paths, pkgPath)
+	}
+	sort.Strings(paths)
 	candidates := make(map[string]bool)
 	shields := make(map[string][32]byte)
-	for _, pkgPath := range loadedPackagePaths {
+	for _, pkgPath := range paths {
 		if pkgPath == "" || pkgPath == "command-line-arguments" || pkgPath == "C" {
 			continue
 		}

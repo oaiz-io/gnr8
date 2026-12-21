@@ -572,3 +572,55 @@ func loadInternal(targetDir string, env []string, mode packages.LoadMode, record
 		ParsedFileHashError: hashConflict,
 	}, nil
 }
+
+// SelectedModule is the version of one module path `cmd/go` selected for the build, and the
+// module it is replaced by, if any (ReplaceVersion is empty for a local directory replacement).
+// Version is empty when the path is not in the build list.
+type SelectedModule struct {
+	Path           string
+	Version        string
+	ReplacePath    string
+	ReplaceVersion string
+}
+
+// ListSelectedModules asks `cmd/go` (`go list -m -e -json`) which version of each module path it
+// selected under `env`, without loading any package. Selection comes from `go.mod` files alone:
+// a per-module error (such as a missing `.info` under `GOPROXY=off`) still reports the selected
+// version and replacement, which is all a caller needs to locate the module-cache directory.
+func ListSelectedModules(targetDir string, env []string, paths []string) (map[string]SelectedModule, error) {
+	out := make(map[string]SelectedModule, len(paths))
+	if len(paths) == 0 {
+		return out, nil
+	}
+	args := append([]string{"list", "-m", "-e", "-json=Path,Version,Replace", "--"}, paths...)
+	cmd := exec.Command("go", args...)
+	cmd.Dir = targetDir
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	raw, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	for dec.More() {
+		var m struct {
+			Path    string
+			Version string
+			Replace *struct {
+				Path    string
+				Version string
+			}
+		}
+		if err := dec.Decode(&m); err != nil {
+			return nil, err
+		}
+		sm := SelectedModule{Path: m.Path, Version: m.Version}
+		if m.Replace != nil {
+			sm.ReplacePath = m.Replace.Path
+			sm.ReplaceVersion = m.Replace.Version
+		}
+		out[m.Path] = sm
+	}
+	return out, nil
+}

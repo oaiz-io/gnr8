@@ -243,8 +243,6 @@ impl ExtractorIdentity {
                 host_os: String::new(),
                 host_arch: String::new(),
                 target_os: String::new(),
-                target_arch: String::new(),
-                cgo_enabled: String::new(),
                 raw_goflags: String::new(),
                 identity: module_toolchain.to_string(),
                 helper_identity: module_toolchain.to_string(),
@@ -556,16 +554,13 @@ fn build_goextract_invocation(
 fn append_goextract_toolchain_flags(cmd: &mut Command, tc: &GoToolchain) {
     // Always pass the host-resolved `GOWORK` and `GOFLAGS` explicitly (including empty values)
     // so `goextract` consumes one single source of truth without re-reading ambient env vars.
+    // `cmd/go` reads both through its `GOENV`-aware lookup, so setting them in the process
+    // environment changes nothing. `GOOS`, `GOARCH`, and `CGO_ENABLED` are deliberately NOT
+    // forwarded: a `GOARCH` set only in the `GOENV` file reaches `go env` but not the tool tags
+    // `cmd/go` derives from the process environment, so promoting it would select files native
+    // Go does not. `goextract` sees them exactly as native Go does (same process environment, same
+    // pinned `GOENV`), and the host requires its build context to equal the keyed one.
     cmd.args(["--gowork", &tc.gowork]);
-    if !tc.target_os.is_empty() {
-        cmd.args(["--goos", &tc.target_os]);
-    }
-    if !tc.target_arch.is_empty() {
-        cmd.args(["--goarch", &tc.target_arch]);
-    }
-    if !tc.cgo_enabled.is_empty() {
-        cmd.args(["--cgo-enabled", &tc.cgo_enabled]);
-    }
     cmd.args(["--goflags", &tc.raw_goflags]);
 }
 
@@ -2897,10 +2892,8 @@ struct GoToolchain {
     /// pure-Go host executable even when the caller cross-compiles a target module via `GOOS`/`GOARCH`.
     host_os: String,
     host_arch: String,
-    /// Target `GOOS`, `GOARCH`, `CGO_ENABLED`, and effective `GOFLAGS` from `go env -json`.
+    /// Target `GOOS` and effective `GOFLAGS` from `go env -json`.
     target_os: String,
-    target_arch: String,
-    cgo_enabled: String,
     raw_goflags: String,
     /// The target-relevant [`GO_ENV_SETTINGS`] reading for source-analysis caching (including
     /// normalized `GOFLAGS`, `GOEXPERIMENT`, `GOFIPS140`, `GO111MODULE`, `CGO_ENABLED`, and all Go
@@ -4142,20 +4135,17 @@ fn go_toolchain_from_env(stdout: &str) -> Result<GoToolchain, CoreError> {
     let has_lossy_utf8 = env_map.iter().any(|(key, val)| {
         key != "GOENV" && val.as_str().is_some_and(|text| text.contains('\u{FFFD}'))
     });
-    let target_arch = value("GOARCH").to_string();
-    let cgo_enabled = value("CGO_ENABLED").to_string();
+    let cgo_enabled = value("CGO_ENABLED");
     let raw_goflags = value("GOFLAGS").to_string();
     let has_uncacheable_goflags = goflags_declines_source_cache(&raw_goflags) || has_lossy_utf8;
     let has_uncacheable_cgo_env =
-        cgo_env_declines_source_cache(value("GOOS"), &cgo_enabled, &env_map);
+        cgo_env_declines_source_cache(value("GOOS"), cgo_enabled, &env_map);
     Ok(GoToolchain {
         version,
         selection,
         host_os,
         host_arch,
         target_os,
-        target_arch,
-        cgo_enabled,
         raw_goflags,
         identity,
         helper_identity,

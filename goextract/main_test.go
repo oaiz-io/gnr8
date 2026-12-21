@@ -2963,14 +2963,14 @@ func TestR39LoadContradictingPredictedVendorModeDeclines(t *testing.T) {
 	if pre.vendorMode {
 		t.Fatal("no vendor directory: module mode expected")
 	}
-	if _, _, ok := collectImportCandidateDirs(loadedPackagePathsOf(res), []*load.Result{res}, pre); !ok {
+	if _, _, ok := collectImportCandidateDirs([]*load.Result{res}, pre); !ok {
 		t.Fatal("a load matching the predicted mode must verify")
 	}
 	// A dependency loaded outside `vendor/` contradicts a vendor-mode prediction, whose pre-load
 	// graph skipped remote requirements and replacement manifests.
 	pre.vendorMode = true
 	pre.vendorDirPath = filepath.Join(app, "vendor")
-	if _, _, ok := collectImportCandidateDirs(loadedPackagePathsOf(res), []*load.Result{res}, pre); ok {
+	if _, _, ok := collectImportCandidateDirs([]*load.Result{res}, pre); ok {
 		t.Fatal("a load contradicting the predicted vendor mode must decline")
 	}
 }
@@ -3002,7 +3002,7 @@ func TestR40MainModulePackageUnderVendorIsNotVendorModeEvidence(t *testing.T) {
 	if pre.vendorMode {
 		t.Fatal("explicit -mod=readonly: module mode expected")
 	}
-	if _, _, ok := collectImportCandidateDirs(loadedPackagePathsOf(res), []*load.Result{res}, pre); !ok {
+	if _, _, ok := collectImportCandidateDirs([]*load.Result{res}, pre); !ok {
 		t.Fatal("packages under vendor/ loaded in module mode are not evidence of vendor mode")
 	}
 }
