@@ -3019,19 +3019,24 @@ fn path_has_skipped_go_segment(path: &str) -> bool {
         .any(|seg| matches!(seg, ".git" | ".gnr8"))
 }
 
-fn match_go_wildcard_pattern(pattern: &str, candidate: &str) -> bool {
+fn replace_non_trailing_vendor(path: &str) -> String {
+    if !path.contains("vendor") {
+        return path.to_string();
+    }
+    let mut elems: Vec<&str> = path.split('/').collect();
+    if let Some(last) = elems.len().checked_sub(1) {
+        for elem in &mut elems[..last] {
+            if *elem == "vendor" {
+                *elem = "\0";
+            }
+        }
+    }
+    elems.join("/")
+}
+
+fn match_simple_go_wildcard(pattern: &str, candidate: &str) -> bool {
     if !pattern.contains("...") {
         return pattern == candidate;
-    }
-    if let Some(base) = pattern.strip_suffix("/...") {
-        if match_go_wildcard_pattern(base, candidate) {
-            return true;
-        }
-    }
-    if let Some((before, after)) = pattern.split_once("/.../") {
-        if match_go_wildcard_pattern(&format!("{before}/{after}"), candidate) {
-            return true;
-        }
     }
     let parts: Vec<&str> = pattern.split("...").collect();
     let mut pos = 0usize;
@@ -3061,6 +3066,55 @@ fn match_go_wildcard_pattern(pattern: &str, candidate: &str) -> bool {
     true
 }
 
+fn match_vendor_excluded_go_wildcard(pat: &str, cand: &str) -> bool {
+    let mut p_iter = pat.split('\0');
+    let mut c_iter = cand.split('\0');
+    loop {
+        match (p_iter.next(), c_iter.next()) {
+            (Some(p), Some(c)) => {
+                if !match_simple_go_wildcard(p, c) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+/// Matches `cmd/internal/pkgpattern.MatchPattern`:
+/// only a trailing `/...` is optional (intermediate `/.../` never collapses to `/`), and
+/// wildcards never match a non-trailing `vendor` segment unless written explicitly.
+fn match_go_wildcard_pattern(pattern: &str, candidate: &str) -> bool {
+    if pattern.contains('\0') || candidate.contains('\0') {
+        return false;
+    }
+    let pat = replace_non_trailing_vendor(pattern);
+    let cand = replace_non_trailing_vendor(candidate);
+    if let Some(base) = pat.strip_suffix("/\0/...") {
+        return match_vendor_excluded_go_wildcard(&format!("{base}/vendor"), &cand)
+            || match_vendor_excluded_go_wildcard(&pat, &cand);
+    }
+    if pat == "\0/..." {
+        return match_vendor_excluded_go_wildcard("/vendor", &cand)
+            || match_vendor_excluded_go_wildcard(&pat, &cand);
+    }
+    if let Some(base) = pat.strip_suffix("/...") {
+        if match_vendor_excluded_go_wildcard(base, &cand) {
+            return true;
+        }
+    }
+    match_vendor_excluded_go_wildcard(&pat, &cand)
+}
+
+fn has_non_trailing_vendor_segment(dir_prefix: &str) -> bool {
+    if dir_prefix.is_empty() || !dir_prefix.contains("vendor") {
+        return false;
+    }
+    let elems: Vec<&str> = dir_prefix.split('/').collect();
+    elems.len() > 1 && elems[..elems.len() - 1].contains(&"vendor")
+}
+
 fn wildcard_fixed_dir_prefix(rest: &str) -> &str {
     let before_dots = rest.split("...").next().unwrap_or("");
     before_dots.rsplit_once('/').map_or("", |(dir, _)| dir)
@@ -3073,13 +3127,21 @@ struct GoModIgnorePatterns {
 }
 
 impl GoModIgnorePatterns {
-    fn normalize_path(raw: &str) -> Option<String> {
-        let slashed = raw.replace('\\', "/");
-        let trimmed = slashed.trim_matches('/');
-        if trimmed.is_empty() || trimmed == "." {
-            return None;
+    /// Matches `cmd/go/internal/search.normalizePath`: convert OS separators (`\` only on Windows)
+    /// and add leading/trailing `/` without collapsing repeated slashes.
+    fn normalize_path(raw: &str) -> String {
+        let mut s = if cfg!(windows) {
+            raw.replace('\\', "/")
+        } else {
+            raw.to_string()
+        };
+        if !s.starts_with('/') {
+            s.insert(0, '/');
         }
-        Some(format!("/{trimmed}/"))
+        if !s.ends_with('/') {
+            s.push('/');
+        }
+        s
     }
 
     fn from_go_mod(go_mod_path: &Path) -> Self {
@@ -3094,11 +3156,9 @@ impl GoModIgnorePatterns {
         let mut in_ignore = false;
         let mut push_pat = |pat: &str| {
             if let Some(rest) = pat.strip_prefix("./") {
-                if let Some(norm) = Self::normalize_path(rest) {
-                    out.relative_patterns.push(norm);
-                }
-            } else if let Some(norm) = Self::normalize_path(pat) {
-                out.any_patterns.push(norm);
+                out.relative_patterns.push(Self::normalize_path(rest));
+            } else {
+                out.any_patterns.push(Self::normalize_path(pat));
             }
         };
         for line in text.lines() {
@@ -3137,12 +3197,12 @@ impl GoModIgnorePatterns {
     /// Matches `cmd/go/internal/search.IgnorePatterns.ShouldIgnore`:
     /// `./x` ignores only `x` rooted at the module root; `x` ignores `x` at any depth.
     fn should_ignore(&self, rel_slash: &str) -> bool {
-        if self.relative_patterns.is_empty() && self.any_patterns.is_empty() {
+        if (self.relative_patterns.is_empty() && self.any_patterns.is_empty())
+            || rel_slash.is_empty()
+        {
             return false;
         }
-        let Some(norm) = Self::normalize_path(rel_slash) else {
-            return false;
-        };
+        let norm = Self::normalize_path(rel_slash);
         self.relative_patterns
             .iter()
             .any(|pat| norm.starts_with(pat))
@@ -3178,6 +3238,9 @@ fn collect_go_pattern_covered_dirs(
                          root: &Path,
                          start_dir: &Path,
                          ignores: &GoModIgnorePatterns,
+                         prune_vendor_descendants: bool,
+                         prune_vendor_from_start: bool,
+                         check_root_ignore: bool,
                          keep: &dyn Fn(&Path) -> bool| {
         let Ok(meta) = std::fs::metadata(start_dir) else {
             return;
@@ -3185,22 +3248,34 @@ fn collect_go_pattern_covered_dirs(
         if !meta.is_dir() {
             return;
         }
-        let mut stack = vec![normalize_lexical_go_path(start_dir)];
+        let clean_start = normalize_lexical_go_path(start_dir);
+        let mut stack = vec![clean_start.clone()];
         let mut visited = std::collections::HashSet::new();
         while let Some(dir) = stack.pop() {
             if !visited.insert(dir.clone()) {
                 continue;
             }
-            if dir != root {
-                if let Ok(rel) = dir.strip_prefix(root) {
-                    let rel_key = relative_path_key(rel);
-                    if ignores.should_ignore(&rel_key) {
-                        continue;
-                    }
+            if dir == root {
+                if check_root_ignore && ignores.should_ignore(".") {
+                    continue;
+                }
+            } else if let Ok(rel) = dir.strip_prefix(root) {
+                let rel_key = relative_path_key(rel);
+                if ignores.should_ignore(&rel_key) {
+                    continue;
                 }
             }
             if keep(&dir) {
                 insert_dir(covered, &dir);
+            }
+            // Match `cmd/go/internal/modload/search.go`: evaluate `vendor` itself as a package
+            // directory, then prune descendants inside `vendor/` when vendor pruning applies.
+            if prune_vendor_descendants
+                && dir.file_name().is_some_and(|n| n == "vendor")
+                && ((prune_vendor_from_start && dir != clean_start)
+                    || (!prune_vendor_from_start && dir != root))
+            {
+                continue;
             }
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
@@ -3214,7 +3289,6 @@ fn collect_go_pattern_covered_dirs(
                     || name_str.starts_with('.')
                     || name_str.starts_with('_')
                     || name_str == "testdata"
-                    || name_str == "vendor"
                 {
                     continue;
                 }
@@ -3331,6 +3405,9 @@ fn collect_go_pattern_covered_dirs(
                 rel_walk_root,
                 &clean_target,
                 &main_ignores,
+                true,
+                true,
+                true,
                 &|_| true,
             );
             continue;
@@ -3343,18 +3420,28 @@ fn collect_go_pattern_covered_dirs(
                 } else {
                     normalize_lexical_go_path(&clean_target.join(dir_prefix))
                 };
-                walk_matching(&mut covered, rel_walk_root, &sub, &main_ignores, &|dir| {
-                    let Ok(rel) = dir.strip_prefix(&clean_target) else {
-                        return false;
-                    };
-                    let rel_key = relative_path_key(rel);
-                    let cand = if rel_key.is_empty() {
-                        ".".to_string()
-                    } else {
-                        format!("./{rel_key}")
-                    };
-                    match_go_wildcard_pattern(pat, &cand)
-                });
+                let prune_vendor = !pat.contains("vendor");
+                walk_matching(
+                    &mut covered,
+                    rel_walk_root,
+                    &sub,
+                    &main_ignores,
+                    prune_vendor,
+                    true,
+                    true,
+                    &|dir| {
+                        let Ok(rel) = dir.strip_prefix(&clean_target) else {
+                            return false;
+                        };
+                        let rel_key = relative_path_key(rel);
+                        let cand = if rel_key.is_empty() {
+                            ".".to_string()
+                        } else {
+                            format!("./{rel_key}")
+                        };
+                        match_go_wildcard_pattern(pat, &cand)
+                    },
+                );
             } else {
                 let sub = normalize_lexical_go_path(&clean_target.join(rest));
                 if sub.is_dir() {
@@ -3374,12 +3461,56 @@ fn collect_go_pattern_covered_dirs(
             if let Some(rest) = pat.strip_prefix(&prefix) {
                 if rest.contains("...") {
                     let dir_prefix = wildcard_fixed_dir_prefix(rest);
+                    if has_non_trailing_vendor_segment(dir_prefix) {
+                        continue;
+                    }
                     let sub = if dir_prefix.is_empty() {
                         mod_dir.clone()
                     } else {
                         normalize_lexical_go_path(&mod_dir.join(dir_prefix))
                     };
-                    walk_matching(&mut covered, mod_dir, &sub, mod_ignores, &|dir| {
+                    walk_matching(
+                        &mut covered,
+                        mod_dir,
+                        &sub,
+                        mod_ignores,
+                        true,
+                        false,
+                        false,
+                        &|dir| {
+                            let Ok(rel) = dir.strip_prefix(mod_dir) else {
+                                return false;
+                            };
+                            let rel_key = relative_path_key(rel);
+                            let cand = if rel_key.is_empty() {
+                                mod_path.clone()
+                            } else {
+                                format!("{mod_path}/{rel_key}")
+                            };
+                            if cand_shadowed_by_main(&cand, *is_main) {
+                                return false;
+                            }
+                            match_go_wildcard_pattern(pat, &cand)
+                        },
+                    );
+                } else {
+                    let sub = normalize_lexical_go_path(&mod_dir.join(rest));
+                    if sub.is_dir() {
+                        insert_dir(&mut covered, &sub);
+                    }
+                }
+                continue;
+            }
+            if pat.contains("...") && pattern_may_match_module(pat, mod_path) {
+                walk_matching(
+                    &mut covered,
+                    mod_dir,
+                    mod_dir,
+                    mod_ignores,
+                    true,
+                    false,
+                    false,
+                    &|dir| {
                         let Ok(rel) = dir.strip_prefix(mod_dir) else {
                             return false;
                         };
@@ -3393,31 +3524,8 @@ fn collect_go_pattern_covered_dirs(
                             return false;
                         }
                         match_go_wildcard_pattern(pat, &cand)
-                    });
-                } else {
-                    let sub = normalize_lexical_go_path(&mod_dir.join(rest));
-                    if sub.is_dir() {
-                        insert_dir(&mut covered, &sub);
-                    }
-                }
-                continue;
-            }
-            if pat.contains("...") && pattern_may_match_module(pat, mod_path) {
-                walk_matching(&mut covered, mod_dir, mod_dir, mod_ignores, &|dir| {
-                    let Ok(rel) = dir.strip_prefix(mod_dir) else {
-                        return false;
-                    };
-                    let rel_key = relative_path_key(rel);
-                    let cand = if rel_key.is_empty() {
-                        mod_path.clone()
-                    } else {
-                        format!("{mod_path}/{rel_key}")
-                    };
-                    if cand_shadowed_by_main(&cand, *is_main) {
-                        return false;
-                    }
-                    match_go_wildcard_pattern(pat, &cand)
-                });
+                    },
+                );
             }
         }
     }
@@ -24250,6 +24358,247 @@ func (s Server) create(c *gin.Context) {
             )
             .is_none(),
             "restored dupe.go -> p.go symlink must decline caching when only p.go was reported"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_r34_ignore_normalization_vendor_dir_and_intermediate_wildcard() {
+        // 1. Intermediate `/.../` must never collapse to `/`, and `vendor` exclusion must match
+        //    `cmd/internal/pkgpattern.MatchPattern`.
+        assert!(!super::match_go_wildcard_pattern("./.../api", "./api"));
+        assert!(super::match_go_wildcard_pattern("./.../api", "./v1/api"));
+        assert!(!super::match_go_wildcard_pattern(
+            "example.org/app/.../api",
+            "example.org/app/api"
+        ));
+        assert!(super::match_go_wildcard_pattern(
+            "example.org/app/.../api",
+            "example.org/app/v1/api"
+        ));
+        assert!(super::match_go_wildcard_pattern("./...", "./pkg/vendor"));
+        assert!(!super::match_go_wildcard_pattern(
+            "./...",
+            "./pkg/vendor/sub"
+        ));
+        assert!(super::match_go_wildcard_pattern(
+            "./pkg/vendor/...",
+            "./pkg/vendor"
+        ));
+        assert!(super::match_go_wildcard_pattern(
+            "./pkg/vendor/...",
+            "./pkg/vendor/sub"
+        ));
+
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-r34-ignore-vendor-wild-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let app = root.join("app");
+        for d in [
+            app.join("sub"),
+            app.join("foo/bar"),
+            app.join("vendor/sub"),
+            app.join("pkg/vendor/sub"),
+            app.join("api"),
+            app.join("v1/api"),
+        ] {
+            std::fs::create_dir_all(&d).expect("mkdir");
+        }
+        let root = std::fs::canonicalize(&root).expect("canon");
+        let app = root.join("app");
+
+        // 2. `ignore "sub//"` and `ignore "foo\\bar"` must NOT exclude `sub` or `foo/bar` on
+        //    POSIX, and `vendor` / `pkg/vendor` themselves MUST be included by `./...` and
+        //    `example.org/app/...` while `vendor/sub` and `pkg/vendor/sub` are pruned.
+        std::fs::write(
+            app.join("go.mod"),
+            "module example.org/app\n\ngo 1.25\n\nignore \"sub//\"\nignore \"foo\\\\bar\"\n",
+        )
+        .expect("go.mod");
+        std::fs::write(app.join("a.go"), "package app\n\ntype Root struct{}\n").expect("a.go");
+        std::fs::write(app.join("sub/s.go"), "package sub\n\ntype Sub struct{}\n").expect("s.go");
+        std::fs::write(
+            app.join("foo/bar/b.go"),
+            "package bar\n\ntype Bar struct{}\n",
+        )
+        .expect("b.go");
+        std::fs::write(
+            app.join("vendor/v.go"),
+            "package vendor\n\ntype RootVendor struct{}\n",
+        )
+        .expect("v.go");
+        std::fs::write(app.join("vendor/sub/vs.go"), "package sub\n").expect("vs.go");
+        std::fs::write(
+            app.join("pkg/vendor/pv.go"),
+            "package vendor\n\ntype PkgVendor struct{}\n",
+        )
+        .expect("pv.go");
+        std::fs::write(app.join("pkg/vendor/sub/pvs.go"), "package sub\n").expect("pvs.go");
+        std::fs::write(
+            app.join("api/a.go"),
+            "package api\n\ntype TopApi struct{}\n",
+        )
+        .expect("api/a.go");
+        std::fs::write(
+            app.join("v1/api/v.go"),
+            "package api\n\ntype V1Api struct{}\n",
+        )
+        .expect("v1/api/v.go");
+
+        let cx = Cx::new(app.clone());
+        let surface = super::go_gin_scope_surface_with(&app, &cx, true).expect("surface");
+        let norm = |p: std::path::PathBuf| super::normalize_lexical_go_path(&p);
+
+        let cov_rel =
+            super::collect_go_pattern_covered_dirs(&app, &surface, &["./...".to_string()]);
+        assert!(
+            cov_rel.contains(&norm(app.join("sub"))),
+            "ignore \"sub//\" must NOT exclude app/sub"
+        );
+        if cfg!(not(windows)) {
+            assert!(
+                cov_rel.contains(&norm(app.join("foo/bar"))),
+                "ignore \"foo\\\\bar\" on POSIX must NOT exclude app/foo/bar"
+            );
+        }
+        assert!(
+            cov_rel.contains(&norm(app.join("vendor")))
+                && cov_rel.contains(&norm(app.join("pkg/vendor"))),
+            "./... must cover vendor and pkg/vendor themselves"
+        );
+        assert!(
+            !cov_rel.contains(&norm(app.join("vendor/sub")))
+                && !cov_rel.contains(&norm(app.join("pkg/vendor/sub"))),
+            "./... must prune vendor descendants"
+        );
+
+        let cov_mod = super::collect_go_pattern_covered_dirs(
+            &app,
+            &surface,
+            &["example.org/app/...".to_string()],
+        );
+        assert!(
+            cov_mod.contains(&norm(app.join("vendor")))
+                && cov_mod.contains(&norm(app.join("pkg/vendor"))),
+            "example.org/app/... must cover vendor and pkg/vendor themselves"
+        );
+        assert!(
+            !cov_mod.contains(&norm(app.join("vendor/sub")))
+                && !cov_mod.contains(&norm(app.join("pkg/vendor/sub"))),
+            "example.org/app/... must prune vendor descendants"
+        );
+
+        let cov_rel_pv = super::collect_go_pattern_covered_dirs(
+            &app,
+            &surface,
+            &["./pkg/vendor/...".to_string()],
+        );
+        assert!(
+            cov_rel_pv.contains(&norm(app.join("pkg/vendor")))
+                && cov_rel_pv.contains(&norm(app.join("pkg/vendor/sub"))),
+            "./pkg/vendor/... must cover both pkg/vendor and pkg/vendor/sub"
+        );
+        let cov_mod_pv = super::collect_go_pattern_covered_dirs(
+            &app,
+            &surface,
+            &["example.org/app/pkg/vendor/...".to_string()],
+        );
+        assert!(
+            cov_mod_pv.contains(&norm(app.join("pkg/vendor")))
+                && !cov_mod_pv.contains(&norm(app.join("pkg/vendor/sub"))),
+            "example.org/app/pkg/vendor/... must cover pkg/vendor only"
+        );
+
+        let cov_intermediate =
+            super::collect_go_pattern_covered_dirs(&app, &surface, &["./.../api".to_string()]);
+        assert!(
+            !cov_intermediate.contains(&norm(app.join("api")))
+                && cov_intermediate.contains(&norm(app.join("v1/api"))),
+            "./.../api must cover only v1/api, not api"
+        );
+
+        // 3. Bracket verification: if `pkg/vendor/pv.go` or `sub/s.go` was missing during load and
+        //    restored before commit, `verify_go_gin_cache_bracket` MUST decline caching.
+        let pat_rel = vec!["./...".to_string()];
+        let pat_dirs = super::relative_pattern_dir_presence_digest(&app, &pat_rel, &pat_rel)
+            .expect("pat dirs");
+        let pre_reps =
+            super::snapshot_external_replacement_digests(&surface, &cx.project_root).expect("pre");
+        let sha = |p: &std::path::Path| {
+            let bytes = std::fs::read(p).expect("read");
+            crate::analyze::helper::ParsedLocalFileDigest {
+                path: p.to_string_lossy().into_owned(),
+                sha256: super::sha256_hex(&bytes),
+            }
+        };
+        let app_dir = app.to_string_lossy().into_owned();
+        let reported_only_root = vec![sha(&app.join("go.mod")), sha(&app.join("a.go"))];
+        assert!(
+            super::verify_go_gin_cache_bracket(
+                &app,
+                &cx,
+                &surface,
+                &pat_dirs,
+                Some(&pre_reps),
+                "example.org/app",
+                &["example.org/app".to_string()],
+                std::slice::from_ref(&app_dir),
+                std::slice::from_ref(&app_dir),
+                std::slice::from_ref(&app_dir),
+                &["example.org/app".to_string()],
+                &reported_only_root,
+                &[],
+                false,
+                &pat_rel,
+                &pat_rel,
+            )
+            .is_none(),
+            "omitting unignored sub/s.go and pkg/vendor/pv.go must decline caching"
+        );
+
+        // 4. End-to-end extraction with `./.../api` when BOTH `api` and `v1/api` exist must
+        //    populate the cache cleanly instead of discarding a valid cacheable extraction.
+        let mid_app = root.join("mid_app");
+        std::fs::create_dir_all(mid_app.join("api")).expect("mkdir mid api");
+        std::fs::create_dir_all(mid_app.join("v1/api")).expect("mkdir mid v1/api");
+        std::fs::write(
+            mid_app.join("go.mod"),
+            "module example.org/mid\n\ngo 1.25\n",
+        )
+        .expect("mid go.mod");
+        std::fs::write(
+            mid_app.join("api/a.go"),
+            "package api\n\ntype TopOnly struct { X string `json:\"x\"` }\n",
+        )
+        .expect("mid api/a.go");
+        std::fs::write(
+            mid_app.join("v1/api/v.go"),
+            "package api\n\ntype V1Only struct { Y string `json:\"y\"` }\n",
+        )
+        .expect("mid v1/api/v.go");
+        let mid_cx = Cx::new(mid_app.clone());
+        let mid_store = crate::store::Store::at(root.join("mid_store"));
+        let g1 = GoGin::new()
+            .inputs(["."])
+            .route_packages(["./.../api"])
+            .schema_packages(["./.../api"])
+            .load(&mid_cx, Some(&mid_store))
+            .expect("extract mid_app");
+        let schema_names: Vec<&str> = g1.schemas.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            schema_names.contains(&"V1Only") && !schema_names.contains(&"TopOnly"),
+            "Go ./.../api must extract only V1Only, got {schema_names:?}"
+        );
+        assert_eq!(
+            go_gin_cache_entries(&mid_cx).len(),
+            1,
+            "./.../api with both api and v1/api must write a cache entry instead of declining"
         );
 
         let _ = std::fs::remove_dir_all(&root);

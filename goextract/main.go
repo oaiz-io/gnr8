@@ -362,25 +362,24 @@ type goIgnorePatterns struct {
 }
 
 func normalizeGoIgnorePath(p string) string {
-	p = strings.ReplaceAll(p, "\\", "/")
-	p = strings.Trim(p, "/")
-	if p == "" || p == "." {
-		return ""
+	p = filepath.ToSlash(p)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
 	}
-	return "/" + p + "/"
+	if !strings.HasSuffix(p, "/") {
+		p += "/"
+	}
+	return p
 }
 
 func newGoIgnorePatterns(patterns []string) goIgnorePatterns {
 	var out goIgnorePatterns
 	for _, pat := range patterns {
-		if pat == "" {
-			continue
-		}
-		if rest, isRel := strings.CutPrefix(pat, "./"); isRel {
-			if norm := normalizeGoIgnorePath(rest); norm != "" {
-				out.relativePatterns = append(out.relativePatterns, norm)
-			}
-		} else if norm := normalizeGoIgnorePath(pat); norm != "" {
+		rest, isRel := strings.CutPrefix(pat, "./")
+		norm := normalizeGoIgnorePath(rest)
+		if isRel {
+			out.relativePatterns = append(out.relativePatterns, norm)
+		} else {
 			out.anyPatterns = append(out.anyPatterns, norm)
 		}
 	}
@@ -390,13 +389,10 @@ func newGoIgnorePatterns(patterns []string) goIgnorePatterns {
 // shouldIgnore matches `cmd/go/internal/search.IgnorePatterns.ShouldIgnore`:
 // `./x` ignores only `x` rooted at the module root; `x` ignores `x` at any depth.
 func (ip goIgnorePatterns) shouldIgnore(relSlash string) bool {
-	if len(ip.relativePatterns) == 0 && len(ip.anyPatterns) == 0 {
+	if (len(ip.relativePatterns) == 0 && len(ip.anyPatterns) == 0) || relSlash == "" {
 		return false
 	}
 	norm := normalizeGoIgnorePath(relSlash)
-	if norm == "" {
-		return false
-	}
 	for _, pat := range ip.relativePatterns {
 		if strings.HasPrefix(norm, pat) {
 			return true
@@ -498,9 +494,7 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 				inIgnore = false
 				continue
 			}
-			if toks[0] != "" {
-				out.ignores = append(out.ignores, toks[0])
-			}
+			out.ignores = append(out.ignores, toks[0])
 			continue
 		}
 		switch toks[0] {
@@ -532,11 +526,7 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 			if len(toks) == 2 && toks[1] == "(" {
 				inIgnore = true
 			} else if len(toks) >= 4 && toks[1] == "(" && toks[len(toks)-1] == ")" {
-				for _, t := range toks[2 : len(toks)-1] {
-					if t != "" {
-						out.ignores = append(out.ignores, t)
-					}
-				}
+				out.ignores = append(out.ignores, toks[2:len(toks)-1]...)
 			} else if len(toks) >= 2 && toks[1] != "(" && toks[1] != ")" {
 				out.ignores = append(out.ignores, toks[1])
 			}
@@ -1554,15 +1544,22 @@ func loadedMainPackagePaths(results ...*load.Result) []string {
 	return out
 }
 
-func matchGoWildcardPattern(pattern, candidate string) bool {
+func replaceNonTrailingVendor(x string) string {
+	if !strings.Contains(x, "vendor") {
+		return x
+	}
+	elems := strings.Split(x, "/")
+	for i := 0; i < len(elems)-1; i++ {
+		if elems[i] == "vendor" {
+			elems[i] = "\x00"
+		}
+	}
+	return strings.Join(elems, "/")
+}
+
+func matchSimpleWildcard(pattern, candidate string) bool {
 	if !strings.Contains(pattern, "...") {
 		return pattern == candidate
-	}
-	if base, ok := strings.CutSuffix(pattern, "/..."); ok && matchGoWildcardPattern(base, candidate) {
-		return true
-	}
-	if before, after, ok := strings.Cut(pattern, "/.../"); ok && matchGoWildcardPattern(before+"/"+after, candidate) {
-		return true
 	}
 	parts := strings.Split(pattern, "...")
 	pos := 0
@@ -1590,6 +1587,54 @@ func matchGoWildcardPattern(pattern, candidate string) bool {
 		pos += idx + len(part)
 	}
 	return true
+}
+
+func matchVendorExcludedWildcard(pat, cand string) bool {
+	pParts := strings.Split(pat, "\x00")
+	cParts := strings.Split(cand, "\x00")
+	if len(pParts) != len(cParts) {
+		return false
+	}
+	for i := range pParts {
+		if !matchSimpleWildcard(pParts[i], cParts[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// matchGoWildcardPattern matches `cmd/internal/pkgpattern.MatchPattern`:
+// only a trailing `/...` is optional (intermediate `/.../` never collapses to `/`), and
+// wildcards never match a non-trailing `vendor` segment unless written explicitly.
+func matchGoWildcardPattern(pattern, candidate string) bool {
+	if strings.Contains(pattern, "\x00") || strings.Contains(candidate, "\x00") {
+		return false
+	}
+	pat := replaceNonTrailingVendor(pattern)
+	cand := replaceNonTrailingVendor(candidate)
+	if base, ok := strings.CutSuffix(pat, "/\x00/..."); ok {
+		return matchVendorExcludedWildcard(base+"/vendor", cand) || matchVendorExcludedWildcard(pat, cand)
+	}
+	if pat == "\x00/..." {
+		return matchVendorExcludedWildcard("/vendor", cand) || matchVendorExcludedWildcard(pat, cand)
+	}
+	if base, ok := strings.CutSuffix(pat, "/..."); ok && matchVendorExcludedWildcard(base, cand) {
+		return true
+	}
+	return matchVendorExcludedWildcard(pat, cand)
+}
+
+func hasNonTrailingVendorSegment(dirPrefix string) bool {
+	if dirPrefix == "" || !strings.Contains(dirPrefix, "vendor") {
+		return false
+	}
+	elems := strings.Split(dirPrefix, "/")
+	for i := 0; i < len(elems)-1; i++ {
+		if elems[i] == "vendor" {
+			return true
+		}
+	}
+	return false
 }
 
 func wildcardFixedDirPrefix(rest string) string {
@@ -1631,8 +1676,9 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 	}
 	cleanTarget := filepath.Clean(absTarget)
 	seen := make(map[string]bool)
-	walkMatching := func(root, startDir string, ignores goIgnorePatterns, keep func(dir string) bool) {
+	walkMatching := func(root, startDir string, ignores goIgnorePatterns, pruneVendorDescendants, pruneVendorFromStart, checkRootIgnore bool, keep func(dir string) bool) {
 		visited := make(map[string]bool)
+		cleanStart := filepath.Clean(startDir)
 		var walk func(dir string)
 		walk = func(dir string) {
 			cleanDir := filepath.Clean(dir)
@@ -1640,7 +1686,11 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 				return
 			}
 			visited[cleanDir] = true
-			if cleanDir != root {
+			if cleanDir == root {
+				if checkRootIgnore && ignores.shouldIgnore(".") {
+					return
+				}
+			} else {
 				if rel, rerr := filepath.Rel(root, cleanDir); rerr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 					if ignores.shouldIgnore(filepath.ToSlash(rel)) {
 						return
@@ -1650,13 +1700,18 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 			if keep(cleanDir) {
 				seen[cleanDir] = true
 			}
+			// Match `cmd/go/internal/modload/search.go`: evaluate `vendor` itself as a package
+			// directory, then prune descendants inside `vendor/` when vendor pruning applies.
+			if pruneVendorDescendants && filepath.Base(cleanDir) == "vendor" && ((pruneVendorFromStart && cleanDir != cleanStart) || (!pruneVendorFromStart && cleanDir != root)) {
+				return
+			}
 			entries, err := os.ReadDir(cleanDir)
 			if err != nil {
 				return
 			}
 			for _, entry := range entries {
 				name := entry.Name()
-				if name == "" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" || name == "vendor" {
+				if name == "" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" {
 					continue
 				}
 				full := filepath.Join(cleanDir, name)
@@ -1760,7 +1815,7 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 			continue
 		}
 		if pat == "./..." {
-			walkMatching(relWalkRoot, cleanTarget, mainIgnores, func(string) bool { return true })
+			walkMatching(relWalkRoot, cleanTarget, mainIgnores, true, true, true, func(string) bool { return true })
 			continue
 		}
 		if rest, ok := strings.CutPrefix(pat, "./"); ok {
@@ -1770,7 +1825,8 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 				if dirPrefix != "" {
 					sub = filepath.Clean(filepath.Join(cleanTarget, filepath.FromSlash(dirPrefix)))
 				}
-				walkMatching(relWalkRoot, sub, mainIgnores, func(dir string) bool {
+				pruneVendor := !strings.Contains(pat, "vendor")
+				walkMatching(relWalkRoot, sub, mainIgnores, pruneVendor, true, true, func(dir string) bool {
 					rel, rerr := filepath.Rel(cleanTarget, dir)
 					if rerr != nil {
 						return false
@@ -1799,11 +1855,14 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 			if rest, ok := strings.CutPrefix(pat, mr.modPath+"/"); ok {
 				if strings.Contains(rest, "...") {
 					dirPrefix := wildcardFixedDirPrefix(rest)
+					if hasNonTrailingVendorSegment(dirPrefix) {
+						continue
+					}
 					sub := mr.dir
 					if dirPrefix != "" {
 						sub = filepath.Clean(filepath.Join(mr.dir, filepath.FromSlash(dirPrefix)))
 					}
-					walkMatching(mr.dir, sub, mr.ignores, func(dir string) bool {
+					walkMatching(mr.dir, sub, mr.ignores, true, false, false, func(dir string) bool {
 						rel, rerr := filepath.Rel(mr.dir, dir)
 						if rerr != nil {
 							return false
@@ -1826,7 +1885,7 @@ func collectPatternDirs(targetDir string, patterns []string, preGraph preLoadMod
 				continue
 			}
 			if strings.Contains(pat, "...") && patternMayMatchLocalModule(pat, mr.modPath) {
-				walkMatching(mr.dir, mr.dir, mr.ignores, func(dir string) bool {
+				walkMatching(mr.dir, mr.dir, mr.ignores, true, false, false, func(dir string) bool {
 					rel, rerr := filepath.Rel(mr.dir, dir)
 					if rerr != nil {
 						return false

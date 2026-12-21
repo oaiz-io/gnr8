@@ -2336,3 +2336,110 @@ func TestR33GoModIgnoreDirectivesAndPerScopeRootDirs(t *testing.T) {
 		t.Fatalf("loaded_package_dirs must include transitively/root loaded ../ext, got %v", doc.LoadedPackageDirs)
 	}
 }
+
+func TestR34IgnoreNormalizationVendorDirAndIntermediateWildcard(t *testing.T) {
+	// 1. `normalizeGoIgnorePath` preserves repeated slashes and POSIX backslashes (matching
+	//    `cmd/go/internal/search.normalizePath`).
+	ip := newGoIgnorePatterns([]string{"sub//", `foo\bar`})
+	if ip.shouldIgnore("sub") || ip.shouldIgnore("sub/a") {
+		t.Fatalf(`ignore "sub//" must NOT ignore "sub" or "sub/a"`)
+	}
+	if os.PathSeparator == '/' && ip.shouldIgnore("foo/bar") {
+		t.Fatalf(`ignore "foo\\bar" on POSIX must NOT ignore "foo/bar"`)
+	}
+
+	// 2. Intermediate `/.../` never collapses to `/`, and `vendor` exclusion matches
+	//    `cmd/internal/pkgpattern.MatchPattern`.
+	if matchGoWildcardPattern("./.../api", "./api") {
+		t.Fatal("./.../api must NOT match ./api")
+	}
+	if !matchGoWildcardPattern("./.../api", "./v1/api") {
+		t.Fatal("./.../api must match ./v1/api")
+	}
+	if matchGoWildcardPattern("example.org/app/.../api", "example.org/app/api") {
+		t.Fatal("example.org/app/.../api must NOT match example.org/app/api")
+	}
+	if !matchGoWildcardPattern("example.org/app/.../api", "example.org/app/v1/api") {
+		t.Fatal("example.org/app/.../api must match example.org/app/v1/api")
+	}
+	if !matchGoWildcardPattern("./...", "./pkg/vendor") {
+		t.Fatal("./... must match ./pkg/vendor")
+	}
+	if matchGoWildcardPattern("./...", "./pkg/vendor/sub") {
+		t.Fatal("./... must NOT match ./pkg/vendor/sub")
+	}
+	if !matchGoWildcardPattern("./pkg/vendor/...", "./pkg/vendor") || !matchGoWildcardPattern("./pkg/vendor/...", "./pkg/vendor/sub") {
+		t.Fatal("./pkg/vendor/... must match both ./pkg/vendor and ./pkg/vendor/sub")
+	}
+
+	// 3. `collectPatternDirs` includes `vendor` and `pkg/vendor` themselves while pruning
+	//    descendants of `vendor` for `./...` and module wildcards, and honors exact `ignore`
+	//    normalization on disk (`ignore "sub//"` and `ignore "foo\\bar"`).
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	for _, d := range []string{
+		filepath.Join(app, "sub"),
+		filepath.Join(app, "foo", "bar"),
+		filepath.Join(app, "vendor", "sub"),
+		filepath.Join(app, "pkg", "vendor", "sub"),
+		filepath.Join(app, "api"),
+		filepath.Join(app, "v1", "api"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(
+		filepath.Join(app, "go.mod"),
+		[]byte("module example.org/app\n\ngo 1.25\n\nignore \"sub//\"\nignore \"foo\\\\bar\"\n"),
+		0o644,
+	); err != nil {
+		t.Fatal(err)
+	}
+	preGraph := collectPreLoadModuleGraph(app, packageScopes{gowork: "off", hasGoWork: true})
+	hasDir := func(dirs []string, want string) bool {
+		cleanWant := filepath.Clean(want)
+		for _, d := range dirs {
+			if filepath.Clean(d) == cleanWant {
+				return true
+			}
+		}
+		return false
+	}
+
+	gotRel := collectPatternDirs(app, []string{"./..."}, preGraph)
+	if !hasDir(gotRel, filepath.Join(app, "sub")) {
+		t.Fatalf(`ignore "sub//" must NOT exclude app/sub; got %v`, gotRel)
+	}
+	if os.PathSeparator == '/' && !hasDir(gotRel, filepath.Join(app, "foo", "bar")) {
+		t.Fatalf(`ignore "foo\\bar" on POSIX must NOT exclude app/foo/bar; got %v`, gotRel)
+	}
+	if !hasDir(gotRel, filepath.Join(app, "vendor")) || !hasDir(gotRel, filepath.Join(app, "pkg", "vendor")) {
+		t.Fatalf("./... must include vendor and pkg/vendor themselves; got %v", gotRel)
+	}
+	if hasDir(gotRel, filepath.Join(app, "vendor", "sub")) || hasDir(gotRel, filepath.Join(app, "pkg", "vendor", "sub")) {
+		t.Fatalf("./... must prune vendor descendants; got %v", gotRel)
+	}
+
+	gotMod := collectPatternDirs(app, []string{"example.org/app/..."}, preGraph)
+	if !hasDir(gotMod, filepath.Join(app, "vendor")) || !hasDir(gotMod, filepath.Join(app, "pkg", "vendor")) {
+		t.Fatalf("example.org/app/... must include vendor and pkg/vendor; got %v", gotMod)
+	}
+	if hasDir(gotMod, filepath.Join(app, "vendor", "sub")) || hasDir(gotMod, filepath.Join(app, "pkg", "vendor", "sub")) {
+		t.Fatalf("example.org/app/... must prune vendor descendants; got %v", gotMod)
+	}
+
+	gotRelPkgVendor := collectPatternDirs(app, []string{"./pkg/vendor/..."}, preGraph)
+	if !hasDir(gotRelPkgVendor, filepath.Join(app, "pkg", "vendor")) || !hasDir(gotRelPkgVendor, filepath.Join(app, "pkg", "vendor", "sub")) {
+		t.Fatalf("./pkg/vendor/... must include both pkg/vendor and pkg/vendor/sub; got %v", gotRelPkgVendor)
+	}
+	gotModPkgVendor := collectPatternDirs(app, []string{"example.org/app/pkg/vendor/..."}, preGraph)
+	if !hasDir(gotModPkgVendor, filepath.Join(app, "pkg", "vendor")) || hasDir(gotModPkgVendor, filepath.Join(app, "pkg", "vendor", "sub")) {
+		t.Fatalf("example.org/app/pkg/vendor/... must include pkg/vendor only; got %v", gotModPkgVendor)
+	}
+
+	gotMid := collectPatternDirs(app, []string{"./.../api"}, preGraph)
+	if hasDir(gotMid, filepath.Join(app, "api")) || !hasDir(gotMid, filepath.Join(app, "v1", "api")) {
+		t.Fatalf("./.../api must cover only v1/api, not api; got %v", gotMid)
+	}
+}
