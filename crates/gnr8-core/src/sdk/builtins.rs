@@ -21376,21 +21376,23 @@ func (s Server) create(c *gin.Context) {
             "gc-overlap",
         );
 
-        // Subcase B: removing a nested `go.mod` boundary inside an existing shadow dir exposes
-        // its `.go` file to the parent module and triggers an ambiguous import.
+        // Subcase B: a nested `go.mod` inside the parent module's competing dir shields it only
+        // while `cmd/go` can index the module, so it is no shield for caching: nothing may be
+        // published, whichever way that load resolved.
         std::fs::write(
             competing.join("go.mod"),
             "module example.org/parent/child\n\ngo 1.22\n",
         )
         .expect("write nested go.mod");
-        let (nested_file, nested_bytes) = warm_snapshot("gc-warm-nested");
-        std::fs::remove_file(competing.join("go.mod")).expect("rm nested go.mod");
-        check_miss(
-            &nested_file,
-            &nested_bytes,
-            "removed nested go.mod",
-            "gc-unbounded",
-        );
+        {
+            let _env = crate::analyze::helper::test_override_go_env(base_vars("gc-warm-nested"));
+            let _ = std::fs::remove_dir_all(app.join(".gnr8"));
+            let _ = src.load(&cx, Some(&store));
+            assert!(
+                go_gin_cache_entries(&cx).is_empty(),
+                "a nested go.mod inside a module-cache module must not shield a competitor"
+            );
+        }
         std::fs::remove_dir_all(&competing).expect("rm competing");
 
         // Subcase C: deleting unselected parent's .ziphash under GOPROXY=off.
@@ -26218,6 +26220,7 @@ func (s Server) create(c *gin.Context) {
     /// module after the index was primed is invisible to that load, while a fresh GOCACHE reports
     /// `ambiguous import`; such a graph must never be published.
     #[test]
+    #[cfg(unix)]
     #[allow(clippy::too_many_lines)]
     fn r42_stale_module_index_hiding_a_competing_remote_package_declines_publication() {
         let _iso = crate::analyze::helper::test_isolate_ambient_cgo_env();

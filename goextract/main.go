@@ -38,6 +38,7 @@ import (
 	"github.com/gnr8/goextract/internal/load"
 	"github.com/gnr8/goextract/internal/routes"
 	"github.com/gnr8/goextract/internal/types"
+	"golang.org/x/mod/module"
 	"golang.org/x/tools/go/packages"
 )
 
@@ -281,17 +282,22 @@ type remoteGraphModule struct {
 }
 
 type preLoadModuleGraph struct {
-	vendorMode            bool
-	vendorDirPath         string
-	vendorDirState        vendorDirKind
-	vendorModulesTxtPath  string
-	relPatternDirsDigest  string
-	relPatternDirsOK      bool
-	rootGoModPath         string
-	rootGoSumPath         string
-	goWorkPath            string
-	goWorkSumPath         string
-	mainModules           []string
+	vendorMode           bool
+	vendorDirPath        string
+	vendorDirState       vendorDirKind
+	vendorModulesTxtPath string
+	relPatternDirsDigest string
+	relPatternDirsOK     bool
+	rootGoModPath        string
+	rootGoSumPath        string
+	goWorkPath           string
+	goWorkSumPath        string
+	mainModules          []string
+	// rootRequires names every module the main module's `go.mod` requires (its root
+	// requirements), and prunedGraph whether the module graph is pruned (`go >= 1.17`, no
+	// workspace), in which case `cmd/go` resolves imports from the roots first.
+	rootRequires          map[string]bool
+	prunedGraph           bool
 	mainModuleRoots       []localModuleRoot
 	localReplaceRoots     []localModuleRoot
 	allLocalReplaceGoMods []string
@@ -829,6 +835,12 @@ func explicitGoModFlag(goflags string) (string, bool) {
 // automatic vendoring. A malformed version compares lowest; "1.14" equals "1.14.0"; a prerelease
 // precedes its release ("1.14rc1" < "1.14") but follows every earlier one ("1.22rc1" > "1.14").
 func goVersionAtLeast114(v string) bool {
+	return goVersionAtLeastMinor(v, 14)
+}
+
+// goVersionAtLeastMinor reports whether `gover.Compare(v, "1.<minor>") >= 0` (see
+// goVersionAtLeast114).
+func goVersionAtLeastMinor(v string, threshold int) bool {
 	cutInt := func(x string) (int, string, bool) {
 		i := 0
 		for i < len(x) && '0' <= x[i] && x[i] <= '9' {
@@ -885,7 +897,7 @@ func goVersionAtLeast114(v string) bool {
 	if major != 1 {
 		return major > 1
 	}
-	return minor > 14 || (minor == 14 && !prerelease)
+	return minor > threshold || (minor == threshold && !prerelease)
 }
 
 func inspectMetaFile(path string, preLoadTime time.Time) metaFileState {
@@ -1173,8 +1185,15 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 			}
 			queue = append(queue, parsed.requires...)
 			memberReplaces = append(memberReplaces, parsed.replaces...)
+			if goWorkPath == "" {
+				out.rootRequires = make(map[string]bool, len(parsed.requires))
+				for _, req := range parsed.requires {
+					out.rootRequires[req[0]] = true
+				}
+			}
 		}
 	}
+	out.prunedGraph = goWorkPath == "" && goVersionAtLeastMinor(rootGoVersion, 17)
 
 	// Match Go's exact `setDefaultBuildMod` automatic vendor detection, including `go >= 1.14`
 	// from `go.work`/`go.mod` and the `## workspace` marker check in `vendor/modules.txt`, and
@@ -1301,6 +1320,11 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 		if modPath == "" || seenMain[modPath] {
 			continue
 		}
+		// A dependency's `go.mod` may require a non-canonical version (`v1.0`); `cmd/go` selects
+		// and stores the canonical one (`v1.0.0`), so track that directory.
+		if cv := module.CanonicalVersion(modVer); cv != "" {
+			modVer = cv
+		}
 		effPath, effVer := modPath, modVer
 		if matched, ok := resolveReplace(modPath, modVer); ok {
 			if matched.isLocal {
@@ -1320,6 +1344,9 @@ func collectPreLoadModuleGraph(targetDir string, scopes packageScopes) preLoadMo
 				continue
 			}
 			effPath, effVer = matched.newMod, matched.newVer
+			if cv := module.CanonicalVersion(effVer); cv != "" {
+				effVer = cv
+			}
 		}
 		if scopes.gomodcache == "" || effPath == "" || effVer == "" || !strings.HasPrefix(effVer, "v") {
 			continue
@@ -2647,6 +2674,11 @@ func collectVerifiedLocalFiles(
 		if err != nil || bpkg.Name != pkg.Name || hasCaseInsensitiveFilenameCollision(bpkg) {
 			return false
 		}
+		// Embedding declines caching. `cmd/go` may report a package's embed patterns from a
+		// stale cached scan, so the bytes on disk decide.
+		if len(bpkg.EmbedPatterns) > 0 {
+			return false
+		}
 		gotActive := make([]string, 0, len(bpkg.GoFiles)+len(bpkg.CgoFiles))
 		gotActive = append(gotActive, bpkg.GoFiles...)
 		gotActive = append(gotActive, bpkg.CgoFiles...)
@@ -3244,9 +3276,15 @@ func verifyRemoteImportCandidates(targetDir, gomodcache string, env []string, al
 		if pkgPath == "" || pkgPath == "command-line-arguments" || pkgPath == "C" {
 			continue
 		}
+		// In a pruned module graph `cmd/go` first asks only the root requirements; when one of
+		// them provides the package it never consults any other module.
+		rootsOnly := preGraph.prunedGraph && preGraph.rootRequires[modulePathOf[pkgPath]]
 		for _, rm := range preGraph.remoteModules {
 			modPath := rm.declaredPath
 			if modPath == "" || modPath == modulePathOf[pkgPath] {
+				continue
+			}
+			if rootsOnly && !preGraph.rootRequires[modPath] {
 				continue
 			}
 			rel := ""
@@ -3299,7 +3337,6 @@ func verifyRemoteImportCandidates(targetDir, gomodcache string, env []string, al
 		for rel := range competing[modPath] {
 			cur := filepath.Clean(modDir)
 			exists := true
-			shielded := false
 			for _, seg := range strings.Split(rel, "/") {
 				if seg == "" {
 					continue
@@ -3319,19 +3356,13 @@ func verifyRemoteImportCandidates(targetDir, gomodcache string, env []string, al
 				if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 					return false
 				}
-				// A directory holding its own `go.mod` is a separate module that the module
-				// index leaves out of this one, so it is no candidate of this module.
-				switch inspectGoModManifest(filepath.Join(cur, "go.mod")).kind {
-				case metaFileInvalid:
-					return false
-				case metaFileRegular:
-					shielded = true
-				}
-				if shielded {
-					break
-				}
 			}
-			if !exists || shielded {
+			// A nested `go.mod` is deliberately no shield here: the module index leaves such a
+			// directory out, but `cmd/go` falls back to reading the directory whenever it cannot
+			// index the module (a symlink anywhere in it suffices), and then it is a candidate.
+			// Genuine module zips never contain nested modules, so this only declines caching
+			// for a hand-edited module cache.
+			if !exists {
 				continue
 			}
 			hasGo, ok := dirHasAnyGoEntry(cur)
@@ -4023,6 +4054,32 @@ func validRelSegments(rel string) ([]string, bool) {
 	return parts, true
 }
 
+// moduleCachePackageWithinItsModule reports whether no `go.mod` sits between a module-cache
+// package's directory and its module root. A `go.mod` written there afterwards makes the directory
+// a separate module that a fresh load cannot find (`no required module provides package`), while a
+// stale module index still serves it from the parent module.
+func moduleCachePackageWithinItsModule(pkg *packages.Package) bool {
+	if pkg.Module == nil || pkg.Module.Main || pkg.Module.Dir == "" || pkg.Dir == "" {
+		return true
+	}
+	modDir := filepath.Clean(pkg.Module.Dir)
+	rel, err := filepath.Rel(modDir, filepath.Clean(pkg.Dir))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	cur := modDir
+	for _, seg := range strings.Split(rel, string(os.PathSeparator)) {
+		cur = filepath.Join(cur, seg)
+		if _, err := os.Lstat(filepath.Join(cur, "go.mod")); err == nil || !os.IsNotExist(err) {
+			return false
+		}
+	}
+	return true
+}
+
 type memGoFileInfo struct {
 	name string
 	size int64
@@ -4108,6 +4165,14 @@ func verifyExternalPackagesWithGoBuild(
 				return false
 			}
 			if bpkg.Name != pkg.Name {
+				return false
+			}
+			// Embedding declines caching. A module-cache package's embed patterns can come from a
+			// stale module index, so the bytes on disk decide.
+			if len(bpkg.EmbedPatterns) > 0 {
+				return false
+			}
+			if !moduleCachePackageWithinItsModule(pkg) {
 				return false
 			}
 			gotActive := make([]string, 0, len(bpkg.GoFiles)+len(bpkg.CgoFiles))

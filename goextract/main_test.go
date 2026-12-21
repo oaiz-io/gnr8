@@ -3006,3 +3006,110 @@ func TestR40MainModulePackageUnderVendorIsNotVendorModeEvidence(t *testing.T) {
 		t.Fatal("packages under vendor/ loaded in module mode are not evidence of vendor mode")
 	}
 }
+
+func TestR43CanonicalVersionsRootsOnlyEmbedAndModuleBoundary(t *testing.T) {
+	// 1. A dependency requiring the non-canonical `v1.0` is tracked at the canonical `v1.0.0`
+	//    directory `cmd/go` selects and stores.
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	modcache := filepath.Join(root, "modcache")
+	for path, content := range map[string]string{
+		filepath.Join(app, "go.mod"): "module example.org/app\n\ngo 1.16\n\nrequire example.org/bridge v1.0.0\n",
+		filepath.Join(modcache, "cache", "download", "example.org", "bridge", "@v", "v1.0.0.mod"): "module example.org/bridge\n\ngo 1.16\n\nrequire example.org/parent v1.0\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pre := collectPreLoadModuleGraph(app, packageScopes{gowork: "off", hasGoWork: true, gomodcache: modcache, hasGoModCache: true})
+	var parentVersions []string
+	for _, rm := range pre.remoteModules {
+		if rm.declaredPath == "example.org/parent" {
+			parentVersions = append(parentVersions, rm.effVer)
+		}
+	}
+	if len(parentVersions) != 1 || parentVersions[0] != "v1.0.0" {
+		t.Fatalf("parent tracked at %v, want [v1.0.0]", parentVersions)
+	}
+	if pre.prunedGraph || !pre.rootRequires["example.org/bridge"] || pre.rootRequires["example.org/parent"] {
+		t.Fatalf("go 1.16: unpruned graph with root bridge expected, got pruned=%v roots=%v", pre.prunedGraph, pre.rootRequires)
+	}
+
+	// 2. In a pruned graph a package supplied by a root requirement is resolved from the roots
+	//    alone, so a non-root module whose path prefixes it is no competitor (no `go` call).
+	child := &packages.Package{PkgPath: "example.org/parent/child", Module: &packages.Module{Path: "example.org/parent/child"}}
+	res := &load.Result{Packages: []*packages.Package{child}}
+	pruned := preLoadModuleGraph{
+		prunedGraph:   true,
+		rootRequires:  map[string]bool{"example.org/parent/child": true},
+		remoteModules: []remoteGraphModule{{declaredPath: "example.org/parent", effPath: "example.org/parent", effVer: "v1.0.0"}},
+	}
+	noModule := t.TempDir()
+	if !verifyRemoteImportCandidates(noModule, modcache, nil, []*load.Result{res}, pruned) {
+		t.Fatal("a non-root module never competes with a root-supplied package in a pruned graph")
+	}
+	unpruned := pruned
+	unpruned.prunedGraph = false
+	if verifyRemoteImportCandidates(noModule, modcache, nil, []*load.Result{res}, unpruned) {
+		t.Fatal("an unpruned graph consults the parent, so its selection must be checked (and fails outside a module)")
+	}
+
+	// 3. Embed patterns on disk decline even when the load reported none: the parse read the
+	//    directive, but `cmd/go`'s embed scan came from a stale cache.
+	embedApp := t.TempDir()
+	if err := os.WriteFile(filepath.Join(embedApp, "go.mod"), []byte("module example.org/emb\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(embedApp, "a.go"), []byte("package emb\n\nimport _ \"embed\"\n\n//go:embed x.txt\nvar X string\n\ntype A struct{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(embedApp, "x.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+	scopes := packageScopes{includeLoadedModules: true, goroot: goroot, hasGoRoot: true, gowork: "off", hasGoWork: true, goflags: "", hasGoFlags: true}
+	embPre := collectPreLoadModuleGraph(embedApp, scopes)
+	effEnv := buildEffectiveGoEnv(scopes)
+	buildCtx, err := load.QueryBuildContext(embedApp, effEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	embRes, err := load.LoadWithEnv(embedApp, effEnv, true, ".")
+	if err != nil || len(embRes.Errors) != 0 {
+		t.Fatalf("clean load expected: %v %v", err, embRes.Errors)
+	}
+	for _, p := range embRes.Packages {
+		p.EmbedPatterns, p.EmbedFiles = nil, nil
+	}
+	_, rawHashes, _ := mergeParsedFileHashes(embRes)
+	if _, _, ok := collectVerifiedLocalFiles(embedApp, goroot, "", effEnv, buildCtx, rawHashes, loadedPackagePathsOf(embRes), scopes, embPre, embRes, embRes, []*load.Result{embRes}); ok {
+		t.Fatal("embed patterns on disk must decline caching")
+	}
+
+	// 4. A `go.mod` between a module-cache package and its module root splits it off.
+	modRoot := t.TempDir()
+	pkgDir := filepath.Join(modRoot, "a", "b")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pkg := &packages.Package{Dir: pkgDir, Module: &packages.Module{Path: "example.org/m", Dir: modRoot}}
+	if !moduleCachePackageWithinItsModule(pkg) {
+		t.Fatal("no nested go.mod: within its module")
+	}
+	if err := os.WriteFile(filepath.Join(modRoot, "a", "go.mod"), []byte("module example.org/m/a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if moduleCachePackageWithinItsModule(pkg) {
+		t.Fatal("a nested go.mod splits the package off its module")
+	}
+	if !moduleCachePackageWithinItsModule(&packages.Package{Dir: pkgDir, Module: &packages.Module{Path: "example.org/main", Main: true, Dir: modRoot}}) {
+		t.Fatal("main-module packages are not checked here")
+	}
+}
