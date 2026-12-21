@@ -9,6 +9,8 @@ must move the minor version.
 
 ## Unreleased
 
+## 0.26.1 — 2026-12-21
+
 ### Added
 
 - `gnr8 changes` supports `--markdown-output <path>`, `--json-output <path>`, and `--graph-only`
