@@ -710,18 +710,12 @@ struct PipeDrain {
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
     handle: Option<std::thread::JoinHandle<()>>,
     buf: Option<Vec<u8>>,
-    #[cfg(target_os = "linux")]
-    bytes_read: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))]
 impl PipeDrain {
     fn spawn<R: std::io::Read + Send + 'static>(pipe: Option<R>) -> std::io::Result<Self> {
         let (tx, rx) = std::sync::mpsc::channel();
-        #[cfg(target_os = "linux")]
-        let bytes_read = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        #[cfg(target_os = "linux")]
-        let counter = std::sync::Arc::clone(&bytes_read);
         let handle = std::thread::Builder::new()
             .name("gnr8-pipe-drain".to_string())
             .spawn(move || {
@@ -731,11 +725,7 @@ impl PipeDrain {
                     loop {
                         match reader.read(&mut chunk) {
                             Ok(0) => break,
-                            Ok(n) => {
-                                buf.extend_from_slice(&chunk[..n]);
-                                #[cfg(target_os = "linux")]
-                                counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-                            }
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
                             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                             Err(_) => break,
                         }
@@ -747,14 +737,7 @@ impl PipeDrain {
             rx,
             handle: Some(handle),
             buf: None,
-            #[cfg(target_os = "linux")]
-            bytes_read,
         })
-    }
-
-    #[cfg(target_os = "linux")]
-    fn bytes_read(&self) -> usize {
-        self.bytes_read.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn poll_done(&mut self, timeout: Option<Duration>) -> bool {
@@ -876,34 +859,152 @@ fn parse_linux_stat_state_and_ppid(bytes: &[u8]) -> Option<(u8, u32)> {
 }
 
 #[cfg(target_os = "linux")]
-fn parse_linux_stat_cpu_ticks(bytes: &[u8]) -> Option<u64> {
-    // After the last `)`: [0]=state, [1]=ppid, [2..=10]=pgrp..cmajflt, [11]=utime, [12]=stime.
-    let rparen = bytes.iter().rposition(|&b| b == b')')?;
-    let after = bytes.get(rparen + 1..)?;
-    let mut fields = after
-        .split(u8::is_ascii_whitespace)
-        .filter(|tok| !tok.is_empty());
-    let utime = std::str::from_utf8(fields.nth(11)?)
-        .ok()?
-        .parse::<u64>()
-        .ok()?;
-    let stime = std::str::from_utf8(fields.next()?)
-        .ok()?
-        .parse::<u64>()
-        .ok()?;
-    Some(utime.saturating_add(stime))
-}
-
-#[cfg(target_os = "linux")]
 fn linux_proc_state_and_ppid(pid: u32) -> Option<(u8, u32)> {
     let bytes = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
     parse_linux_stat_state_and_ppid(&bytes)
 }
 
 #[cfg(target_os = "linux")]
-fn linux_proc_cpu_ticks(pid: u32) -> Option<u64> {
-    let bytes = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    parse_linux_stat_cpu_ticks(&bytes)
+enum LinuxPriorSubreaper {
+    Unchanged,
+    Restore(Option<rustix::process::Pid>),
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxSubreaperState {
+    active: usize,
+    prior: LinuxPriorSubreaper,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxSubreaperGuard;
+
+#[cfg(target_os = "linux")]
+impl LinuxSubreaperGuard {
+    fn state() -> &'static std::sync::Mutex<LinuxSubreaperState> {
+        static STATE: std::sync::OnceLock<std::sync::Mutex<LinuxSubreaperState>> =
+            std::sync::OnceLock::new();
+        STATE.get_or_init(|| {
+            std::sync::Mutex::new(LinuxSubreaperState {
+                active: 0,
+                prior: LinuxPriorSubreaper::Unchanged,
+            })
+        })
+    }
+
+    /// Enable Linux `PR_SET_CHILD_SUBREAPER` while guarded Go commands are running so orphaned
+    /// grandchildren are reparented to this process rather than PID 1. Keeping reparented orphans
+    /// in our own descendant tree preserves direct `/proc/<pid>/task/<tid>/syscall` inspection
+    /// under Yama `ptrace_scope=1` (eliminating heuristics) and confines pipe-holder scans to our
+    /// own process subtree.
+    fn acquire() -> Self {
+        let mut state = Self::state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.active == 0 {
+            let prior = rustix::process::child_subreaper().ok();
+            if rustix::process::set_child_subreaper(Some(rustix::process::getpid())).is_ok() {
+                if let Some(prev) = prior {
+                    state.prior = LinuxPriorSubreaper::Restore(prev);
+                }
+            }
+        }
+        state.active = state.active.saturating_add(1);
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxSubreaperGuard {
+    fn drop(&mut self) {
+        let mut state = Self::state()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.active = state.active.saturating_sub(1);
+        if state.active == 0 {
+            let prior = std::mem::replace(&mut state.prior, LinuxPriorSubreaper::Unchanged);
+            if let LinuxPriorSubreaper::Restore(prev) = prior {
+                let _ = rustix::process::set_child_subreaper(prev);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxActiveRootPidGuard {
+    pid: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxActiveRootPidGuard {
+    fn set() -> &'static std::sync::Mutex<std::collections::BTreeSet<u32>> {
+        static ACTIVE: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<u32>>> =
+            std::sync::OnceLock::new();
+        ACTIVE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeSet::new()))
+    }
+
+    fn register(pid: u32) -> Self {
+        Self::set()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pid);
+        Self { pid: Some(pid) }
+    }
+
+    fn release(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            Self::set()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&pid);
+        }
+    }
+
+    fn snapshot_others(exclude_pid: Option<u32>) -> std::collections::BTreeSet<u32> {
+        let active = Self::set()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        active
+            .iter()
+            .copied()
+            .filter(|&pid| Some(pid) != exclude_pid)
+            .collect()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxActiveRootPidGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn reap_linux_owned_pids(owned_nonroot_pids: &std::collections::BTreeSet<u32>, after_kill: bool) {
+    if owned_nonroot_pids.is_empty() {
+        return;
+    }
+    let mut pending: Vec<rustix::process::Pid> = owned_nonroot_pids
+        .iter()
+        .filter_map(|&pid| {
+            i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+        })
+        .collect();
+    let max_attempts = if after_kill { 25 } else { 5 };
+    for attempt in 0..max_attempts {
+        pending.retain(|&raw_pid| {
+            matches!(
+                rustix::process::waitpid(Some(raw_pid), rustix::process::WaitOptions::NOHANG),
+                Ok(None)
+            )
+        });
+        if pending.is_empty() || attempt + 1 == max_attempts {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1109,6 +1210,7 @@ fn linux_proc_holds_pipe_write_end(pid: u32, pipes: &[LinuxPipeIdentity]) -> boo
     }
     let accmode = rustix::fs::OFlags::ACCMODE.bits();
     let rdonly = rustix::fs::OFlags::RDONLY.bits();
+    let cloexec = rustix::fs::OFlags::CLOEXEC.bits();
     let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
         return false;
     };
@@ -1125,10 +1227,17 @@ fn linux_proc_holds_pipe_write_end(pid: u32, pipes: &[LinuxPipeIdentity]) -> boo
         let Some(fd_name) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
+        let fd_num = fd_name.parse::<u32>().ok();
         // Read `/proc/<pid>/fdinfo/<fd>` once: Linux's `seq_show` pins a single `struct file *`
         // while formatting `flags:`, `mnt_id:`, and `ino:`, eliminating any TOCTOU window where a
         // sibling closes our `O_RDONLY` read end and reuses that fd number for an unrelated write.
+        // Skip `fd >= 3` with `O_CLOEXEC` set so a concurrent thread's `fork()` between
+        // `pipe2(O_CLOEXEC)` and parent `close(write_end)` before `execve()` is never mistaken
+        // for a pipe-owning descendant.
         if let Some(info) = linux_fdinfo(&format!("/proc/{pid}/fdinfo/{fd_name}")) {
+            if fd_num.is_some_and(|fd| fd >= 3) && (info.flags & cloexec) != 0 {
+                continue;
+            }
             if (info.flags & accmode) != rdonly
                 && pipes
                     .iter()
@@ -1146,32 +1255,21 @@ fn collect_linux_pipe_holder_pids(
     pipes: &[LinuxPipeIdentity],
     self_pid: u32,
     owner_uid: u32,
+    my_root_pid: Option<u32>,
     skip_pids: &std::collections::BTreeSet<u32>,
 ) -> Vec<u32> {
-    use std::os::unix::fs::MetadataExt as _;
-
     if pipes.is_empty() {
         return Vec::new();
     }
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
+    // Because `LinuxSubreaperGuard` sets `PR_SET_CHILD_SUBREAPER` before spawning `cmd`, every
+    // living or reparented descendant of the command remains inside `self_pid`'s own process
+    // subtree. Prune `skip_pids` and other concurrent guarded commands' root PIDs so parallel
+    // threads never inspect or interfere with each other's subprocess trees.
+    let mut prune = LinuxActiveRootPidGuard::snapshot_others(my_root_pid);
+    prune.extend(skip_pids.iter().copied());
     let mut holders = Vec::new();
-    for entry in entries.flatten() {
-        let Some(pid) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        if pid == self_pid || skip_pids.contains(&pid) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.uid() != owner_uid {
+    for pid in collect_linux_descendants_from_roots(&[self_pid], owner_uid, &prune) {
+        if pid == self_pid || prune.contains(&pid) {
             continue;
         }
         if linux_proc_holds_pipe_write_end(pid, pipes) {
@@ -1207,13 +1305,17 @@ fn build_linux_uid_ppid_map(owner_uid: u32) -> std::collections::BTreeMap<u32, u
 }
 
 #[cfg(target_os = "linux")]
-fn collect_linux_descendants_from_roots(roots: &[u32], owner_uid: u32) -> Vec<u32> {
+fn collect_linux_descendants_from_roots(
+    roots: &[u32],
+    owner_uid: u32,
+    prune_pids: &std::collections::BTreeSet<u32>,
+) -> Vec<u32> {
     let mut seen = std::collections::BTreeSet::new();
     let mut order = Vec::new();
     let mut queue = std::collections::VecDeque::new();
     let mut missing_children_file = false;
     for &root in roots {
-        if seen.insert(root) {
+        if !prune_pids.contains(&root) && seen.insert(root) {
             queue.push_back(root);
         }
     }
@@ -1228,7 +1330,7 @@ fn collect_linux_descendants_from_roots(roots: &[u32], owner_uid: u32) -> Vec<u3
                 Ok(children) => {
                     for tok in children.split_whitespace() {
                         if let Ok(cpid) = tok.parse::<u32>() {
-                            if seen.insert(cpid) {
+                            if !prune_pids.contains(&cpid) && seen.insert(cpid) {
                                 queue.push_back(cpid);
                             }
                         }
@@ -1250,18 +1352,12 @@ fn collect_linux_descendants_from_roots(roots: &[u32], owner_uid: u32) -> Vec<u3
     }
     if missing_children_file {
         let ppid_map = build_linux_uid_ppid_map(owner_uid);
-        return collect_descendants_from_ppid_map(roots, &ppid_map);
+        return collect_descendants_from_ppid_map(roots, &ppid_map)
+            .into_iter()
+            .filter(|pid| !prune_pids.contains(pid))
+            .collect();
     }
     order
-}
-
-#[cfg(target_os = "linux")]
-struct LinuxFifoScan {
-    indicators: std::collections::BTreeSet<LinuxFifoIndicator>,
-    /// Monitored processes that have a sleeping (`S`) thread whose `wchan` is unreadable/`"0"` and
-    /// whose `/proc/<pid>/task/<tid>/syscall` returned `EPERM` (e.g. a reparented pipe-write orphan
-    /// under Yama `ptrace_scope=1`), mapped to their current process CPU ticks (`utime + stime`).
-    inaccessible_sleeping_pids: std::collections::BTreeMap<u32, u64>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1270,13 +1366,12 @@ fn find_linux_fifo_indicators(
     pids: &[u32],
     self_inherited_fifos: &std::collections::BTreeSet<(u32, u64, u64, u32)>,
     allow_wchan: bool,
-) -> LinuxFifoScan {
+) -> std::collections::BTreeSet<LinuxFifoIndicator> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 
     let accmode = rustix::fs::OFlags::ACCMODE.bits();
     let mut indicators = std::collections::BTreeSet::new();
-    let mut inaccessible_sleeping_pids = std::collections::BTreeMap::new();
     for &pid in pids {
         // 1. Detect already-opened named FIFOs (e.g. idle writer `exec 3<>blocked.go`, where
         //    `open()` completes immediately and Go waits in `ep_poll` for data).
@@ -1325,14 +1420,12 @@ fn find_linux_fifo_indicators(
         }
 
         // 2. Detect threads blocked inside `fifo_open` (`wait_for_partner` / `fifo_open`), or when
-        //    `wchan` is unreadable/`"0"`, interruptible sleep (`S`) stuck in `open`/`openat`/`openat2`
-        //    (or returning `EPERM` on `syscall`, as happens for reparented orphans under Yama
-        //    `ptrace_scope=1`).
+        //    `wchan` is unreadable/`"0"`, interruptible sleep (`S`) stuck in `open`/`openat`/`openat2`.
+        //    Because `LinuxSubreaperGuard` keeps all reparented descendants inside our own process
+        //    tree, `/proc/<pid>/task/<tid>/syscall` stays readable even under Yama `ptrace_scope=1`.
         let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
             continue;
         };
-        let mut has_running_task = false;
-        let mut has_inaccessible_sleep = false;
         for entry in tasks.flatten() {
             let Some(tid) = entry
                 .file_name()
@@ -1352,47 +1445,28 @@ fn find_linux_fifo_indicators(
                 continue;
             }
             if wchan_trimmed.is_empty() || wchan_trimmed == "0" {
-                match linux_task_state(pid, tid) {
-                    Some(b'R') => {
-                        has_running_task = true;
-                        continue;
-                    }
-                    Some(b'S') => {}
-                    _ => continue,
+                if linux_task_state(pid, tid) != Some(b'S') {
+                    continue;
                 }
-                match std::fs::read_to_string(entry.path().join("syscall")) {
-                    Ok(syscall_text) => {
-                        if let Some((nr, arg0, arg1, sp, pc)) =
-                            parse_linux_open_syscall_signature(&syscall_text)
-                        {
-                            indicators.insert(LinuxFifoIndicator::OpenSyscall {
-                                pid,
-                                tid,
-                                nr,
-                                arg0,
-                                arg1,
-                                sp,
-                                pc,
-                            });
-                        }
+                if let Ok(syscall_text) = std::fs::read_to_string(entry.path().join("syscall")) {
+                    if let Some((nr, arg0, arg1, sp, pc)) =
+                        parse_linux_open_syscall_signature(&syscall_text)
+                    {
+                        indicators.insert(LinuxFifoIndicator::OpenSyscall {
+                            pid,
+                            tid,
+                            nr,
+                            arg0,
+                            arg1,
+                            sp,
+                            pc,
+                        });
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                        has_inaccessible_sleep = true;
-                    }
-                    Err(_) => {}
                 }
             }
         }
-        if has_inaccessible_sleep && !has_running_task {
-            if let Some(cpu_ticks) = linux_proc_cpu_ticks(pid) {
-                inaccessible_sleeping_pids.insert(pid, cpu_ticks);
-            }
-        }
     }
-    LinuxFifoScan {
-        indicators,
-        inaccessible_sleeping_pids,
-    }
+    indicators
 }
 
 #[cfg(target_os = "linux")]
@@ -1419,6 +1493,7 @@ fn terminate_linux_process_trees(
     pipes: &[LinuxPipeIdentity],
     self_pid: u32,
     owner_uid: u32,
+    owned_nonroot_pids: &mut std::collections::BTreeSet<u32>,
 ) {
     let root_pid = (!child_reaped).then_some(child.id());
     let empty_skip = std::collections::BTreeSet::new();
@@ -1431,9 +1506,10 @@ fn terminate_linux_process_trees(
             pipes,
             self_pid,
             owner_uid,
+            root_pid,
             &empty_skip,
         ));
-        collect_linux_descendants_from_roots(&roots, owner_uid)
+        collect_linux_descendants_from_roots(&roots, owner_uid, &empty_skip)
     };
 
     // Freeze all owned trees (direct descendants + verified pipe write-end holders) top-down
@@ -1468,6 +1544,7 @@ fn terminate_linux_process_trees(
         if linux_pid_is_owned(pid, root_pid, pipes, &owned_set, self_pid) {
             signal_unix_pid(pid, rustix::process::Signal::KILL);
             killed.insert(pid);
+            owned_nonroot_pids.insert(pid);
         }
     }
     if let Some(rp) = root_pid {
@@ -1489,6 +1566,7 @@ fn finish_linux_drains_after_kill(
     pipes: &[LinuxPipeIdentity],
     self_pid: u32,
     owner_uid: u32,
+    owned_nonroot_pids: &mut std::collections::BTreeSet<u32>,
 ) {
     let empty_skip = std::collections::BTreeSet::new();
     for _ in 0..50 {
@@ -1497,11 +1575,12 @@ fn finish_linux_drains_after_kill(
         if out_done && err_done {
             return;
         }
-        let stragglers = collect_linux_pipe_holder_pids(pipes, self_pid, owner_uid, &empty_skip);
+        let stragglers =
+            collect_linux_pipe_holder_pids(pipes, self_pid, owner_uid, None, &empty_skip);
         if stragglers.is_empty() {
             continue;
         }
-        let all = collect_linux_descendants_from_roots(&stragglers, owner_uid);
+        let all = collect_linux_descendants_from_roots(&stragglers, owner_uid, &empty_skip);
         let all_set: std::collections::BTreeSet<u32> = all.iter().copied().collect();
         let mut actually_stopped = std::collections::BTreeSet::new();
         for &pid in &all {
@@ -1515,6 +1594,7 @@ fn finish_linux_drains_after_kill(
             if linux_pid_is_owned(pid, None, pipes, &all_set, self_pid) {
                 signal_unix_pid(pid, rustix::process::Signal::KILL);
                 killed.insert(pid);
+                owned_nonroot_pids.insert(pid);
             }
         }
         for pid in actually_stopped {
@@ -1533,6 +1613,7 @@ fn run_command_with_linux_fifo_guard_inner(
 ) -> Result<std::process::Output, CoreError> {
     use std::os::fd::AsRawFd;
 
+    let _subreaper = LinuxSubreaperGuard::acquire();
     let self_pid = std::process::id();
     let owner_uid = store::current_euid();
     let self_inherited_fifos = collect_linux_self_inherited_fifos();
@@ -1543,6 +1624,9 @@ fn run_command_with_linux_fifo_guard_inner(
     let mut child = cmd
         .spawn()
         .map_err(|source| CoreError::GoToolchainMissing { source })?;
+    let root_child_pid = child.id();
+    let mut active_root_guard = LinuxActiveRootPidGuard::register(root_child_pid);
+    let mut owned_nonroot_pids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
 
     let mut pipe_ids = Vec::with_capacity(2);
     for raw_fd in [
@@ -1569,7 +1653,16 @@ fn run_command_with_linux_fifo_guard_inner(
     let mut stdout_drain = match PipeDrain::spawn(child.stdout.take()) {
         Ok(drain) => drain,
         Err(source) => {
-            terminate_linux_process_trees(&mut child, false, &pipe_ids, self_pid, owner_uid);
+            terminate_linux_process_trees(
+                &mut child,
+                false,
+                &pipe_ids,
+                self_pid,
+                owner_uid,
+                &mut owned_nonroot_pids,
+            );
+            active_root_guard.release();
+            reap_linux_owned_pids(&owned_nonroot_pids, true);
             return Err(CoreError::Io {
                 message: format!("failed to spawn stdout drain thread for Go subprocess: {source}"),
             });
@@ -1578,18 +1671,26 @@ fn run_command_with_linux_fifo_guard_inner(
     let mut stderr_drain = match PipeDrain::spawn(child.stderr.take()) {
         Ok(drain) => drain,
         Err(source) => {
-            terminate_linux_process_trees(&mut child, false, &pipe_ids, self_pid, owner_uid);
+            terminate_linux_process_trees(
+                &mut child,
+                false,
+                &pipe_ids,
+                self_pid,
+                owner_uid,
+                &mut owned_nonroot_pids,
+            );
+            active_root_guard.release();
             let _ = stdout_drain.finish_blocking();
+            reap_linux_owned_pids(&owned_nonroot_pids, true);
             return Err(CoreError::Io {
                 message: format!("failed to spawn stderr drain thread for Go subprocess: {source}"),
             });
         }
     };
 
+    let empty_prune = std::collections::BTreeSet::new();
     let mut exit_status: Option<std::process::ExitStatus> = None;
     let mut streaks: std::collections::BTreeMap<LinuxFifoIndicator, u8> =
-        std::collections::BTreeMap::new();
-    let mut reparented_stalls: std::collections::BTreeMap<u32, (u64, usize, std::time::Instant)> =
         std::collections::BTreeMap::new();
     let mut cached_pipe_holders: Vec<u32> = Vec::new();
     let mut last_pipe_scan = std::time::Instant::now();
@@ -1599,19 +1700,28 @@ fn run_command_with_linux_fifo_guard_inner(
         if exit_status.is_none() {
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    active_root_guard.release();
                     exit_status = Some(status);
                 }
                 Err(source) => {
                     terminate_linux_process_trees(
-                        &mut child, false, &pipe_ids, self_pid, owner_uid,
+                        &mut child,
+                        false,
+                        &pipe_ids,
+                        self_pid,
+                        owner_uid,
+                        &mut owned_nonroot_pids,
                     );
+                    active_root_guard.release();
                     finish_linux_drains_after_kill(
                         &mut stdout_drain,
                         &mut stderr_drain,
                         &pipe_ids,
                         self_pid,
                         owner_uid,
+                        &mut owned_nonroot_pids,
                     );
+                    reap_linux_owned_pids(&owned_nonroot_pids, true);
                     return Err(CoreError::GoToolchainMissing { source });
                 }
                 Ok(None) => {}
@@ -1621,6 +1731,7 @@ fn run_command_with_linux_fifo_guard_inner(
         if let Some(status) = exit_status {
             let wait = Some(Duration::from_millis(2));
             if stdout_drain.poll_done(wait) && stderr_drain.poll_done(wait) {
+                reap_linux_owned_pids(&owned_nonroot_pids, false);
                 return Ok(std::process::Output {
                     status,
                     stdout: stdout_drain.take_bytes(),
@@ -1633,45 +1744,56 @@ fn run_command_with_linux_fifo_guard_inner(
         }
 
         let direct_descendants = if exit_status.is_none() {
-            collect_linux_descendants_from_roots(&[child.id()], owner_uid)
+            collect_linux_descendants_from_roots(&[root_child_pid], owner_uid, &empty_prune)
         } else {
             Vec::new()
         };
         let direct_set: std::collections::BTreeSet<u32> =
             direct_descendants.iter().copied().collect();
+        for &pid in &direct_descendants {
+            if pid != root_child_pid {
+                owned_nonroot_pids.insert(pid);
+            }
+        }
 
-        // While the direct child is running, throttle full `/proc` scans for reparented pipe
-        // write-end holders to once per 500ms (skipping direct descendants already tracked above)
-        // so normal builds pay negligible CPU; once the direct child exits with open pipes, scan
-        // immediately so orphaned writers are caught without delay.
+        // Scan `self_pid`'s other descendants for reparented pipe write-end holders: throttled
+        // while the direct child is running, and immediate once the direct child exits with open
+        // pipes so orphaned writers are caught without delay.
         let pipe_scan_interval = if exit_status.is_some() {
             if cached_pipe_holders.is_empty() {
                 Duration::ZERO
             } else {
-                Duration::from_millis(100)
+                Duration::from_millis(50)
             }
         } else {
-            Duration::from_millis(500)
+            Duration::from_millis(250)
         };
         if last_pipe_scan.elapsed() >= pipe_scan_interval {
-            cached_pipe_holders =
-                collect_linux_pipe_holder_pids(&pipe_ids, self_pid, owner_uid, &direct_set);
+            cached_pipe_holders = collect_linux_pipe_holder_pids(
+                &pipe_ids,
+                self_pid,
+                owner_uid,
+                exit_status.is_none().then_some(root_child_pid),
+                &direct_set,
+            );
             last_pipe_scan = std::time::Instant::now();
         }
         let mut monitored = direct_descendants;
         if !cached_pipe_holders.is_empty() {
-            let orphan_tree = collect_linux_descendants_from_roots(&cached_pipe_holders, owner_uid);
+            let orphan_tree =
+                collect_linux_descendants_from_roots(&cached_pipe_holders, owner_uid, &direct_set);
             for pid in orphan_tree {
                 if !direct_set.contains(&pid) {
+                    owned_nonroot_pids.insert(pid);
                     monitored.push(pid);
                 }
             }
         }
 
-        let scan = find_linux_fifo_indicators(&monitored, &self_inherited_fifos, allow_wchan);
+        let indicators = find_linux_fifo_indicators(&monitored, &self_inherited_fifos, allow_wchan);
         let mut next_streaks = std::collections::BTreeMap::new();
         let mut triggered = false;
-        for ind in scan.indicators {
+        for ind in indicators {
             let count = streaks.get(&ind).copied().unwrap_or(0).saturating_add(1);
             if count >= ind.required_consecutive_polls() {
                 triggered = true;
@@ -1680,33 +1802,6 @@ fn run_command_with_linux_fifo_guard_inner(
         }
         streaks = next_streaks;
 
-        // Under Yama `ptrace_scope=1` without readable `wchan`, a reparented pipe-write orphan
-        // blocked in `fifo_open` returns `EPERM` on `/proc/<pid>/task/<tid>/syscall` while staying
-        // in state `S` with zero CPU progress and zero stdout/stderr bytes produced.
-        let total_pipe_bytes = stdout_drain
-            .bytes_read()
-            .wrapping_add(stderr_drain.bytes_read());
-        let mut next_stalls = std::collections::BTreeMap::new();
-        for (pid, cpu_ticks) in scan.inaccessible_sleeping_pids {
-            let is_reparented = exit_status.is_some() || !direct_set.contains(&pid);
-            if !is_reparented {
-                continue;
-            }
-            let first_seen = match reparented_stalls.get(&pid) {
-                Some(&(prev_ticks, prev_bytes, started))
-                    if prev_ticks == cpu_ticks && prev_bytes == total_pipe_bytes =>
-                {
-                    if started.elapsed() >= Duration::from_millis(250) {
-                        triggered = true;
-                    }
-                    started
-                }
-                _ => std::time::Instant::now(),
-            };
-            next_stalls.insert(pid, (cpu_ticks, total_pipe_bytes, first_seen));
-        }
-        reparented_stalls = next_stalls;
-
         if triggered {
             terminate_linux_process_trees(
                 &mut child,
@@ -1714,19 +1809,23 @@ fn run_command_with_linux_fifo_guard_inner(
                 &pipe_ids,
                 self_pid,
                 owner_uid,
+                &mut owned_nonroot_pids,
             );
+            active_root_guard.release();
             finish_linux_drains_after_kill(
                 &mut stdout_drain,
                 &mut stderr_drain,
                 &pipe_ids,
                 self_pid,
                 owner_uid,
+                &mut owned_nonroot_pids,
             );
+            reap_linux_owned_pids(&owned_nonroot_pids, true);
             return Err(fifo_blocked_config_error());
         }
 
         std::thread::sleep(Duration::from_millis(fifo_guard_sleep_ms(
-            !streaks.is_empty() || !reparented_stalls.is_empty(),
+            !streaks.is_empty(),
             poll_count,
         )));
         poll_count = poll_count.saturating_add(1);
@@ -9019,37 +9118,104 @@ mod tests {
             let _ = reuse_sibling.kill();
             let _ = reuse_sibling.wait();
 
-            // 2. Reparented FIFO reader when `wchan` is unreadable (`allow_wchan = false`, where
-            //    `/proc/<orphan>/task/<tid>/syscall` returns `EPERM` under `ptrace_scope=1`): must
-            //    terminate cleanly with `CoreError::Config` and leave no live orphan.
-            let orphan_pid_file = root.join("orphan-no-wchan.pid");
-            let mut orphan_cmd = std::process::Command::new("/bin/sh");
-            orphan_cmd.arg("-c").arg(format!(
-                "/bin/cat \"{}\" &\necho $! > \"{}\"\nexit 0\n",
-                fifo.display(),
-                orphan_pid_file.display()
+            // 2. Reparented FIFO reader (both single-fork and double-fork) when `wchan` is
+            //    unreadable (`allow_wchan = false`): because `LinuxSubreaperGuard` sets
+            //    `PR_SET_CHILD_SUBREAPER`, reparented orphans stay in our process tree so
+            //    `/proc/<orphan>/task/<tid>/syscall` remains readable under Yama `ptrace_scope=1`,
+            //    terminates cleanly with `CoreError::Config`, and reaps the orphan cleanly.
+            //    Also run concurrent benign guarded commands in a sibling thread to verify zero
+            //    cross-thread pipe-ownership or teardown interference.
+            let stop_sibling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_flag = std::sync::Arc::clone(&stop_sibling);
+            let sibling_thread = std::thread::spawn(move || {
+                while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut ok_cmd = std::process::Command::new("/bin/echo");
+                    ok_cmd.arg("concurrent-ok");
+                    let out = super::super::run_command_with_fifo_guard(ok_cmd)
+                        .expect("concurrent benign guarded command must not fail during FIFO kill");
+                    assert!(out.status.success());
+                    assert_eq!(out.stdout, b"concurrent-ok\n");
+                }
+            });
+            for (label, script_tpl) in [
+                (
+                    "single-fork",
+                    format!(
+                        "/bin/cat \"{}\" &\necho $! > \"{}\"\nexit 0\n",
+                        fifo.display(),
+                        root.join("orphan-single.pid").display()
+                    ),
+                ),
+                (
+                    "double-fork",
+                    format!(
+                        "(/bin/cat \"{}\" &\necho $! > \"{}\") &\nexit 0\n",
+                        fifo.display(),
+                        root.join("orphan-double.pid").display()
+                    ),
+                ),
+            ] {
+                let pid_file = if label == "single-fork" {
+                    root.join("orphan-single.pid")
+                } else {
+                    root.join("orphan-double.pid")
+                };
+                let mut orphan_cmd = std::process::Command::new("/bin/sh");
+                orphan_cmd.arg("-c").arg(script_tpl);
+                let err = super::super::run_command_with_linux_fifo_guard_inner(orphan_cmd, false)
+                    .expect_err(
+                        "reparented FIFO reader without wchan must return CoreError::Config",
+                    );
+                assert!(
+                    matches!(err, crate::CoreError::Config { .. }),
+                    "{label}: {err:?}"
+                );
+                if let Ok(pid_str) = std::fs::read_to_string(&pid_file) {
+                    if let Ok(orphan_pid) = pid_str.trim().parse::<u32>() {
+                        assert!(
+                            !std::path::Path::new(&format!("/proc/{orphan_pid}")).exists(),
+                            "{label}: reparented no-wchan orphan PID {orphan_pid} must be killed and reaped"
+                        );
+                    }
+                }
+            }
+            stop_sibling.store(true, std::sync::atomic::Ordering::Relaxed);
+            sibling_thread.join().expect("sibling thread panicked");
+
+            // 3. A quiet reparented child that sleeps silently (no CPU, no pipe bytes) before
+            //    writing output MUST NOT be falsely classified as a FIFO reader even when
+            //    `allow_wchan = false` under `ptrace_scope=1`.
+            let quiet_pid_file = root.join("quiet-orphan.pid");
+            let mut quiet_orphan_cmd = std::process::Command::new("/bin/sh");
+            quiet_orphan_cmd.arg("-c").arg(format!(
+                "(sleep 0.6; echo done) &\necho $! > \"{}\"\nexit 0\n",
+                quiet_pid_file.display()
             ));
-            let err = super::super::run_command_with_linux_fifo_guard_inner(orphan_cmd, false)
-                .expect_err("reparented FIFO reader without wchan must return CoreError::Config");
-            assert!(matches!(err, crate::CoreError::Config { .. }), "{err:?}");
-            if let Ok(pid_str) = std::fs::read_to_string(&orphan_pid_file) {
-                if let Ok(orphan_pid) = pid_str.trim().parse::<u32>() {
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+            let quiet_out =
+                super::super::run_command_with_linux_fifo_guard_inner(quiet_orphan_cmd, false)
+                    .expect("quiet reparented process without wchan must succeed");
+            assert!(quiet_out.status.success());
+            assert_eq!(quiet_out.stdout, b"done\n");
+            if let Ok(pid_str) = std::fs::read_to_string(&quiet_pid_file) {
+                if let Ok(quiet_pid) = pid_str.trim().parse::<u32>() {
                     assert!(
-                        !std::path::Path::new(&format!("/proc/{orphan_pid}")).exists()
-                            || super::super::linux_proc_state_and_ppid(orphan_pid)
-                                .is_some_and(|(s, _)| s == b'Z'),
-                        "reparented no-wchan orphan PID {orphan_pid} must not survive teardown"
+                        !std::path::Path::new(&format!("/proc/{quiet_pid}")).exists(),
+                        "quiet reparented orphan PID {quiet_pid} must be reaped after normal exit"
                     );
                 }
             }
 
-            // 3. Parse `/proc/self/stat` CPU ticks and verify a normal guarded sleep completes
-            //    cleanly with minimal polling overhead.
-            assert!(
-                super::super::linux_proc_cpu_ticks(std::process::id()).is_some(),
-                "/proc/self/stat CPU ticks must parse"
-            );
+            // 4. Verify `LinuxSubreaperGuard` enables `PR_SET_CHILD_SUBREAPER` while held and a
+            //    normal guarded sleep completes cleanly.
+            {
+                let _guard = super::super::LinuxSubreaperGuard::acquire();
+                assert!(
+                    rustix::process::child_subreaper()
+                        .expect("get subreaper")
+                        .is_some(),
+                    "PR_SET_CHILD_SUBREAPER must be active while LinuxSubreaperGuard is held"
+                );
+            }
             let mut sleep_cmd = std::process::Command::new("/bin/sh");
             sleep_cmd.args(["-c", "sleep 0.3; echo ok"]);
             let out = super::super::run_command_with_fifo_guard(sleep_cmd)

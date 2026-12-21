@@ -3145,7 +3145,7 @@ fn collect_go_pattern_covered_dirs(
             false,
         ));
     }
-    let rep_shadowed_by_main = |mod_path: &str, is_main: bool| -> bool {
+    let cand_shadowed_by_main = |cand: &str, is_main: bool| -> bool {
         if is_main {
             return false;
         }
@@ -3153,10 +3153,33 @@ fn collect_go_pattern_covered_dirs(
             return false;
         };
         let prefix = format!("{main_mod}/");
-        let Some(sub) = mod_path.strip_prefix(&prefix) else {
+        let Some(sub) = cand.strip_prefix(&prefix) else {
             return false;
         };
-        !sub.is_empty() && main_dir.join(sub).is_dir()
+        if sub.is_empty() {
+            return false;
+        }
+        // Match `cmd/go`'s per-directory main-module shadowing for wildcard patterns:
+        // a candidate directory under a local replacement is shadowed only when every segment
+        // from `main_dir` down to `main_dir/sub` is a real non-symlink directory not inside a
+        // nested `go.mod` submodule.
+        let mut cur = main_dir.clone();
+        for seg in sub.split('/') {
+            if seg.is_empty() {
+                return false;
+            }
+            cur.push(seg);
+            let Ok(lmeta) = std::fs::symlink_metadata(&cur) else {
+                return false;
+            };
+            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
+                return false;
+            }
+            if cur.join("go.mod").is_file() {
+                return false;
+            }
+        }
+        true
     };
 
     let default_patterns = ["./..."];
@@ -3235,6 +3258,9 @@ fn collect_go_pattern_covered_dirs(
                         } else {
                             format!("{mod_path}/{rel_key}")
                         };
+                        if cand_shadowed_by_main(&cand, *is_main) {
+                            return false;
+                        }
                         match_go_wildcard_pattern(pat, &cand)
                     });
                 } else {
@@ -3245,10 +3271,7 @@ fn collect_go_pattern_covered_dirs(
                 }
                 continue;
             }
-            if pat.contains("...")
-                && pattern_may_match_module(pat, mod_path)
-                && !rep_shadowed_by_main(mod_path, *is_main)
-            {
+            if pat.contains("...") && pattern_may_match_module(pat, mod_path) {
                 walk_matching(&mut covered, mod_dir, mod_dir, &|dir| {
                     let Ok(rel) = dir.strip_prefix(mod_dir) else {
                         return false;
@@ -3259,6 +3282,9 @@ fn collect_go_pattern_covered_dirs(
                     } else {
                         format!("{mod_path}/{rel_key}")
                     };
+                    if cand_shadowed_by_main(&cand, *is_main) {
+                        return false;
+                    }
                     match_go_wildcard_pattern(pat, &cand)
                 });
             }
@@ -3509,6 +3535,10 @@ fn verify_go_gin_cache_bracket(
                 .map(|c| normalize_lexical_go_path(&c));
             let mut declared_rep_roots: std::collections::HashSet<PathBuf> =
                 std::collections::HashSet::new();
+            declared_rep_roots.insert(norm_scope.clone());
+            if let Some(cs) = canon_scope.as_ref() {
+                declared_rep_roots.insert(cs.clone());
+            }
             for rep in &after.all_local_replacements {
                 let nr = normalize_lexical_go_path(&rep.dir);
                 if let Ok(cr) = std::fs::canonicalize(&nr) {
@@ -3560,6 +3590,26 @@ fn verify_go_gin_cache_bracket(
                         let rep_mod = rep.dir.join("go.mod");
                         if rep_mod.is_file() && !path_reported(&rep_mod) {
                             return None;
+                        }
+                        // Also reject any loaded package directory inside an undeclared nested
+                        // `go.mod` submodule beneath this local replacement root.
+                        let rep_base = if norm.starts_with(&rep_norm) {
+                            &rep_norm
+                        } else {
+                            rep_canon.as_deref().unwrap_or(&rep_norm)
+                        };
+                        let mut cur = if norm.starts_with(rep_base) {
+                            norm.clone()
+                        } else {
+                            canon.clone().unwrap_or_else(|| norm.clone())
+                        };
+                        while cur != *rep_base && cur.starts_with(rep_base) {
+                            if cur.join("go.mod").is_file() && !declared_rep_roots.contains(&cur) {
+                                return None;
+                            }
+                            if !cur.pop() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -23611,6 +23661,141 @@ func (s Server) create(c *gin.Context) {
             base_rt_vars(),
             store_dir,
             "zero-import package main warm Store invalidates on GOROOT/src/runtime FIFO",
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn go_gin_r32_overlapping_replace_subpackage_and_external_nested_go_mod_boundary() {
+        let root = std::env::temp_dir().join(format!(
+            "gnr8-go-r32-overlap-nested-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        ));
+        let core = root.join("core");
+        let ext = root.join("ext");
+        std::fs::create_dir_all(core.join("sub")).expect("mkdir core/sub");
+        std::fs::create_dir_all(ext.join("nested")).expect("mkdir ext/nested");
+        let root = std::fs::canonicalize(&root).expect("canon");
+        let core = root.join("core");
+        let ext = root.join("ext");
+
+        std::fs::write(
+            core.join("go.mod"),
+            "module example.org/p\n\ngo 1.22\n\nrequire example.org/p/sub v0.0.0\n\nreplace example.org/p/sub => ../ext\n",
+        )
+        .expect("core go.mod");
+        std::fs::write(core.join("p.go"), "package p\n").expect("p.go");
+        std::fs::write(ext.join("go.mod"), "module example.org/p/sub\n\ngo 1.22\n")
+            .expect("ext go.mod");
+        std::fs::write(ext.join("x.go"), "package sub\n").expect("ext/x.go");
+        std::fs::write(ext.join("nested/y.go"), "package nested\n").expect("ext/nested/y.go");
+
+        let cx = Cx::new(core.clone());
+        let surface = super::go_gin_scope_surface_with(&core, &cx, true).expect("surface");
+        let covered = super::collect_go_pattern_covered_dirs(
+            &core,
+            &surface,
+            &["example.org/p/...".to_string()],
+            &["example.org/p/...".to_string()],
+        );
+        let norm_ext = super::normalize_lexical_go_path(&ext);
+        let norm_ext_nested = super::normalize_lexical_go_path(&ext.join("nested"));
+        assert!(
+            !covered.contains(&norm_ext),
+            "empty core/sub must shadow ../ext itself in wildcard coverage"
+        );
+        assert!(
+            covered.contains(&norm_ext_nested),
+            "empty core/sub must NOT shadow unshadowed ../ext/nested subpackage"
+        );
+
+        // Creating empty `core/sub/nested` shadows `../ext/nested` per directory.
+        std::fs::create_dir_all(core.join("sub/nested")).expect("mkdir core/sub/nested");
+        let covered_shadowed = super::collect_go_pattern_covered_dirs(
+            &core,
+            &surface,
+            &["example.org/p/...".to_string()],
+            &["example.org/p/...".to_string()],
+        );
+        assert!(!covered_shadowed.contains(&norm_ext_nested));
+        std::fs::remove_dir(core.join("sub/nested")).expect("rmdir core/sub/nested");
+
+        // Adding a nested `core/sub/go.mod` stops `core/sub` from shadowing `../ext`.
+        std::fs::write(
+            core.join("sub/go.mod"),
+            "module example.org/nested\n\ngo 1.22\n",
+        )
+        .expect("nested core/sub/go.mod");
+        let covered_unshadowed = super::collect_go_pattern_covered_dirs(
+            &core,
+            &surface,
+            &["example.org/p/...".to_string()],
+            &["example.org/p/...".to_string()],
+        );
+        assert!(covered_unshadowed.contains(&norm_ext));
+        assert!(covered_unshadowed.contains(&norm_ext_nested));
+        std::fs::remove_file(core.join("sub/go.mod")).expect("rm core/sub/go.mod");
+
+        // 2. Restored nested `go.mod` inside an external replacement `../ext/nested/go.mod` must
+        //    cause `verify_go_gin_cache_bracket` to decline caching when `../ext/nested` was loaded
+        //    while `../ext/nested/go.mod` was temporarily absent.
+        std::fs::write(
+            ext.join("nested/go.mod"),
+            "module example.org/extnested\n\ngo 1.22\n",
+        )
+        .expect("ext/nested/go.mod");
+        let before = super::go_gin_scope_surface_with(&core, &cx, true).expect("before");
+        let before_pattern_dirs = super::relative_pattern_dir_presence_digest(
+            &core,
+            &["example.org/p/...".to_string()],
+            &["example.org/p/...".to_string()],
+        )
+        .expect("before pattern dirs");
+        let pre_reps = super::snapshot_external_replacement_digests(&before, &cx.project_root)
+            .expect("pre rep digests");
+        let sha = |p: &std::path::Path| {
+            let bytes = std::fs::read(p).expect("read");
+            crate::analyze::helper::ParsedLocalFileDigest {
+                path: p.to_string_lossy().into_owned(),
+                sha256: super::sha256_hex(&bytes),
+            }
+        };
+        let reported = vec![
+            sha(&core.join("go.mod")),
+            sha(&core.join("p.go")),
+            sha(&ext.join("go.mod")),
+            sha(&ext.join("nested/y.go")),
+        ];
+        let bracket = super::verify_go_gin_cache_bracket(
+            &core,
+            &cx,
+            &before,
+            &before_pattern_dirs,
+            Some(&pre_reps),
+            "example.org/p",
+            &["example.org/p".to_string(), "example.org/p/sub".to_string()],
+            &[
+                core.to_string_lossy().into_owned(),
+                ext.join("nested").to_string_lossy().into_owned(),
+            ],
+            &[
+                "example.org/p".to_string(),
+                "example.org/p/sub/nested".to_string(),
+            ],
+            &reported,
+            &[],
+            false,
+            &["example.org/p/...".to_string()],
+            &["example.org/p/...".to_string()],
+        );
+        assert!(
+            bracket.is_none(),
+            "loaded package dir inside undeclared nested external replacement go.mod must decline caching"
         );
 
         let _ = std::fs::remove_dir_all(&root);

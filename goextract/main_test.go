@@ -1949,3 +1949,273 @@ func TestExplicitEmptyGoWorkAndGoFlagsIgnoreAmbientEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestR32OverlappingReplaceSubpackageSeparateScopesMissingGoDirectiveAndTestCollision(t *testing.T) {
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+
+	// 1. Overlapping replacement under shadowed root: empty `core/sub` shadows `../ext` itself,
+	//    NOT unshadowed `../ext/nested`; adding `core/sub/nested` shadows `../ext/nested`;
+	//    adding `core/sub/go.mod` stops `core/sub` from shadowing `../ext`.
+	{
+		root := t.TempDir()
+		core := filepath.Join(root, "core")
+		ext := filepath.Join(root, "ext")
+		for _, d := range []string{filepath.Join(core, "sub"), filepath.Join(ext, "nested")} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(
+			filepath.Join(core, "go.mod"),
+			[]byte("module example.org/p\n\ngo 1.22\n\nrequire example.org/p/sub v0.0.0\n\nreplace example.org/p/sub => ../ext\n"),
+			0o644,
+		); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(core, "p.go"), []byte("package p\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ext, "go.mod"), []byte("module example.org/p/sub\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ext, "x.go"), []byte("package sub\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ext, "nested", "y.go"), []byte("package nested\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		preGraph := collectPreLoadModuleGraph(core, packageScopes{gowork: "off", hasGoWork: true})
+		got := collectPatternDirs(core, []string{"example.org/p/..."}, preGraph)
+		wantNested := filepath.Clean(filepath.Join(ext, "nested"))
+		wantExt := filepath.Clean(ext)
+		hasNested, hasExt := false, false
+		for _, d := range got {
+			if d == wantNested {
+				hasNested = true
+			}
+			if d == wantExt {
+				hasExt = true
+			}
+		}
+		if !hasNested || hasExt {
+			t.Fatalf("expected ../ext/nested covered and ../ext shadowed; got %v", got)
+		}
+
+		// Creating empty `core/sub/nested` shadows `../ext/nested` too.
+		if err := os.MkdirAll(filepath.Join(core, "sub", "nested"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gotShadowed := collectPatternDirs(core, []string{"example.org/p/..."}, preGraph)
+		for _, d := range gotShadowed {
+			if d == wantNested || d == wantExt {
+				t.Fatalf("expected both ../ext and ../ext/nested shadowed when core/sub/nested exists; got %v", gotShadowed)
+			}
+		}
+		if err := os.Remove(filepath.Join(core, "sub", "nested")); err != nil {
+			t.Fatal(err)
+		}
+
+		// Adding a nested `core/sub/go.mod` means `core/sub` is a separate submodule and does
+		// NOT shadow `../ext` or `../ext/nested`.
+		if err := os.WriteFile(filepath.Join(core, "sub", "go.mod"), []byte("module example.org/nested\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		gotUnshadowed := collectPatternDirs(core, []string{"example.org/p/..."}, preGraph)
+		hasNested, hasExt = false, false
+		for _, d := range gotUnshadowed {
+			if d == wantNested {
+				hasNested = true
+			}
+			if d == wantExt {
+				hasExt = true
+			}
+		}
+		if !hasNested || !hasExt {
+			t.Fatalf("nested core/sub/go.mod must not shadow ../ext or ../ext/nested; got %v", gotUnshadowed)
+		}
+	}
+
+	// 2. Separate scopes with transitive import of a symlinked package (`pkg1` imports `pkg2`):
+	//    both Window A (symlink restored before verification) and Window B (still a symlink)
+	//    must fail `collectVerifiedLocalFiles`.
+	{
+		root := t.TempDir()
+		app := filepath.Join(root, "app")
+		realPkg2 := filepath.Join(root, "real_pkg2")
+		for _, d := range []string{filepath.Join(app, "pkg1"), realPkg2} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(app, "go.mod"), []byte("module example.org/app\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(app, "pkg1", "a.go"), []byte("package pkg1\n\nimport _ \"example.org/app/pkg2\"\n\ntype A struct{}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		bSrc := []byte("package pkg2\n\ntype B struct{}\n")
+		if err := os.WriteFile(filepath.Join(realPkg2, "b.go"), bSrc, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		pkg2Path := filepath.Join(app, "pkg2")
+		if err := os.Symlink(realPkg2, pkg2Path); err != nil {
+			t.Fatal(err)
+		}
+
+		scopes := packageScopes{
+			includeLoadedModules: true,
+			goroot:               goroot,
+			hasGoRoot:            true,
+			gowork:               "off",
+			hasGoWork:            true,
+			routePatterns:        []string{"./pkg1"},
+			schemaPatterns:       []string{"./pkg..."},
+		}
+		effEnv := buildEffectiveGoEnv(scopes)
+		buildCtx, err := load.QueryBuildContext(app, effEnv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preGraph := collectPreLoadModuleGraph(app, scopes)
+		routeRes, err := load.LoadWithEnv(app, effEnv, true, "./pkg1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// schemaRes runs while pkg2 is a symlink: root packages=[pkg1], transitive imports=[pkg2].
+		schemaRes, err := load.LoadWithEnv(app, effEnv, true, "./pkg...")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(schemaRes.Packages) != 1 {
+			t.Fatalf("expected symlink pkg2 to be excluded from ./pkg... roots, got %d", len(schemaRes.Packages))
+		}
+		_, rawHashes, okMerge := mergeParsedFileHashes(routeRes, schemaRes)
+		if !okMerge {
+			t.Fatal("mergeParsedFileHashes failed")
+		}
+		// Window B: pkg2 is still a symlink at verification time -> must decline caching.
+		if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preGraph, routeRes, schemaRes, []*load.Result{routeRes, schemaRes}); ok {
+			t.Fatal("symlinked imported pkg2 must decline caching even before restoration (Window B)")
+		}
+		// Window A: restore pkg2 to a real directory before verification -> must decline caching.
+		if err := os.Remove(pkg2Path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(pkg2Path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pkg2Path, "b.go"), bSrc, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preGraph, routeRes, schemaRes, []*load.Result{routeRes, schemaRes}); ok {
+			t.Fatal("restored pkg2 omitted from schemaRes root packages must decline caching (Window A)")
+		}
+	}
+
+	// 3. Missing `go` directive (defaults to 1.16) vs temporary `go 1.22` during load must fail
+	//    verification on BOTH `verifyManifest` and `VerifyPatternClosure`.
+	{
+		root := t.TempDir()
+		app := filepath.Join(root, "app")
+		if err := os.MkdirAll(app, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		goModPath := filepath.Join(app, "go.mod")
+		origMod := []byte("module example.org/nogover\n")
+		tempMod := []byte("module example.org/nogover\n\ngo 1.22\n")
+		if err := os.WriteFile(goModPath, origMod, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(app, "a.go"), []byte("package nogover\n\ntype V struct{}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		scopes := packageScopes{
+			includeLoadedModules: true,
+			goroot:               goroot,
+			hasGoRoot:            true,
+			gowork:               "off",
+			hasGoWork:            true,
+		}
+		effEnv := buildEffectiveGoEnv(scopes)
+		buildCtx, err := load.QueryBuildContext(app, effEnv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preGraph := collectPreLoadModuleGraph(app, scopes)
+		// Temporarily write `go 1.22` during packages.Load, then restore directive-free `go.mod`.
+		if err := os.WriteFile(goModPath, tempMod, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := load.LoadWithEnv(app, effEnv, true, "./...")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(goModPath, origMod, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, rawHashes, _ := mergeParsedFileHashes(res)
+		if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preGraph, res, res, []*load.Result{res}); ok {
+			t.Fatal("missing go directive restored after go 1.22 load must fail collectVerifiedLocalFiles")
+		}
+	}
+
+	// 4. Restored case-insensitive test-file collision (`Thing_test.go` + `thing_test.go`) must
+	//    fail `collectVerifiedLocalFiles` and `hasCaseInsensitiveFilenameCollision`.
+	{
+		if !hasCaseInsensitiveFilenameCollision(&build.Package{
+			TestGoFiles: []string{"thing_test.go", "Thing_test.go"},
+		}) {
+			t.Fatal("expected hasCaseInsensitiveFilenameCollision to detect Thing_test.go vs thing_test.go")
+		}
+		if !hasCaseInsensitiveFilenameCollision(&build.Package{
+			GoFiles: []string{"k_test.go", "\u212a_test.go"},
+		}) {
+			t.Fatal("expected hasCaseInsensitiveFilenameCollision to detect Unicode SimpleFold collision")
+		}
+
+		root := t.TempDir()
+		app := filepath.Join(root, "app")
+		if err := os.MkdirAll(app, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(app, "go.mod"), []byte("module example.org/coll\n\ngo 1.22\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(app, "a.go"), []byte("package coll\n\ntype V struct{}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(app, "thing_test.go"), []byte("package coll\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		scopes := packageScopes{
+			includeLoadedModules: true,
+			goroot:               goroot,
+			hasGoRoot:            true,
+			gowork:               "off",
+			hasGoWork:            true,
+		}
+		effEnv := buildEffectiveGoEnv(scopes)
+		buildCtx, err := load.QueryBuildContext(app, effEnv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		preGraph := collectPreLoadModuleGraph(app, scopes)
+		res, err := load.LoadWithEnv(app, effEnv, true, "./...")
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Restore colliding Thing_test.go after load completes.
+		if err := os.WriteFile(filepath.Join(app, "Thing_test.go"), []byte("package coll\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_, rawHashes, _ := mergeParsedFileHashes(res)
+		if _, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, scopes, preGraph, res, res, []*load.Result{res}); ok {
+			t.Fatal("restored case-insensitive test collision must fail collectVerifiedLocalFiles")
+		}
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -254,10 +255,13 @@ type goListErrorJSON struct {
 
 type goListPackageJSON struct {
 	ImportPath        string            `json:"ImportPath"`
+	DepOnly           bool              `json:"DepOnly"`
 	Name              string            `json:"Name"`
 	Dir               string            `json:"Dir"`
 	GoFiles           []string          `json:"GoFiles"`
 	CgoFiles          []string          `json:"CgoFiles"`
+	TestGoFiles       []string          `json:"TestGoFiles"`
+	XTestGoFiles      []string          `json:"XTestGoFiles"`
 	OtherFiles        []string          `json:"OtherFiles"`
 	CFiles            []string          `json:"CFiles"`
 	CXXFiles          []string          `json:"CXXFiles"`
@@ -373,17 +377,42 @@ func LoadImplicitMainDeps(targetDir string, env []string, mainPatterns []string)
 	}, nil
 }
 
-// LoadResolvedPackages queries `go list -e -test=false -json=ImportPath,Dir,Module,Error` under
-// `env` for the given non-main package import paths so post-load verification confirms every
-// loaded package's resolved directory, module version, and local/remote replacement target still
-// match `cmd/go`'s resolution of the verified on-disk `go.mod`.
-func LoadResolvedPackages(targetDir string, env []string, pkgPaths []string) (map[string]*packages.Package, error) {
-	if len(pkgPaths) == 0 {
-		return map[string]*packages.Package{}, nil
+// VerifiedPackage holds the post-load `cmd/go` metadata for a package returned by
+// `VerifyPatternClosure`.
+type VerifiedPackage struct {
+	ImportPath        string
+	Name              string
+	Dir               string
+	DepOnly           bool
+	GoFiles           []string
+	OtherFiles        []string
+	IgnoredGoFiles    []string
+	IgnoredOtherFiles []string
+	TestGoFiles       []string
+	XTestGoFiles      []string
+	Module            *packages.Module
+}
+
+// VerifyPatternClosure queries `go list -e -deps=true -test=false -json=...` under `env` for
+// `patterns` so post-load verification confirms the exact root package set (`!DepOnly`), every
+// transitive dependency's resolved directory, module version/GoVersion/replace binding, active/
+// ignored/other/test file lists, and freedom from `cmd/go` list errors (including case-insensitive
+// filename collisions and language-version mismatches) in a single authoritative `cmd/go` call.
+func VerifyPatternClosure(targetDir string, env []string, patterns []string) ([]*VerifiedPackage, map[string]*VerifiedPackage, error) {
+	if len(patterns) == 0 {
+		patterns = []string{"./..."}
 	}
-	args := make([]string, 0, 5+len(pkgPaths))
-	args = append(args, "list", "-e", "-test=false", "-json=ImportPath,Dir,Module,Error", "--")
-	args = append(args, pkgPaths...)
+	args := make([]string, 0, 6+len(patterns))
+	args = append(
+		args,
+		"list",
+		"-e",
+		"-deps=true",
+		"-test=false",
+		"-json=ImportPath,DepOnly,Name,Dir,GoFiles,CgoFiles,TestGoFiles,XTestGoFiles,OtherFiles,CFiles,CXXFiles,MFiles,HFiles,FFiles,SFiles,SwigFiles,SwigCXXFiles,SysoFiles,IgnoredGoFiles,IgnoredOtherFiles,Module,Error",
+		"--",
+	)
+	args = append(args, patterns...)
 	cmd := exec.Command("go", args...)
 	cmd.Dir = targetDir
 	if len(env) > 0 {
@@ -391,33 +420,64 @@ func LoadResolvedPackages(targetDir string, env []string, pkgPaths []string) (ma
 	}
 	out, err := cmd.Output()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	resolved := make(map[string]*packages.Package, len(pkgPaths))
+	sortedBases := func(lists ...[]string) []string {
+		var res []string
+		for _, list := range lists {
+			for _, f := range list {
+				if f != "" {
+					res = append(res, filepath.Base(f))
+				}
+			}
+		}
+		sort.Strings(res)
+		return res
+	}
+	var roots []*VerifiedPackage
+	byPath := make(map[string]*VerifiedPackage)
 	dec := json.NewDecoder(bytes.NewReader(out))
 	for {
-		var raw struct {
-			ImportPath string            `json:"ImportPath"`
-			Dir        string            `json:"Dir"`
-			Module     *goListModuleJSON `json:"Module"`
-			Error      *goListErrorJSON  `json:"Error"`
-		}
+		var raw goListPackageJSON
 		if err := dec.Decode(&raw); err != nil {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, err
+			return nil, nil, err
 		}
 		if raw.Error != nil || raw.ImportPath == "" {
-			return nil, errors.New("package resolution failed during post-load verification")
+			return nil, nil, errors.New("package closure verification failed during post-load go list")
 		}
-		resolved[raw.ImportPath] = &packages.Package{
-			PkgPath: raw.ImportPath,
-			Dir:     raw.Dir,
-			Module:  raw.Module.toPackagesModule(),
+		vp := &VerifiedPackage{
+			ImportPath: raw.ImportPath,
+			Name:       raw.Name,
+			Dir:        raw.Dir,
+			DepOnly:    raw.DepOnly,
+			GoFiles:    sortedBases(raw.GoFiles, raw.CgoFiles),
+			OtherFiles: sortedBases(
+				raw.OtherFiles,
+				raw.CFiles,
+				raw.CXXFiles,
+				raw.MFiles,
+				raw.HFiles,
+				raw.FFiles,
+				raw.SFiles,
+				raw.SwigFiles,
+				raw.SwigCXXFiles,
+				raw.SysoFiles,
+			),
+			IgnoredGoFiles:    sortedBases(raw.IgnoredGoFiles),
+			IgnoredOtherFiles: sortedBases(raw.IgnoredOtherFiles),
+			TestGoFiles:       sortedBases(raw.TestGoFiles),
+			XTestGoFiles:      sortedBases(raw.XTestGoFiles),
+			Module:            raw.Module.toPackagesModule(),
 		}
+		if !vp.DepOnly {
+			roots = append(roots, vp)
+		}
+		byPath[vp.ImportPath] = vp
 	}
-	return resolved, nil
+	return roots, byPath, nil
 }
 
 func loadInternal(targetDir string, env []string, mode packages.LoadMode, recordHashes bool, patterns ...string) (*Result, error) {
