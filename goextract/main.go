@@ -607,7 +607,7 @@ func isLocalGoReplacePath(target string) bool {
 func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 	text := strings.TrimPrefix(string(raw), "\uFEFF")
 	var out parsedGoMod
-	var inReq, inRep, inIgnore bool
+	var inReq, inRep, inIgnore, inModule bool
 	addReq := func(path, ver string) {
 		if path != "" && ver != "" && strings.HasPrefix(ver, "v") {
 			out.requires = append(out.requires, [2]string{path, ver})
@@ -682,12 +682,23 @@ func parseGoModFullFromBytes(raw []byte, baseDir string) parsedGoMod {
 			out.ignores = append(out.ignores, toks[0].text)
 			continue
 		}
+		// `cmd/go` also accepts the multi-line block `module (\n\tpath\n)`.
+		if inModule {
+			if toks[0].isRParen() {
+				inModule = false
+				continue
+			}
+			out.modulePath = toks[0].text
+			continue
+		}
 		if toks[0].quoted {
 			continue
 		}
 		switch toks[0].text {
 		case "module":
-			if len(toks) >= 2 && !toks[1].isLParen() && !toks[1].isRParen() {
+			if len(toks) == 2 && toks[1].isLParen() {
+				inModule = true
+			} else if len(toks) >= 2 && !toks[1].isLParen() && !toks[1].isRParen() {
 				out.modulePath = toks[1].text
 			}
 		case "go":
@@ -3044,13 +3055,7 @@ func collectVerifiedLocalFiles(
 			}
 		}
 	}
-	candidateDirs, shieldGoMods, ok := collectImportCandidateDirs(
-		loadedPackagePaths,
-		allResults,
-		preGraph,
-		cleanGoroot,
-		evalGoroot,
-	)
+	candidateDirs, shieldGoMods, ok := collectImportCandidateDirs(loadedPackagePaths, allResults, preGraph)
 	if !ok {
 		return nil, nil, false
 	}
@@ -3118,31 +3123,33 @@ type shieldGoMod struct {
 // loaded packages, after proving each one holds no `.go` file, plus the digest of every nested
 // `go.mod` that removed a would-be candidate from its module.
 //
-// `cmd/go` resolves an import path by asking every module whose path prefixes it, and reports
-// `ambiguous import` when more than one candidate directory holds a `.go` file. That test ignores
-// build constraints and the `_`/`.` name prefixes: any directory entry named `*.go` that is (or
-// links to) a regular file counts. In a local module tree (a main module or a local replacement)
-// a directory below the module root that holds its own `go.mod` belongs to another module and is
-// not a candidate. In vendor mode the candidates are the main modules and `vendor/` alone.
+// `cmd/go` resolves an import path by collecting every candidate directory: the GOROOT package
+// for a standard-library path, then each module whose path prefixes the import (vendor mode: the
+// main modules and `vendor/`). It reports `ambiguous import` when more than one candidate holds
+// a `.go` file. That test ignores build constraints and the `_`/`.` name prefixes: any directory
+// entry named `*.go` that is (or links to) a regular file counts. A missing candidate path is
+// simply not a candidate, but a path component that exists and is not a directory fails the
+// load (`not a directory`). In a local module tree (a main module or a local replacement) a
+// directory below the module root that holds its own `go.mod` belongs to another module and is
+// not a candidate.
 //
-// A clean load therefore proves that, while `go list` ran, every candidate directory other than
-// the one a package was loaded from held no `.go` file. Checking that again here, and having the
-// host check the returned directories once more before it caches, means a competing package
-// that was only missing while `go list` ran (and so hid an `ambiguous import`) cannot leave a
-// clean graph behind. Standard-library packages are resolved from GOROOT before any module is
-// consulted, so they have no competing candidates.
+// A clean load therefore proves that, while `go list` ran, every candidate outside the module
+// each package was loaded from was missing or held no `.go` file, and that no candidate path
+// was obstructed. Checking that again here, and having the host check the returned directories
+// before it caches and on every cache read, means a competing package that was only missing
+// while `go list` ran (and so hid an `ambiguous import`) cannot leave a clean graph behind.
 //
-// The candidate roots are a superset of the modules `cmd/go` actually consults (a declared but
-// unrequired replacement is included), so this can only decline more often, never less.
+// A candidate is identified by its module, never by where its path resolves: a symlinked path
+// component declines instead of being compared with the loaded directory. The candidate roots
+// are a superset of the modules `cmd/go` actually consults (a declared but unrequired
+// replacement is included), so this can only decline more often, never less.
 func collectImportCandidateDirs(
 	loadedPackagePaths []string,
 	allResults []*load.Result,
 	preGraph preLoadModuleGraph,
-	cleanGoroot string,
-	evalGoroot string,
 ) ([]string, []shieldGoMod, bool) {
-	loadedDirs := make(map[string]map[string]bool)
-	stdPaths := make(map[string]bool)
+	modulePathOf := make(map[string]string)
+	fromVendor := make(map[string]bool)
 	loadedFromVendor := false
 	visited := make(map[*packages.Package]bool)
 	var visit func(*packages.Package)
@@ -3151,27 +3158,13 @@ func collectImportCandidateDirs(
 			return
 		}
 		visited[pkg] = true
-		if pkg.PkgPath != "" && pkg.Dir != "" {
-			clean := filepath.Clean(pkg.Dir)
-			eval := ""
-			if resolved, err := filepath.EvalSymlinks(clean); err == nil {
-				eval = filepath.Clean(resolved)
+		if pkg.PkgPath != "" {
+			if pkg.Module != nil {
+				modulePathOf[pkg.PkgPath] = pkg.Module.Path
 			}
-			if (cleanGoroot != "" && isPathUnderDir(clean, cleanGoroot)) ||
-				(evalGoroot != "" && isPathUnderDir(clean, evalGoroot)) {
-				stdPaths[pkg.PkgPath] = true
-			}
-			if preGraph.vendorDirPath != "" && isPathUnderDir(clean, preGraph.vendorDirPath) {
+			if pkg.Dir != "" && preGraph.vendorDirPath != "" && isPathUnderDir(filepath.Clean(pkg.Dir), preGraph.vendorDirPath) {
+				fromVendor[pkg.PkgPath] = true
 				loadedFromVendor = true
-			}
-			set := loadedDirs[pkg.PkgPath]
-			if set == nil {
-				set = make(map[string]bool)
-				loadedDirs[pkg.PkgPath] = set
-			}
-			set[clean] = true
-			if eval != "" {
-				set[eval] = true
 			}
 		}
 		for _, imp := range pkg.Imports {
@@ -3208,17 +3201,21 @@ func collectImportCandidateDirs(
 		roots = append(roots, candidateRoot{modPath: "", dir: preGraph.vendorDirPath, local: false})
 	}
 
+	// Standard-library packages compete with modules too, including the `unsafe` that
+	// `loadedPackagePathsOf` always lists because `go/packages` resolves it for every load.
 	candidates := make(map[string]bool)
 	shields := make(map[string][32]byte)
 	for _, pkgPath := range loadedPackagePaths {
-		if pkgPath == "" || pkgPath == "command-line-arguments" || pkgPath == "unsafe" || pkgPath == "C" || stdPaths[pkgPath] {
+		if pkgPath == "" || pkgPath == "command-line-arguments" || pkgPath == "C" {
 			continue
 		}
-		loaded := loadedDirs[pkgPath]
 		for _, root := range roots {
 			rel := ""
 			switch {
 			case root.modPath == "":
+				if fromVendor[pkgPath] {
+					continue
+				}
 				rel = pkgPath
 			case pkgPath == root.modPath:
 			case strings.HasPrefix(pkgPath, root.modPath+"/"):
@@ -3226,13 +3223,12 @@ func collectImportCandidateDirs(
 			default:
 				continue
 			}
+			// The module the package was loaded from is not its own competitor. `cmd/go`
+			// selects one version per module path, so the path identifies it.
+			if root.modPath != "" && root.modPath == modulePathOf[pkgPath] {
+				continue
+			}
 			cand := filepath.Clean(filepath.Join(root.dir, filepath.FromSlash(rel)))
-			if loaded[cand] {
-				continue
-			}
-			if eval, err := filepath.EvalSymlinks(cand); err == nil && loaded[filepath.Clean(eval)] {
-				continue
-			}
 			if candidates[cand] {
 				continue
 			}
@@ -3255,12 +3251,10 @@ func collectImportCandidateDirs(
 					}
 					return nil, nil, false
 				}
-				if fi.Mode()&os.ModeSymlink != 0 {
+				// A component that is not a directory fails the load, and a symlinked one could
+				// resolve anywhere; neither was there while `go list` ran.
+				if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 					return nil, nil, false
-				}
-				if !fi.IsDir() {
-					exists = false
-					break
 				}
 				if !root.local {
 					continue
@@ -3305,9 +3299,10 @@ func collectImportCandidateDirs(
 }
 
 // dirHasAnyGoEntry reports whether `dir` holds a directory entry named `*.go` that is not a
-// directory, matching `cmd/go`'s `IsDirWithGoFiles` (no build constraints, no `_`/`.` filter).
-// A missing or non-directory `dir` holds none. Entries that are neither directories nor regular
-// files (dangling links, FIFOs) count as present, which can only decline caching.
+// directory, matching `cmd/go`'s `IsGoDir` (no build constraints, no `_`/`.` filter). A missing
+// `dir` holds none; one that is not a directory fails, as it fails `cmd/go`. Entries that are
+// neither directories nor regular files (dangling links, FIFOs) count as present, which can only
+// decline caching.
 func dirHasAnyGoEntry(dir string) (bool, bool) {
 	fi, err := os.Stat(dir)
 	if err != nil {
@@ -3317,7 +3312,7 @@ func dirHasAnyGoEntry(dir string) (bool, bool) {
 		return false, false
 	}
 	if !fi.IsDir() {
-		return false, true
+		return false, false
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {

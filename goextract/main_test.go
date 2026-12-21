@@ -2728,3 +2728,129 @@ func TestLoadedVendorDirPresenceAndRelPatternDirsDigest(t *testing.T) {
 		}
 	}
 }
+
+func TestR38ImportCandidateSymlinkObstructionAndModuleBlock(t *testing.T) {
+	gorootOut, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	goroot := strings.TrimSpace(string(gorootOut))
+
+	root := t.TempDir()
+	app := filepath.Join(root, "app")
+	dep := filepath.Join(root, "dep")
+	depP := filepath.Join(root, "dep_p")
+	files := map[string]string{
+		filepath.Join(app, "go.mod"):  "module example.org/app\n\ngo 1.22\n\nrequire (\n\texample.org/dep v0.0.0\n\texample.org/dep/p v0.0.0\n)\n\nreplace example.org/dep => ../dep\n\nreplace example.org/dep/p => ../dep_p\n",
+		filepath.Join(app, "a.go"):    "package app\n\nimport \"example.org/dep/p\"\n\ntype A struct{ p.P }\n",
+		filepath.Join(dep, "go.mod"):  "module example.org/dep\n\ngo 1.22\n",
+		filepath.Join(dep, "d.go"):    "package dep\n",
+		filepath.Join(depP, "go.mod"): "module example.org/dep/p\n\ngo 1.22\n",
+		filepath.Join(depP, "p.go"):   "package p\n\ntype P struct{}\n",
+	}
+	for path, content := range files {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	scopes := packageScopes{
+		includeLoadedModules: true,
+		goroot:               goroot,
+		hasGoRoot:            true,
+		gowork:               "off",
+		hasGoWork:            true,
+		goflags:              "",
+		hasGoFlags:           true,
+	}
+	preGraph := collectPreLoadModuleGraph(app, scopes)
+	effEnv := buildEffectiveGoEnv(scopes)
+	buildCtx, err := load.QueryBuildContext(app, effEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := load.LoadWithEnv(app, effEnv, true, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Errors) != 0 {
+		t.Fatalf("clean load expected, got %v", res.Errors)
+	}
+	_, rawHashes, _ := mergeParsedFileHashes(res)
+	verify := func() ([]string, bool) {
+		_, cands, ok := collectVerifiedLocalFiles(app, goroot, "", effEnv, buildCtx, rawHashes, loadedPackagePathsOf(res), scopes, preGraph, res, res, []*load.Result{res})
+		return cands, ok
+	}
+	competing := filepath.Join(dep, "p")
+
+	// 1. Unchanged: `../dep/p` is missing and reported as the one competing candidate.
+	cands, ok := verify()
+	if !ok || len(cands) != 1 || cands[0] != competing {
+		t.Fatalf("expected the missing competing candidate %s, got %v (ok=%v)", competing, cands, ok)
+	}
+
+	// 2. A symlink to the loaded directory swapped in after `go list` ran is a second candidate
+	//    holding `.go` files, never the loaded package itself.
+	if err := os.Symlink(depP, competing); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := verify(); ok {
+		t.Fatal("a symlinked competing candidate resolving to the loaded directory must decline")
+	}
+	if err := os.Remove(competing); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. A regular file in the candidate's place fails `cmd/go` with `not a directory`.
+	if err := os.WriteFile(competing, []byte("not a directory\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := verify(); ok {
+		t.Fatal("an obstructed competing candidate path must decline")
+	}
+	if err := os.Remove(competing); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := verify(); !ok {
+		t.Fatal("restored tree must verify again")
+	}
+
+	// 4. `cmd/go` counts every `*.go` entry, whatever its prefix or build constraints.
+	cand := t.TempDir()
+	for _, name := range []string{"_hidden.go", ".dot.go", "only_test.go", "ignored.go"} {
+		p := filepath.Join(cand, name)
+		if err := os.WriteFile(p, []byte("//go:build ignore\n\npackage x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if has, ok := dirHasAnyGoEntry(cand); !ok || !has {
+			t.Fatalf("%s must count as a Go file (has=%v ok=%v)", name, has, ok)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(cand, "sub.go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if has, ok := dirHasAnyGoEntry(cand); !ok || has {
+		t.Fatalf("a directory named sub.go is not a Go file (has=%v ok=%v)", has, ok)
+	}
+	if has, ok := dirHasAnyGoEntry(filepath.Join(cand, "missing")); !ok || has {
+		t.Fatalf("a missing candidate holds no Go files (has=%v ok=%v)", has, ok)
+	}
+	notDir := filepath.Join(cand, "file")
+	if err := os.WriteFile(notDir, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := dirHasAnyGoEntry(notDir); ok {
+		t.Fatal("a candidate that is not a directory must fail")
+	}
+
+	// 5. `module (\n\tpath\n)` is the one block form `cmd/go` accepts for `module`.
+	parsed := parseGoModFullFromBytes([]byte("module (\n\texample.org/app\n)\n\ngo 1.22\n"), app)
+	if parsed.modulePath != "example.org/app" || parsed.goVersion != "1.22" {
+		t.Fatalf("block-form module parsed as %q / %q", parsed.modulePath, parsed.goVersion)
+	}
+}
